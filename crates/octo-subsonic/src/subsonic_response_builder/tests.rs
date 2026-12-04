@@ -2173,6 +2173,7 @@ fn a_library_or_radio_row_never_carries_a_source_badge() {
         ..Default::default()
     };
     let row = builder().convert_song_to_json(&radio);
-    assert_eq!(row["genre"], "");
-    assert_eq!(row["genres"], json!([]));
+    // A JSON row leaves a blank genre and an empty list out, as Navidrome does: no badge either way.
+    assert_ne!(row.get("genre").and_then(Value::as_str), Some("Last.fm"));
+    assert_ne!(row.get("genres"), Some(&json!([{ "name": "Last.fm" }])));
 }
