@@ -170,6 +170,7 @@ async fn fixture_with(enabled: bool, prefix: Option<&str>, refuse_native: bool) 
             artist: "Somebody".into(),
             album: "Elsewhere".into(),
             duration: Some(180),
+            catalog_seconds: Some(180),
             is_local: false,
             external_provider: Some("deezer".into()),
             external_id: Some("77".into()),

@@ -20,7 +20,7 @@ use octo_core::models::domain::{Album, Artist, Song, explicit_status};
 use octo_core::models::search::SearchResult;
 use octo_core::models::subsonic::ExternalPlaylist;
 use octo_core::soulseek::catalog_length::CatalogSource;
-use octo_core::soulseek::{LengthSource, RoutingKind, SongLength, SoulseekRouting};
+use octo_core::soulseek::{LengthSource, RoutingKind, SecondsFrom, SongLength, SoulseekRouting, StreamFacts};
 use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
@@ -531,10 +531,21 @@ impl SoulseekMetadataService {
 /// and resolves one lazily. The song half of `row` gets its id and provider here.
 pub fn register_you_tube_row(registry: &ExternalIdRegistry, row: (Song, SoulseekRouting)) -> Song {
     let (mut song, routing) = row;
+    let video = routing.you_tube_id.clone().filter(|video| !video.is_empty());
     let id = registry.register(routing);
-    // The length the row carried is the video's own, so it is remembered as that: nothing a
-    // catalog lookup finds later may sit above it.
-    registry.remember_length(&id, song.duration, LengthSource::Video);
+    // The length the row carried is the one YouTube lists for the video the row pins as the
+    // song's stream, so it is kept as that video's stream facts, where a video's own length
+    // lives: a row serves the length of what its next play streams, and nothing a catalog
+    // lookup finds later sits above it.
+    registry.remember_stream(
+        &id,
+        video.as_deref().unwrap_or_default(),
+        &StreamFacts {
+            seconds: song.duration,
+            seconds_from: song.duration.map(|_| SecondsFrom::Listed),
+            ..Default::default()
+        },
+    );
     song.id = id.clone();
     song.external_provider = Some(SoulseekMetadataService::PROVIDER_NAME.to_string());
     song.external_id = Some(id);
