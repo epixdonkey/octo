@@ -38,6 +38,33 @@ fn confirmed(matched: AcoustIdRecording) -> Box<VerificationResult> {
     })
 }
 
+/// A person's keep of a file whose gate's record Octo made is marked as the version Octo plays,
+/// kept by them; of a heard one, kept by them, version not proven.
+#[test]
+fn a_persons_keep_of_an_imitation_is_marked() {
+    let kept = |by_octo: bool| {
+        let mut song = Song {
+            verification: Some(Box::new(VerificationResult {
+                proof: RecordingProof::AsHeard {
+                    video_id: Some("AAAAAAAAAA1".into()),
+                    by_octo,
+                },
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        kept_by_you(&mut song);
+        song.verification.expect("kept").proof
+    };
+    let octo = kept(true);
+    assert_eq!(octo, RecordingProof::KeptByYouAsOctoPlays);
+    assert_eq!(
+        octo.row_mark(),
+        Some(octo_core::fingerprint::verification::KEPT_BY_YOU_AS_OCTO_PLAYS_IT)
+    );
+    assert_eq!(kept(false), RecordingProof::KeptByYou);
+}
+
 fn song(artist: &str, title: &str) -> Song {
     Song {
         artist: artist.into(),
@@ -492,9 +519,7 @@ async fn an_ambiguous_import_beside_a_file_kept_as_heard_lands_beside_it() {
 #[tokio::test]
 async fn a_file_kept_as_heard_or_proven_never_replaces_an_unproven_file_by_name() {
     for proof in [
-        RecordingProof::AsHeard {
-            video_id: Some("v2015".into()),
-        },
+        RecordingProof::as_heard(Some("v2015".into())),
         RecordingProof::Proven,
     ] {
         let root = Root::new();
@@ -531,7 +556,7 @@ async fn a_file_kept_as_heard_or_proven_never_replaces_an_unproven_file_by_name(
 fn a_kept_file_remembers_the_heart_whose_gate_passed_it() {
     use crate::services::common::{AcquisitionPlace, GateLedger, GateOutcome};
     use octo_core::fingerprint::heart_gate::{
-        AcquisitionOrigin, HeardReading, HeardRecord, HeardRecording, HeardSource, HeartGate,
+        AcquisitionOrigin, ExpectedSeconds, HeardReading, HeardRecord, HeardRecording, HeardSource, HeartGate,
     };
 
     let heard = HeardRecord {
@@ -543,6 +568,8 @@ fn a_kept_file_remembers_the_heart_whose_gate_passed_it() {
             itag: None,
         },
         sample_id: Some("s".into()),
+        seconds: None,
+        server_made: false,
     };
     let r = HeardRecording {
         ids: vec!["rec-2009".into()],
@@ -553,9 +580,10 @@ fn a_kept_file_remembers_the_heart_whose_gate_passed_it() {
         origin: AcquisitionOrigin::Heart,
         r: Some(r.clone()),
         heard: Some(heard.clone()),
-        heard_seconds: Some(139),
+        heard_seconds: None,
+        expected_seconds: ExpectedSeconds::Some(139),
+        legacy_heard_seconds: None,
         reading: HeardReading::OnlyHeardOrMaster,
-        stand_in: None,
     };
     let ledger = GateLedger::default();
     ledger.record("bo", AcquisitionOrigin::Heart, GateOutcome::Accepted);
@@ -568,9 +596,7 @@ fn a_kept_file_remembers_the_heart_whose_gate_passed_it() {
     };
     let song = Song {
         verification: Some(Box::new(VerificationResult {
-            proof: RecordingProof::AsHeard {
-                video_id: Some("v2015".into()),
-            },
+            proof: RecordingProof::as_heard(Some("v2015".into())),
             fingerprint: Some("AQAD".into()),
             duration_seconds: 139,
             ..Default::default()
@@ -624,9 +650,7 @@ async fn two_kept_as_heard_mixes_of_one_song_both_stay_and_each_person_finds_the
     let mix = |video: &str| Song {
         external_provider: Some("soulseek".into()),
         external_id: Some("help".into()),
-        verification: proven_as(RecordingProof::AsHeard {
-            video_id: Some(video.into()),
-        }),
+        verification: proven_as(RecordingProof::as_heard(Some(video.into()))),
         ..song("The Beatles", "Help!")
     };
     let kept_for = |user: &str, video: &str| KeptHeart {
@@ -640,6 +664,8 @@ async fn two_kept_as_heard_mixes_of_one_song_both_stay_and_each_person_finds_the
                 itag: Some(140),
             },
             sample_id: None,
+            seconds: None,
+            server_made: false,
         }),
         as_heard: true,
         ..Default::default()
@@ -749,6 +775,29 @@ async fn write_metadata_confirmed_match_writes_ids_artists_and_no_album_id() {
     assert!(read.music_brainz_release_id().is_none_or(|id| id.is_empty()));
     // With no album artist of its own, the first credit stands in, not the list.
     assert_eq!(read.album_artists(), ["Bizarrap"]);
+}
+
+/// A file kept with nothing proving it is the song carries no recording id and no ISRC, whatever
+/// the song brought.
+#[tokio::test]
+async fn write_metadata_song_not_proven_writes_no_recording_id_or_isrc() {
+    let root = Root::new();
+    let harness = root.service(FolderStructure::Flat, vec![]);
+    let path = root.text("t.flac");
+    std::fs::write(&path, flac()).expect("written");
+    let mut song = Song {
+        music_brainz_recording_id: Some("rec-1".into()),
+        isrc: Some("USCM51400001".into()),
+        verification: proven_as(RecordingProof::SongNotProven),
+        ..self::song("Yuki Chiba", "Odoritakunaru")
+    };
+
+    harness.service.write_metadata(&path, &mut song).await;
+
+    assert_eq!(song.music_brainz_recording_id, None);
+    assert_eq!(song.isrc, None);
+    assert_eq!(vorbis(&path, "MUSICBRAINZ_TRACKID"), None);
+    assert_eq!(vorbis(&path, "ISRC"), None);
 }
 
 /// A group id beside an album name from somewhere else would describe another album.

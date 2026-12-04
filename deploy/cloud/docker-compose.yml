@@ -5,7 +5,7 @@
 # Two passwords are required, and the deploy stops with a message if either is missing:
 #   NAVIDROME_ADMIN_PASSWORD  the "admin" login for Navidrome, the dashboard and your apps
 #   SLSKD_PASSWORD            the login Octo uses for slskd (its web page is never published)
-# Optional: LASTFM_API_KEY (radio and search past your library), SLSKD_SOULSEEK_USERNAME and
+# Optional: LASTFM_API_KEY (needs Last.fm Pro; Last.fm radio, scrobbling, better ranked search), SLSKD_SOULSEEK_USERNAME and
 # SLSKD_SOULSEEK_PASSWORD (a free Soulseek account, for downloads), TZ.
 #
 # Published ports: 5274 (Octo, for your apps and the dashboard), 4533 (Navidrome's own pages)
@@ -22,7 +22,7 @@ services:
   # Octo itself. Its image tag is this release's number (bumped with the VERSION file; CI
   # checks it). Every other setting has a dashboard control and a sensible default.
   octo:
-    image: ghcr.io/winters27/octo:${OCTO_IMAGE_TAG:-2026.11.15}
+    image: ghcr.io/winters27/octo:${OCTO_IMAGE_TAG:-2026.12.02}
     restart: unless-stopped
     logging: *logging
     ports:
@@ -59,7 +59,7 @@ services:
 
   # yt-dlp behind a small HTTP service: songs found online play through it. Internal only.
   yt-dlp-shim:
-    image: ghcr.io/winters27/octo-yt-dlp-shim:${OCTO_IMAGE_TAG:-2026.11.15}
+    image: ghcr.io/winters27/octo-yt-dlp-shim:${OCTO_IMAGE_TAG:-2026.12.02}
     restart: unless-stopped
     logging: *logging
     environment:
@@ -78,7 +78,7 @@ services:
 
   # Reads each song once, read-only, for the apps' blends and Sounds alike radio. Internal only.
   octo-sonic:
-    image: ghcr.io/winters27/octo-sonic:${OCTO_IMAGE_TAG:-2026.11.15}
+    image: ghcr.io/winters27/octo-sonic:${OCTO_IMAGE_TAG:-2026.12.02}
     restart: unless-stopped
     logging: *logging
     init: true
@@ -140,6 +140,11 @@ services:
       ND_MUSICFOLDER: /music
       ND_DATAFOLDER: /data
       ND_LOGLEVEL: info
+      # Navidrome answers an error when its song list sorted by id is read past
+      # 50,000 songs, and Octo reads that list to check the library. This raises
+      # that limit (Navidrome's own setting for it), so a library of 51,000
+      # songs or more reads whole.
+      ND_DEVOFFSETOPTIMIZE: "1073741824"
       ND_DEVAUTOCREATEADMINPASSWORD: ${NAVIDROME_ADMIN_PASSWORD:?Set NAVIDROME_ADMIN_PASSWORD to a password of your own for the Navidrome admin}
     volumes:
       - music:/music

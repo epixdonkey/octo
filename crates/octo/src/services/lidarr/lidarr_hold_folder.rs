@@ -264,7 +264,19 @@ impl Inner {
         };
         let labels = self.labels(foreign_album_id, track.dropped.clone()).await;
         let ledger = GateLedger::default();
-        let heart_gates: Vec<HeartGate> = gates.iter().map(|gate| gate.gate.clone()).collect();
+        // A saved heart's gate that heard nothing is built again before the file is judged.
+        let heart_gates: Vec<HeartGate> = match &self.gates {
+            Some(builder) => {
+                crate::services::lidarr::lidarr_pending_albums::rebuilt_gates(
+                    &self.pending,
+                    builder.as_ref(),
+                    foreign_album_id,
+                    gates,
+                )
+                .await
+            }
+            None => gates.iter().map(|gate| gate.gate.clone()).collect(),
+        };
         info!(
             "Lidarr's '{}' may be {song_key}; judging it by the gate of {}",
             track.title,
@@ -372,15 +384,23 @@ impl Inner {
         let id = match song.external_id.as_deref().filter(|id| own && !id.is_empty()) {
             Some(id) => id.to_string(),
             None => match &self.ids {
-                Some(ids) => ids.register(SoulseekRouting {
-                    kind: RoutingKind::Song,
-                    artist: Some(song.artist.clone()),
-                    title: Some(song.title.clone()),
-                    album: Some(job.album.title.clone()),
-                    duration: track.seconds,
-                    track: track.number,
-                    ..Default::default()
-                }),
+                Some(ids) => {
+                    let id = ids.register(SoulseekRouting {
+                        kind: RoutingKind::Song,
+                        artist: Some(song.artist.clone()),
+                        title: Some(song.title.clone()),
+                        album: Some(job.album.title.clone()),
+                        duration: track.seconds,
+                        track: track.number,
+                        ..Default::default()
+                    });
+                    ids.remember_catalog(
+                        &id,
+                        track.seconds,
+                        octo_core::soulseek::catalog_length::CatalogSource::Lidarr,
+                    );
+                    id
+                }
                 None => {
                     return Candidate::Refused {
                         back: Path::new(&track.path).is_file(),

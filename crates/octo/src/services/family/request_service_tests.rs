@@ -1103,7 +1103,10 @@ async fn refusals_say_why() {
         .await
         .expect_err("refused");
     assert_eq!(kid_flac.code, 50);
-    assert_eq!(kid_flac.message, "This account can ask for MP3 copies at most.");
+    assert_eq!(
+        kid_flac.message,
+        "This account can ask for YouTube copies at most."
+    );
 
     let mut save_only = member("pat", Preset::Listener, 6);
     save_only.edits.insert("AddToLibrary".into(), json!("SaveOnly"));
@@ -1212,9 +1215,19 @@ async fn a_member_who_cannot_see_the_shared_library_gets_a_pool_copy_when_the_ow
     let link = format!("{}/alex/Artist/Album/40.flac", setup.world.members());
     let pooled = format!("{}/Artist/Album/40.flac", setup.world.pool.pool_root_path());
     let shared = format!("{}/Artist/Album/40.flac", setup.world.music());
+    // The link is made before the pool records it as Alex's, so the wait is for the record.
     assert!(
-        eventually(|| std::fs::symlink_metadata(&link).is_ok()).await,
-        "Alex gets the song in their own library"
+        eventually_long(|| {
+            std::fs::symlink_metadata(&link).is_ok()
+                && setup
+                    .world
+                    .pool
+                    .store()
+                    .get(&pooled)
+                    .is_some_and(|file| file.refs.iter().any(|name| name == "alex"))
+        })
+        .await,
+        "Alex gets the song in their own library, recorded as theirs"
     );
     assert!(std::path::Path::new(&pooled).is_file(), "the pool holds a copy");
     assert!(std::path::Path::new(&shared).is_file(), "the shared file stays");

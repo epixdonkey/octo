@@ -209,6 +209,7 @@ fn held_of(playlist: &LegacyPlaylist) -> HeldPlaylist {
         pending: None,
         changed: playlist.changed,
         gone_seen: false,
+        gone_seen_utc: None,
         revision: 0,
     }
 }

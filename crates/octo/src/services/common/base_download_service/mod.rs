@@ -11,6 +11,7 @@
 //! The pipeline is split by topic: this module holds the download, the album walk and the
 //! bookkeeping; `placement` where a file goes; `tagging` what it is and what is written to it.
 
+mod library_sibling;
 mod placement;
 mod tagging;
 
@@ -46,12 +47,32 @@ mod family_tests;
 mod prefetch_tests;
 
 #[cfg(test)]
+#[path = "expectation_tests.rs"]
+mod expectation_tests;
+
+#[cfg(test)]
 #[path = "playlists_lock_tests.rs"]
 mod playlists_lock_tests;
 
+#[cfg(test)]
+#[path = "names_tests.rs"]
+mod names_tests;
+
+#[cfg(test)]
+#[path = "download_sibling_tests.rs"]
+mod download_sibling_tests;
+
+#[cfg(test)]
+#[path = "records_tests.rs"]
+mod records_tests;
+
+#[cfg(test)]
+#[path = "record_wait_tests.rs"]
+mod record_wait_tests;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -62,7 +83,9 @@ use futures::{FutureExt, StreamExt, TryStreamExt};
 use octo_core::common::layout::Field;
 use octo_core::common::{LayoutKind, PathHelper, SongIdentity, TagSnapshot, dotnet};
 use octo_core::fingerprint::VerificationResult;
-use octo_core::fingerprint::heart_gate::{AcquisitionOrigin, HeardSource, HeartGate};
+use octo_core::fingerprint::heart_gate::{
+    AcquisitionOrigin, ExpectedSeconds, HeardSource, HeartGate, WaitingFor,
+};
 use octo_core::fingerprint::verification::RecordingProof;
 use octo_core::models::domain::{Album, Song};
 use octo_core::models::download::{AcquisitionHeard, DownloadHistoryEntry, DownloadInfo, DownloadStatus};
@@ -71,6 +94,7 @@ use octo_core::settings::{
     DownloadMode, DownloadSource, LibraryAction, SettingsStore, SoulseekSettings, StorageMode,
     SubsonicSettings,
 };
+use octo_core::soulseek::SoulseekRouting;
 use octo_core::tagging::{AlbumTagContext, ReleaseIdentifier};
 use octo_media::audio::{ILoudnessMeter, Loudness};
 use octo_media::tags::TagWriterExtras;
@@ -81,9 +105,15 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::services::common::acquisition_tracker::{acquisition_event_kinds, key_of};
+use crate::services::common::expected_length::{
+    DownloadAsk, ExpectedOutcome, LengthCatalog, as_i32, asks_bulk_first, expected_for, settle_gates,
+};
+use crate::services::common::heart_acquisition_coordinator::waiting_line;
+use crate::services::common::recent_placements::PlacedScope;
+use crate::services::common::shown_names;
 use crate::services::common::{
     AcquisitionHeld, AcquisitionPlace, AcquisitionState, AcquisitionTracker, AlbumGates, DownloadArrivals,
-    DownloadConcurrency, DownloadPicks, GateLedger, SoundDeny, acquisition_key,
+    DownloadConcurrency, DownloadPicks, GateLedger, SharedWanted, SoundDeny, acquisition_key,
 };
 use crate::services::cover_art::DownloadCoverResolver;
 use crate::services::family::FamilyPlacement;
@@ -207,6 +237,18 @@ pub struct TrackDownload {
     /// Other people of the hold judge the same held files on requests of their own: a held file
     /// this download's gates refuse stays for them.
     pub held_for_others: bool,
+    /// The file came from a hit only the search by title alone returned, so its own artist tags
+    /// are held to the song's.
+    pub artist_free: bool,
+    /// The import rule holds a replacement's file to its own gate's R: R is the original's own
+    /// recording, or the replacement is a Wrong version.
+    pub import_rule: bool,
+    /// The gates' R built from names alone was asked of MusicBrainz again (once per download).
+    pub names_rerun: bool,
+    /// The one length this download checks files against, worked out before it took the lock.
+    pub expected_seconds: octo_core::fingerprint::heart_gate::ExpectedSeconds,
+    /// The catalog a joiner's gate's expectation is worked out with.
+    pub lengths: Option<Arc<dyn LengthCatalog>>,
 }
 
 impl TrackDownload {
@@ -228,6 +270,21 @@ impl TrackDownload {
             merge_gates(&mut self.gates, live);
         }
     }
+
+    /// [`Self::refresh_gates`], each gate given its expectation when it joined without one, over
+    /// the song's `routing`. A file is judged now: a catalog that cannot answer gives the bulk
+    /// lane's answer.
+    pub async fn refresh_settled(&mut self, routing: Option<&SoulseekRouting>) {
+        self.refresh_gates();
+        settle_gates(&mut self.gates, routing, self.lengths.as_deref(), false).await;
+    }
+
+    /// [`Self::current_gates`], settled as [`Self::refresh_settled`] settles them.
+    pub async fn current_settled(&self, routing: Option<&SoulseekRouting>) -> Vec<HeartGate> {
+        let mut gates = self.current_gates();
+        settle_gates(&mut gates, routing, self.lengths.as_deref(), false).await;
+        gates
+    }
 }
 
 /// Adds each of `live` to `gates`: a gate of a person and origin `gates` has already takes that
@@ -237,7 +294,16 @@ fn merge_gates(gates: &mut Vec<HeartGate>, live: Vec<HeartGate>) {
         match gates.iter_mut().find(|known| {
             known.origin == gate.origin && dotnet::eq_ignore_case(known.user.trim(), gate.user.trim())
         }) {
-            Some(known) => *known = gate,
+            // A joiner's gate of the same person, origin and R that arrives with no expectation
+            // worked out keeps the one this download already worked out.
+            Some(known) => {
+                let kept = known.expected_seconds;
+                let same_r = known.r == gate.r;
+                *known = gate;
+                if same_r && kept.is_computed() && !known.expected_seconds.is_computed() {
+                    known.expected_seconds = kept;
+                }
+            }
             None => gates.push(gate),
         }
     }
@@ -361,10 +427,18 @@ fn judged_by_own(place: &AcquisitionPlace) -> bool {
     }
 }
 
-/// The notice queue's review: ask one person about a download they can settle by listening. False
-/// when it was already asked.
+/// The notice queue's review: ask one person about a download they can settle by listening.
+/// `asker`: they asked for the download, rather than keeping the library because nobody on the
+/// allowlist asked. False when it was already asked.
 pub trait ReviewQueue: Send + Sync {
-    fn add_review(&self, owner: &str, local_path: &str, song: &Song, verdict: &VerificationResult) -> bool;
+    fn add_review(
+        &self,
+        owner: &str,
+        local_path: &str,
+        song: &Song,
+        verdict: &VerificationResult,
+        asker: bool,
+    ) -> bool;
 }
 
 /// Held by every change to playlist files: the library tidy's follows and its undo, and a
@@ -438,6 +512,9 @@ pub struct DownloadServices {
     pub family: Option<Arc<dyn FamilyPlacement>>,
     /// Told of every song whose file lands in the music folder.
     pub arrivals: Option<Arc<DownloadArrivals>>,
+    /// The files placed lately that the library server may not list yet, which the next song of
+    /// the same album joins.
+    pub recent_placements: Option<Arc<crate::services::common::recent_placements::RecentPlacements>>,
     /// The songs fetched ahead of their play, which a heart takes instead of downloading again.
     pub prefetched: Option<Arc<dyn PrefetchedFiles>>,
     /// The gates of the album chains that run now: a walk of a hearted album files each track by
@@ -446,6 +523,8 @@ pub struct DownloadServices {
     /// What each outside song plays from: a song fetched ahead is taken only when it is the
     /// version chosen for the song.
     pub id_registry: Option<Arc<crate::services::soulseek::ExternalIdRegistry>>,
+    /// The catalog a download's expectation asks; Deezer's (`deezer`) when None.
+    pub lengths: Option<Arc<dyn crate::services::common::expected_length::LengthCatalog>>,
 }
 
 /// Everything a single download is asked with beyond its provider and id: the optional
@@ -476,6 +555,17 @@ pub struct DownloadOptions {
     /// tagged, and nothing else (no registration, fetched-songs log, notice or scan).
     pub prefetch: bool,
     pub ahead_folder: Option<PathBuf>,
+    /// Stops this download's waits for the lock and for another download of the song, though not
+    /// its transfer once it runs: a walk's, which starts nothing new once it is stopped.
+    pub wait_stop: Option<CancellationToken>,
+}
+
+/// Ends once `stop` is canceled; never when there is none.
+async fn stopped(stop: Option<&CancellationToken>) {
+    match stop {
+        Some(stop) => stop.cancelled().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// A song being fetched ahead is not waited for by another download ahead of it.
@@ -501,7 +591,7 @@ fn kept_heart(place: &AcquisitionPlace, song: &Song) -> Option<KeptHeart> {
     // A file kept anyway is the heard audio itself when its person's gate heard something: the
     // keep lands nothing else for them.
     let as_heard = verification.is_some_and(|verification| match verification.proof {
-        RecordingProof::AsHeard { .. } => true,
+        RecordingProof::AsHeard { .. } | RecordingProof::KeptByYouAsOctoPlays => true,
         RecordingProof::KeptByYou => first.heard.is_some(),
         _ => false,
     });
@@ -523,6 +613,7 @@ fn kept_heart(place: &AcquisitionPlace, song: &Song) -> Option<KeptHeart> {
         seconds: verification
             .map(|verification| verification.duration_seconds)
             .filter(|seconds| *seconds > 0),
+        server_made: first.heard.as_ref().is_some_and(|heard| heard.server_made),
     })
 }
 
@@ -543,7 +634,12 @@ fn heard_an_ahead_copy(place: &AcquisitionPlace) -> bool {
 fn kept_by_you(song: &mut Song) {
     let mut verification = song.verification.take().map(|kept| *kept).unwrap_or_default();
     if verification.proof != RecordingProof::Proven {
-        verification.proof = RecordingProof::KeptByYou;
+        // A keep of the version Octo plays says so, as Octo's own keep of it does.
+        verification.proof = if matches!(verification.proof, RecordingProof::AsHeard { by_octo: true, .. }) {
+            RecordingProof::KeptByYouAsOctoPlays
+        } else {
+            RecordingProof::KeptByYou
+        };
         verification.verdict = octo_core::fingerprint::VerificationVerdict::Inconclusive;
         verification.recording_id = None;
         verification.candidate_recording_id = None;
@@ -567,6 +663,8 @@ struct RunningWalk {
     requested_by: Option<Vec<String>>,
     /// The track the walk leaves out, or empty for none.
     exclude: String,
+    /// Stops the walk before its next track.
+    stop: CancellationToken,
     answer: watch::Receiver<Option<bool>>,
 }
 
@@ -591,6 +689,228 @@ async fn walk_ended(running: &mut watch::Receiver<Option<bool>>) -> Option<bool>
     *running.borrow()
 }
 
+/// What a download's record reads once the download ended without saying how: it panicked, or its
+/// future was dropped.
+const DOWNLOAD_STOPPED: &str = "The download stopped before it finished";
+
+/// A download's record, which download it is, and, once it ended, when.
+struct DownloadRecord {
+    info: DownloadInfo,
+    /// Only the download with this number ends the record.
+    number: u64,
+    finished: Option<tokio::time::Instant>,
+    /// Whether someone who wants the file in the shared library has joined the download's request:
+    /// from then on it is no download for members' own libraries alone.
+    shared: SharedWanted,
+}
+
+/// The records, and the number the next one takes.
+#[derive(Default)]
+struct RecordMap {
+    records: HashMap<String, DownloadRecord>,
+    last_number: u64,
+}
+
+/// Every download in progress by song id, and each finished one for a while after, so a waiter
+/// and a walk can read how it ended. A finished record goes once it is older than the keep time,
+/// and past [`DownloadRecords::MOST_FINISHED`] the oldest finished go first; a download in
+/// progress is never let go. Pruned as a record is added, so a server that downloads nothing
+/// keeps what it had and no more. A record is ended only by its own download, through the
+/// [`DownloadGuard`] its start gives, and every end wakes whoever waits on a record.
+#[derive(Default)]
+struct DownloadRecords {
+    map: Mutex<RecordMap>,
+    ended: tokio::sync::Notify,
+}
+
+impl DownloadRecords {
+    /// How many finished records are kept at most.
+    const MOST_FINISHED: usize = 1_000;
+
+    /// The song's record as it reads now.
+    fn get(&self, song_id: &str) -> Option<DownloadInfo> {
+        let map = self.map.lock();
+        let record = map.records.get(song_id)?;
+        let mut info = record.info.clone();
+        info.pool_only = info.pool_only && !record.shared.now();
+        Some(info)
+    }
+
+    fn is_in_progress(&self, song_id: &str) -> bool {
+        self.map
+            .lock()
+            .records
+            .get(song_id)
+            .is_some_and(|record| record.info.status == DownloadStatus::InProgress)
+    }
+
+    fn any_in_progress(&self) -> bool {
+        self.map
+            .lock()
+            .records
+            .values()
+            .any(|record| record.info.status == DownloadStatus::InProgress)
+    }
+
+    /// How many records there are.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.lock().records.len()
+    }
+
+    /// Wakes on the next end of any record once enabled; armed before a record is read, so an end
+    /// that lands after the read still wakes it.
+    fn ended(&self) -> tokio::sync::futures::Notified<'_> {
+        self.ended.notified()
+    }
+
+    /// Starts the record of a download, after letting go of the finished records past their time.
+    /// `shared` tells the record when someone who wants the file in the shared library joins.
+    fn start(
+        &self,
+        song_id: String,
+        info: DownloadInfo,
+        shared: SharedWanted,
+        now: tokio::time::Instant,
+        keep_for: Duration,
+    ) -> DownloadGuard<'_> {
+        let mut map = self.map.lock();
+        map.prune(now, keep_for);
+        map.last_number += 1;
+        let number = map.last_number;
+        map.records.insert(
+            song_id.clone(),
+            DownloadRecord {
+                info,
+                number,
+                finished: None,
+                shared,
+            },
+        );
+        DownloadGuard {
+            records: self,
+            song_id,
+            number,
+        }
+    }
+}
+
+/// A download's hold on its own record. It ends that record, and no other, when the download says
+/// how it ended, or else when it is dropped (the download panicked, or its future was dropped): a
+/// download ahead then leaves no record, and any other reads as failed.
+struct DownloadGuard<'a> {
+    records: &'a DownloadRecords,
+    song_id: String,
+    number: u64,
+}
+
+impl DownloadGuard<'_> {
+    /// Ends the record as done, with its file. The guard stays: an error after this still marks
+    /// the record failed.
+    fn complete(&self, path: &str, now: tokio::time::Instant) {
+        self.end(now, |info| {
+            info.status = DownloadStatus::Completed;
+            info.local_path = Some(path.to_string());
+            info.completed_at = Some(Utc::now());
+        });
+    }
+
+    /// Ends the record as failed, with why.
+    fn fail(self, message: String, now: tokio::time::Instant) {
+        self.end(now, |info| {
+            info.status = DownloadStatus::Failed;
+            info.error_message = Some(message);
+        });
+    }
+
+    /// Lets the record go: a download ahead leaves none behind.
+    fn remove(self) {
+        let removed = {
+            let mut map = self.records.map.lock();
+            let own = map
+                .records
+                .get(&self.song_id)
+                .is_some_and(|record| record.number == self.number);
+            own && map.records.remove(&self.song_id).is_some()
+        };
+        if removed {
+            self.records.ended.notify_waiters();
+        }
+    }
+
+    fn end(&self, now: tokio::time::Instant, how: impl FnOnce(&mut DownloadInfo)) {
+        {
+            let mut map = self.records.map.lock();
+            let Some(record) = map
+                .records
+                .get_mut(&self.song_id)
+                .filter(|record| record.number == self.number)
+            else {
+                return;
+            };
+            record.finished = Some(now);
+            how(&mut record.info);
+        }
+        self.records.ended.notify_waiters();
+    }
+}
+
+impl Drop for DownloadGuard<'_> {
+    fn drop(&mut self) {
+        let ended = {
+            let mut map = self.records.map.lock();
+            let open = map.records.get(&self.song_id).and_then(|record| {
+                (record.number == self.number && record.info.status == DownloadStatus::InProgress)
+                    .then_some(record.info.ahead)
+            });
+            match open {
+                Some(true) => {
+                    map.records.remove(&self.song_id);
+                }
+                Some(false) => {
+                    if let Some(record) = map.records.get_mut(&self.song_id) {
+                        record.finished = Some(tokio::time::Instant::now());
+                        record.info.status = DownloadStatus::Failed;
+                        record.info.error_message = Some(DOWNLOAD_STOPPED.to_string());
+                    }
+                }
+                None => {}
+            }
+            open.is_some()
+        };
+        if ended {
+            self.records.ended.notify_waiters();
+        }
+    }
+}
+
+impl RecordMap {
+    fn prune(&mut self, now: tokio::time::Instant, keep_for: Duration) {
+        self.records.retain(|_, record| {
+            record
+                .finished
+                .is_none_or(|at| now.saturating_duration_since(at) < keep_for)
+        });
+        let finished = self
+            .records
+            .values()
+            .filter(|record| record.finished.is_some())
+            .count();
+        if finished <= DownloadRecords::MOST_FINISHED {
+            return;
+        }
+        let mut oldest: Vec<(tokio::time::Instant, String)> = self
+            .records
+            .iter()
+            .filter_map(|(id, record)| record.finished.map(|at| (at, id.clone())))
+            .collect();
+        oldest.sort();
+        for (_, id) in oldest.into_iter().take(finished - DownloadRecords::MOST_FINISHED) {
+            self.records.remove(&id);
+        }
+    }
+}
+
 /// Abstract base class for download services, as a struct: common download logic, tracking,
 /// and metadata writing. The backend implements provider-specific download and authentication.
 pub struct BaseDownloadService {
@@ -609,12 +929,14 @@ pub struct BaseDownloadService {
     configured_download_path: String,
     cache_path: String,
 
-    /// Shared because the album walk reads this WITHOUT holding the download lock while a
-    /// request can be writing to it under the lock.
-    active_downloads: Mutex<HashMap<String, DownloadInfo>>,
-    /// The albums being fetched song by song outside a walk, newest last: their tracks are
-    /// filed and tagged as one walk's would be.
-    held_albums: Mutex<Vec<Arc<AlbumTagContext<Loudness>>>>,
+    /// Locked on their own because the album walk reads them WITHOUT holding the download lock
+    /// while a request can be writing to them under the lock.
+    active_downloads: DownloadRecords,
+    /// The albums being fetched song by song outside a walk, each by its hold number, newest
+    /// last: their tracks are filed and tagged as one walk's would be.
+    held_albums: Mutex<Vec<(u64, Arc<AlbumTagContext<Loudness>>)>>,
+    /// The number the next hold of an album listing takes.
+    next_hold: AtomicU64,
     /// The albums being walked, by external id, each with its walk's source, people and answer. A
     /// walk asked for while one of the same album runs waits for that one: two walks side by side
     /// would each queue a batch for the same songs, and the second would orphan the first.
@@ -624,9 +946,16 @@ pub struct BaseDownloadService {
 
     identifier: OnceLock<Arc<ReleaseIdentifier>>,
 
+    /// The library the download joins a single to when no album folder holds its album, set once
+    /// the app has built it. Empty, the download never looks at the library.
+    library_sources: OnceLock<library_sibling::LibrarySources>,
+
     /// How long the catalog may take to list a song's album, when only that listing can say how
     /// many discs the album has.
     disc_count_wait: Mutex<Duration>,
+
+    /// How long a finished download's record is kept for a waiter or a walk to read.
+    finished_for: Mutex<Duration>,
 
     /// The cover lines written to the downloads log, for tests.
     #[cfg(test)]
@@ -634,11 +963,21 @@ pub struct BaseDownloadService {
     /// Run by a placement once its target is settled, before anything is made or moved, for tests.
     #[cfg(test)]
     pub(crate) settle_pause: Mutex<Option<SettlePause>>,
+    /// How many times a download met the lock taken or the same song's download running, for tests.
+    #[cfg(test)]
+    pub(crate) waits_on_another: watch::Sender<u64>,
+    /// Run by a waiter on a record after it read the record and before it waits, for tests.
+    #[cfg(test)]
+    pub(crate) wait_pause: Mutex<Option<WaitPause>>,
 }
 
 /// What a test runs once a placement has settled its target (the path it would move to).
 #[cfg(test)]
 pub(crate) type SettlePause = Arc<dyn Fn(String) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// What a test runs between a record waiter's read of the record and its wait.
+#[cfg(test)]
+pub(crate) type WaitPause = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
 impl BaseDownloadService {
     /// The finalize phase runs under the download lock, so past this it is logged with its stage
@@ -647,6 +986,14 @@ impl BaseDownloadService {
 
     /// How long the catalog may take to list an album for its disc count.
     const DISC_COUNT_WAIT: Duration = Duration::from_secs(10);
+
+    /// How long a finished download's record is kept, unless set otherwise.
+    const FINISHED_FOR: Duration = Duration::from_secs(10 * 60);
+
+    /// Sets how long a finished download's record is kept.
+    pub fn set_finished_for(&self, keep: Duration) {
+        *self.finished_for.lock() = keep;
+    }
 
     /// Sets how long the catalog may take to list an album for its disc count.
     pub fn set_disc_count_wait(&self, wait: Duration) {
@@ -696,16 +1043,23 @@ impl BaseDownloadService {
             services,
             configured_download_path,
             cache_path,
-            active_downloads: Mutex::new(HashMap::new()),
+            active_downloads: DownloadRecords::default(),
             held_albums: Mutex::new(Vec::new()),
+            next_hold: AtomicU64::new(1),
             album_walks: Mutex::new(HashMap::new()),
             download_lock: Semaphore::new(1),
             identifier: OnceLock::new(),
+            library_sources: OnceLock::new(),
             disc_count_wait: Mutex::new(Self::DISC_COUNT_WAIT),
+            finished_for: Mutex::new(Self::FINISHED_FOR),
             #[cfg(test)]
             cover_steps: Mutex::new(Vec::new()),
             #[cfg(test)]
             settle_pause: Mutex::new(None),
+            #[cfg(test)]
+            waits_on_another: watch::Sender::new(0),
+            #[cfg(test)]
+            wait_pause: Mutex::new(None),
         });
 
         for dir in [service.download_path(), service.cache_path.clone()] {
@@ -873,10 +1227,71 @@ impl BaseDownloadService {
 
     /// The download record of a song id, if one is active.
     pub fn active_download(&self, song_id: &str) -> Option<DownloadInfo> {
-        self.active_downloads.lock().get(song_id).cloned()
+        self.active_downloads.get(song_id)
     }
 
     // ---- the download ---------------------------------------------------------------------
+
+    /// The download's expectation, before its lock: the gates built or saved without one get
+    /// theirs first (kept in `options`, so the download judges with them), then [`expected_for`]
+    /// with the length its queuer carried. A keep, or a download of files already held or landed,
+    /// judges what is here and never waits on a catalog; work nobody waits on (a download ahead,
+    /// a cache fill, a replacement, an import) asks the bulk lane first. None while a catalog a
+    /// gate's person would hold for could not answer.
+    async fn settle_expectation(
+        &self,
+        external_id: &str,
+        options: &mut DownloadOptions,
+        is_cache: bool,
+    ) -> Option<ExpectedSeconds> {
+        let routing = self
+            .services
+            .id_registry
+            .as_ref()
+            .and_then(|ids| ids.peek_song(external_id))
+            .map(|routing| routing.snapshot());
+        let lengths = self.length_catalog();
+        let catalog = lengths.as_deref();
+        let may_wait = !options.place.keep_anyway
+            && options.place.held_files.is_empty()
+            && options.place.landed.is_empty();
+        let settled = settle_gates(&mut options.place.gates, routing.as_ref(), catalog, may_wait).await?;
+        let ask = DownloadAsk {
+            carried: options.place.expected_seconds,
+            bulk_first: options.prefetch
+                || is_cache
+                || options.replacement.is_some()
+                || options.place.origin.is_some_and(asks_bulk_first),
+            may_wait,
+            first_settled: settled.contains(&0),
+        };
+        let outcome = expected_for(ask, &options.place.gates, routing.as_ref(), catalog).await;
+        (outcome != ExpectedOutcome::Wait).then(|| outcome.stored())
+    }
+
+    /// The catalog an expectation is asked of: the one given, else Deezer.
+    fn length_catalog(&self) -> Option<Arc<dyn LengthCatalog>> {
+        self.services.lengths.clone().or_else(|| {
+            self.services
+                .deezer
+                .clone()
+                .map(|deezer| deezer as Arc<dyn LengthCatalog>)
+        })
+    }
+
+    /// Works out the expectation of each of `gates` (of the song `external_id`) built or saved
+    /// without one, before a file already here is judged by them: the bulk lane's answer when a
+    /// catalog cannot answer.
+    pub(crate) async fn settle_for_judging(&self, external_id: &str, gates: &mut [HeartGate]) {
+        let routing = self
+            .services
+            .id_registry
+            .as_ref()
+            .and_then(|ids| ids.peek_song(external_id))
+            .map(|routing| routing.snapshot());
+        let lengths = self.length_catalog();
+        settle_gates(gates, routing.as_ref(), lengths.as_deref(), false).await;
+    }
 
     /// Internal method for downloading a song with control over album download triggering.
     pub async fn download_song_internal(
@@ -908,10 +1323,27 @@ impl BaseDownloadService {
         // ahead.
         let silence = options.suppress_notify || is_cache || options.prefetch;
 
+        // The one length this download checks its files against, worked out before the lock so a
+        // slow catalog never holds the other downloads up. A catalog that could not answer holds
+        // a download one of whose people would hold for Deezer, before anything else runs.
+        let Some(expected) = self.settle_expectation(external_id, &mut options, is_cache).await else {
+            return Err(AcquisitionHeld {
+                waiting_for: WaitingFor::Deezer,
+                line: waiting_line(WaitingFor::Deezer).to_string(),
+                files: Vec::new(),
+                lidarr: Vec::new(),
+                users: Vec::new(),
+            }
+            .into());
+        };
+
         // Acquire the lock BEFORE checking existence to prevent races with concurrent requests.
         // The in-progress branch lets go early so it can wait without holding it; dropping the
         // permit is the release, so it can never be released twice.
-        let mut permit = Some(self.lock(cancellation_token).await?);
+        let mut permit = Some(self.lock(cancellation_token, options.wait_stop.as_ref()).await?);
+        // This download's own record once it starts one, ended by it however it ends: a panic or
+        // a dropped future ends it too.
+        let mut record = None;
 
         // A download ahead has no row of its own; its lines go only to a heart's row that runs.
         let _hushed = options
@@ -925,7 +1357,9 @@ impl BaseDownloadService {
                 &options,
                 is_cache,
                 silence,
+                expected,
                 &mut permit,
+                &mut record,
                 cancellation_token,
             )
             .await;
@@ -937,16 +1371,22 @@ impl BaseDownloadService {
                 // A download ahead leaves no record behind, so a heart waiting on it goes on to
                 // get the song itself.
                 if options.prefetch {
-                    self.active_downloads.lock().remove(&song_id);
+                    if let Some(record) = record.take() {
+                        record.remove();
+                    }
                     info!("Downloading {song_id} ahead failed: {e:#}");
                     return Err(e);
                 }
-                if let Some(info) = self.active_downloads.lock().get_mut(&song_id) {
-                    info.status = DownloadStatus::Failed;
-                    info.error_message = Some(e.to_string());
+                // Only a record of its own says it failed: a download that failed before it
+                // started one (waiting, or refused) leaves the song's record to its download.
+                if let Some(record) = record.take() {
+                    record.fail(e.to_string(), tokio::time::Instant::now());
                 }
                 if e.downcast_ref::<ReplacementRejectedException>().is_some() {
                     info!("Replacement download {song_id} refused: {e}");
+                } else if e.downcast_ref::<OperationCanceled>().is_some() {
+                    // Stopped, or stopped waiting: not a failure.
+                    info!("Download of {song_id} stopped");
                 } else {
                     error!("Download failed for {song_id}: {e:#}");
                 }
@@ -982,11 +1422,58 @@ impl BaseDownloadService {
         Some(existing)
     }
 
-    async fn lock(&self, cancellation_token: &CancellationToken) -> anyhow::Result<SemaphorePermit<'_>> {
+    /// The download lock, until `cancellation_token` or `stop` is canceled.
+    async fn lock(
+        &self,
+        cancellation_token: &CancellationToken,
+        stop: Option<&CancellationToken>,
+    ) -> anyhow::Result<SemaphorePermit<'_>> {
+        #[cfg(test)]
+        if self.download_lock.available_permits() == 0 {
+            self.waits_on_another.send_modify(|waits| *waits += 1);
+        }
         tokio::select! {
             biased;
             _ = cancellation_token.cancelled() => Err(OperationCanceled.into()),
+            _ = stopped(stop) => Err(OperationCanceled.into()),
             permit = self.download_lock.acquire() => Ok(permit.expect("the download lock is never closed")),
+        }
+    }
+
+    /// Waits until the song's download in progress ends, however it ends. The wake is armed before
+    /// the record is read, so an end that lands between the read and the wait still wakes it.
+    /// Canceled by `cancellation_token`, or by `stop` when the waiter has one.
+    async fn wait_for_record(
+        &self,
+        song_id: &str,
+        cancellation_token: &CancellationToken,
+        stop: Option<&CancellationToken>,
+    ) -> anyhow::Result<()> {
+        #[cfg(test)]
+        self.waits_on_another.send_modify(|waits| *waits += 1);
+        loop {
+            let mut ended = std::pin::pin!(self.active_downloads.ended());
+            ended.as_mut().enable();
+            if !self.is_in_progress(song_id) {
+                return Ok(());
+            }
+            #[cfg(test)]
+            self.at_record_wait().await;
+            tokio::select! {
+                biased;
+                _ = cancellation_token.cancelled() => return Err(OperationCanceled.into()),
+                _ = stopped(stop) => return Err(OperationCanceled.into()),
+                _ = ended => {}
+            }
+        }
+    }
+
+    /// The test's pause between a record waiter's read and its wait, when one is set.
+    #[cfg(test)]
+    async fn at_record_wait(&self) {
+        let pause = self.wait_pause.lock().clone();
+        if let Some(pause) = pause {
+            pause().await;
         }
     }
 
@@ -1052,7 +1539,9 @@ impl BaseDownloadService {
         options: &DownloadOptions,
         is_cache: bool,
         silence: bool,
+        expected: ExpectedSeconds,
         permit: &mut Option<SemaphorePermit<'a>>,
+        record: &mut Option<DownloadGuard<'a>>,
         cancellation_token: &CancellationToken,
     ) -> anyhow::Result<String> {
         // The family pool, while Family is on. A member's download lands there and is linked
@@ -1060,6 +1549,11 @@ impl BaseDownloadService {
         let family = self.services.family.as_ref().filter(|f| f.pool_root().is_some());
         let pool_members = options.place.pool_members.clone().filter(|_| family.is_some());
         let flac_only = options.place.flac_only;
+        // The library's copy is read now, while the file is fetched, when it is old or there is
+        // none: the song joins an album of it once the file has landed.
+        if !is_cache && !options.prefetch && options.replacement.is_none() {
+            self.warm_library();
+        }
         // A member's download waits while the pool folder is not the disk Octo placed members'
         // downloads on (its disk is not mounted).
         if let Some(family) = family
@@ -1119,26 +1613,45 @@ impl BaseDownloadService {
             info!("Download already in progress for {song_id}, waiting...");
             // Let go of the lock while waiting.
             *permit = None;
-            while self.is_in_progress(song_id) {
-                tokio::select! {
-                    biased;
-                    _ = cancellation_token.cancelled() => return Err(OperationCanceled.into()),
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                }
-            }
+            let stop = options.wait_stop.as_ref();
+            self.wait_for_record(song_id, cancellation_token, stop).await?;
             let active = self.active_download(song_id);
-            if let Some(DownloadInfo {
-                status: DownloadStatus::Completed,
-                local_path: Some(path),
-                ..
-            }) = &active
+            // One into members' own libraries alone left the shared library without the song,
+            // however it ended: a download for the shared library starts over, and takes the copy
+            // it left or fetches its own.
+            let members_alone =
+                pool_members.is_none() && !is_cache && active.as_ref().is_some_and(|active| active.pool_only);
+            if !members_alone
+                && let Some(DownloadInfo {
+                    status: DownloadStatus::Completed,
+                    local_path: Some(path),
+                    ..
+                }) = &active
             {
                 return Ok(path.clone());
             }
+            // A walk's track (one with a stop of its own) that waited on a download that failed
+            // gets the song itself rather than give up with that download's error.
+            let failed_for_walk = stop.is_some()
+                && active
+                    .as_ref()
+                    .is_some_and(|active| active.status == DownloadStatus::Failed);
             // A download ahead ended, leaving no record: its file (if it got one) is in the
             // folder, so this download starts over, and takes it from there.
-            if active.is_none() {
-                *permit = Some(self.lock(cancellation_token).await?);
+            if members_alone || failed_for_walk || active.is_none() {
+                *permit = Some(self.lock(cancellation_token, stop).await?);
+                // Someone who wants the file in the shared library joined that download since:
+                // its file is the shared library's.
+                if members_alone
+                    && let Some(DownloadInfo {
+                        status: DownloadStatus::Completed,
+                        local_path: Some(path),
+                        pool_only: false,
+                        ..
+                    }) = self.active_download(song_id)
+                {
+                    return Ok(path);
+                }
                 return Box::pin(self.download_locked(
                     external_provider,
                     external_id,
@@ -1146,7 +1659,9 @@ impl BaseDownloadService {
                     options,
                     is_cache,
                     silence,
+                    expected,
                     permit,
+                    record,
                     cancellation_token,
                 ))
                 .await;
@@ -1227,7 +1742,12 @@ impl BaseDownloadService {
             )
         });
 
+        // The song carries the download's expectation as its length from here on.
+        song.duration = as_i32(&expected);
+        let lengths = self.length_catalog();
         let new_download = |song: Song| TrackDownload {
+            expected_seconds: expected,
+            lengths: lengths.clone(),
             track_id: external_id.to_string(),
             song,
             suppress_notify: silence,
@@ -1251,6 +1771,9 @@ impl BaseDownloadService {
             keep_anyway: options.place.keep_anyway,
             keep_for: options.place.keep_for.clone(),
             held_for_others: options.place.held_for_others,
+            artist_free: false,
+            import_rule: options.place.import_rule,
+            names_rerun: false,
         };
 
         // A file of the song that landed for someone else while this request waited behind theirs
@@ -1425,7 +1948,8 @@ impl BaseDownloadService {
             return Ok(path);
         }
 
-        self.active_downloads.lock().insert(
+        let keep_for = *self.finished_for.lock();
+        *record = Some(self.active_downloads.start(
             song_id.to_string(),
             DownloadInfo {
                 song_id: song_id.to_string(),
@@ -1434,9 +1958,13 @@ impl BaseDownloadService {
                 status: DownloadStatus::InProgress,
                 started_at: Utc::now(),
                 ahead: options.prefetch,
+                pool_only: pool_members.is_some() && !options.prefetch,
                 ..Default::default()
             },
-        );
+            options.place.live_shared.clone(),
+            tokio::time::Instant::now(),
+            keep_for,
+        ));
 
         // The TRANSFER is cancellable. Everything below it is the FINALIZE phase and
         // deliberately is not: once bytes exist on disk, tagging, registration and the rescan
@@ -1609,6 +2137,10 @@ impl BaseDownloadService {
             .and_then(|family| family.pool_root());
         let _ = requested.placing.set(Placing {
             walk: options.album_context.is_some(),
+            scope: PlacedScope::of(pool_members.as_deref().filter(|_| placing_root.is_some())),
+            // Not for a fetch ahead, a cache fill or a replacement, which are no new song of the
+            // library.
+            library_route: !is_cache && !options.prefetch && options.replacement.is_none(),
             ..self.placing_for(placing_root.as_deref())
         });
 
@@ -1776,14 +2308,19 @@ impl BaseDownloadService {
             song.layout_values = Some(values);
         }
         if ahead_folder.is_some() {
-            return Ok(self.keep_ahead(
+            let kept = self.keep_ahead(
                 external_provider,
                 external_id,
-                song_id,
                 &local_path,
                 song,
                 (fetched_from.as_deref(), fetched_video.as_deref()),
-            ));
+            );
+            // A download ahead leaves no record behind, so a heart waiting on it takes the file
+            // from the folder.
+            if let Some(record) = record.take() {
+                record.remove();
+            }
+            return Ok(kept);
         }
         if let Some(replacement) = &options.replacement {
             placement = self
@@ -1843,11 +2380,22 @@ impl BaseDownloadService {
         if !is_cache && let Some(arrivals) = &self.services.arrivals {
             arrivals.arrived(&key_of(external_provider, external_id), &local_path);
         }
+        // A file filed in the library (not one held back, which has no layout values, and not a
+        // replacement, which noted its own place) is kept as placed until the library lists it.
+        if !is_cache
+            && options.replacement.is_none()
+            && let Some(values) = song.layout_values.as_deref()
+        {
+            let scope = PlacedScope::of(pool_members.as_deref().filter(|_| pool_root.is_some()));
+            let album_id = song
+                .joins_album
+                .as_ref()
+                .and_then(|grouping| grouping.album_id.as_deref());
+            self.note_placed(values, &local_path, scope, album_id);
+        }
 
-        if let Some(info) = self.active_downloads.lock().get_mut(song_id) {
-            info.status = DownloadStatus::Completed;
-            info.local_path = Some(local_path.clone());
-            info.completed_at = Some(Utc::now());
+        if let Some(record) = record.as_ref() {
+            record.complete(&local_path, tokio::time::Instant::now());
         }
 
         // Check if this track belongs to a playlist and update M3U.
@@ -2136,13 +2684,12 @@ impl BaseDownloadService {
     }
 
     /// The end of a download ahead: its facts beside the file in the folder (with the source it
-    /// came from and, for YouTube, its video), the folder's index told, and no record left behind,
+    /// came from and, for YouTube, its video) and the folder's index told, before its record goes,
     /// so a heart waiting on it takes the file from there.
     fn keep_ahead(
         &self,
         external_provider: &str,
         external_id: &str,
-        song_id: &str,
         local_path: &str,
         song: Song,
         (fetched_from, fetched_video): (Option<&str>, Option<&str>),
@@ -2175,7 +2722,6 @@ impl BaseDownloadService {
         if let Some(prefetched) = &self.services.prefetched {
             prefetched.kept(external_provider, external_id, path, song.verification.clone());
         }
-        self.active_downloads.lock().remove(song_id);
         info!(
             "Downloaded ahead: {} - {} ({})",
             song.artist, song.title, sidecar.format
@@ -2184,10 +2730,7 @@ impl BaseDownloadService {
     }
 
     fn is_in_progress(&self, song_id: &str) -> bool {
-        self.active_downloads
-            .lock()
-            .get(song_id)
-            .is_some_and(|info| info.status == DownloadStatus::InProgress)
+        self.active_downloads.is_in_progress(song_id)
     }
 
     // ---- the album walk -------------------------------------------------------------------
@@ -2198,32 +2741,28 @@ impl BaseDownloadService {
             .lock()
             .iter()
             .rev()
-            .find(|held| held.lists(external_id))
-            .cloned()
+            .find(|(_, held)| held.lists(external_id))
+            .map(|(_, held)| Arc::clone(held))
     }
 
     /// Holds an album's listing while its tracks are fetched song by song, each as one of a walk.
-    pub fn hold_album(&self, album: &Album) {
+    /// Answers the hold's number, which ends it.
+    pub fn hold_album(&self, album: &Album) -> u64 {
         let context = AlbumTagContext::<Loudness>::new(
             album.external_id.as_deref().or(Some(album.id.as_str())),
             &album.title,
             Some(&album.artist),
         )
         .with_listing(album);
-        self.held_albums.lock().push(Arc::new(context));
+        let hold = self.next_hold.fetch_add(1, Ordering::SeqCst);
+        self.held_albums.lock().push((hold, Arc::new(context)));
+        hold
     }
 
-    /// Ends the hold of [`Self::hold_album`]: every track fetched under it gets the album-level
-    /// tags its tracks settled on.
-    pub async fn finish_held_album(&self, album: &Album) {
-        let id = album.external_id.as_deref().unwrap_or(album.id.as_str());
-        let context = {
-            let mut held = self.held_albums.lock();
-            let at = held.iter().rposition(|context| {
-                context.catalog_album_id() == Some(id) && context.album_title() == album.title
-            });
-            at.map(|at| held.remove(at))
-        };
+    /// Ends the hold `hold` of [`Self::hold_album`]: every track fetched under it gets the
+    /// album-level tags its tracks settled on. The hold goes before anything is awaited.
+    pub async fn finish_held_album(&self, album: &Album, hold: u64) {
+        let context = self.take_held_album(hold);
         if let Some(context) = context
             && self.settle_album_tags(&context, &album.title) > 0
         {
@@ -2231,8 +2770,23 @@ impl BaseDownloadService {
         }
     }
 
+    /// Ends the hold `hold` of [`Self::hold_album`] with nothing settled: its run ended some other
+    /// way (it failed, panicked or was dropped).
+    pub fn let_go_held_album(&self, hold: u64) {
+        self.take_held_album(hold);
+    }
+
+    /// Takes the hold `hold` out of the held listings.
+    fn take_held_album(&self, hold: u64) -> Option<Arc<AlbumTagContext<Loudness>>> {
+        let mut held = self.held_albums.lock();
+        let at = held.iter().position(|(number, _)| *number == hold)?;
+        Some(held.remove(at).1)
+    }
+
     /// Every track of an album but `exclude_track_external_id`, one download each. True when
-    /// none failed. Boxed: a download can start a walk, and a walk runs downloads.
+    /// none failed and none was left out because `cancellation_token` stopped the walk: it starts
+    /// no track once canceled, and a track being fetched then is fetched to its end. Boxed: a
+    /// download can start a walk, and a walk runs downloads.
     pub fn download_remaining_album_tracks<'a>(
         &'a self,
         album_external_id: &'a str,
@@ -2260,7 +2814,8 @@ impl BaseDownloadService {
     /// the same people, and that walks every track that walk walks, answers what that walk answers,
     /// and starts no walk of its own. Any other
     /// request waits for that walk to end and then walks the album itself: its own source may find
-    /// what the running one could not, and its own people decide what it may upgrade.
+    /// what the running one could not, its own people decide what it may upgrade, and a walk that
+    /// was stopped leaves tracks out.
     async fn walk_album(
         &self,
         album_external_id: &str,
@@ -2278,6 +2833,7 @@ impl BaseDownloadService {
                         running.source == source_override
                             && running.requested_by == requested_by
                             && (running.exclude.is_empty() || running.exclude == exclude_track_external_id),
+                        running.stop.clone(),
                         running.answer.clone(),
                     )),
                     None => {
@@ -2288,6 +2844,7 @@ impl BaseDownloadService {
                                 source: source_override,
                                 requested_by: requested_by.clone(),
                                 exclude: exclude_track_external_id.to_string(),
+                                stop: cancellation_token.clone(),
                                 answer: running,
                             },
                         );
@@ -2295,7 +2852,7 @@ impl BaseDownloadService {
                     }
                 }
             };
-            let (shared, mut running) = match running {
+            let (shared, stopped, mut running) = match running {
                 Ok(answer) => break answer,
                 Err(waiting) => waiting,
             };
@@ -2310,7 +2867,7 @@ impl BaseDownloadService {
                 _ = cancellation_token.cancelled() => return Ok(false),
                 ended = walk_ended(&mut running) => ended,
             };
-            if shared {
+            if shared && !stopped.is_cancelled() {
                 // A walk that ended without an answer answers false.
                 return Ok(ended.unwrap_or(false));
             }
@@ -2455,7 +3012,8 @@ impl BaseDownloadService {
             if let Some(album_gates) = &self.services.album_gates {
                 let mut unproven = Vec::new();
                 for (id, copy) in &owned {
-                    let gates = album_gates.track_gates(&provider, album_external_id, &askers, id);
+                    let mut gates = album_gates.track_gates(&provider, album_external_id, &askers, id);
+                    self.settle_for_judging(id, &mut gates).await;
                     for gate in &gates {
                         if !self.backend.owned_passes(&copy.absolute_path, gate).await {
                             unproven.push(id.clone());
@@ -2582,13 +3140,24 @@ impl BaseDownloadService {
         {
             self.notifications.notify(summary);
         }
-        Ok(failed == 0)
+        Ok(failed == 0 && !cancellation_token.is_cancelled())
     }
 
     /// The library copy a walk's track counts as already had: any copy for a walk nobody gates;
     /// for a hearted album's track, only when each gated person's own copy is proven by their
-    /// track's gate to be the recording it must be. None when the track is to be fetched.
+    /// track's gate to be the recording it must be. None when the track is to be fetched. A walk
+    /// fetches for the shared library, so a member's copy moves there, as an owner's heart moves
+    /// it, or None when it could not be moved.
     async fn walk_owned_copy(&self, provider: &str, track_id: &str, gates: &[HeartGate]) -> Option<String> {
+        let found = self.walk_found_copy(provider, track_id, gates).await?;
+        match &self.services.family {
+            Some(family) => family.for_owner(&found).await,
+            None => Some(found),
+        }
+    }
+
+    /// [`Self::walk_owned_copy`], wherever the copy is.
+    async fn walk_found_copy(&self, provider: &str, track_id: &str, gates: &[HeartGate]) -> Option<String> {
         if gates.is_empty() {
             return self
                 .local_library
@@ -2615,19 +3184,24 @@ impl BaseDownloadService {
         first
     }
 
-    /// One track of the walk. The counters are shared by both lanes, so they move atomically.
+    /// One track of the walk; nothing once the walk is stopped. The counters are shared by both
+    /// lanes, so they move atomically.
     async fn walk_track(&self, track: &Song, walk: &Walk<'_>) {
+        if walk.cancellation_token.is_cancelled() {
+            return;
+        }
         let provider = self.provider_name();
         let track_id = external_id_of(track);
         // Each person whose heart of the album is gated judges the track's file against the
         // track's own recording, by the album's rule.
         let askers = walk.requested_by.clone().unwrap_or_default();
-        let gates = self
+        let mut gates = self
             .services
             .album_gates
             .as_ref()
             .map(|gates| gates.track_gates(provider, walk.album_external_id, &askers, track_id))
             .unwrap_or_default();
+        self.settle_for_judging(track_id, &mut gates).await;
         let attempt: anyhow::Result<()> = async {
             self.backend.ensure_routing_registered(track);
 
@@ -2645,28 +3219,27 @@ impl BaseDownloadService {
                 return Ok(());
             }
 
-            // Check if download is already in progress or recently completed.
+            // A download of the track that finished for the shared library got the walk its song.
+            // The download below waits for one in progress (for the shared library, ahead of a
+            // play, or into members' own libraries alone) and takes the file it brought, or, for
+            // one into members' own libraries alone, gets the shared library its own copy once it
+            // ends; so too after such a one finished.
             let song_id = format!("ext-{provider}-{track_id}");
-            if let Some(active) = self.active_download(&song_id) {
-                // A download ahead lands its file outside the library: the download below waits
-                // for it and keeps its file.
-                if active.status == DownloadStatus::InProgress && !active.ahead {
-                    debug!("Track {track_id} download already in progress, skipping");
-                    return Ok(());
-                }
-                if active.status == DownloadStatus::Completed {
-                    debug!("Track {track_id} already downloaded in this session, skipping");
-                    self.track(|t| {
-                        t.already_in_library(
-                            provider,
-                            track_id,
-                            Some(&track.artist),
-                            Some(&track.title),
-                            active.local_path.as_deref(),
-                        )
-                    });
-                    return Ok(());
-                }
+            if let Some(active) = self.active_download(&song_id)
+                && active.status == DownloadStatus::Completed
+                && !active.pool_only
+            {
+                debug!("Track {track_id} already downloaded in this session, skipping");
+                self.track(|t| {
+                    t.already_in_library(
+                        provider,
+                        track_id,
+                        Some(&track.artist),
+                        Some(&track.title),
+                        active.local_path.as_deref(),
+                    )
+                });
+                return Ok(());
             }
 
             info!(
@@ -2689,9 +3262,13 @@ impl BaseDownloadService {
                             gates: gates.clone(),
                             ..Default::default()
                         },
+                        // A stopped walk waits no longer for the lock or another download.
+                        wait_stop: Some(walk.cancellation_token.clone()),
                         ..Default::default()
                     },
-                    walk.cancellation_token,
+                    // A walk that stops starts no other track; this one goes on to its end once
+                    // its transfer runs, since someone else may be waiting for the same download.
+                    &CancellationToken::new(),
                 )
                 .await?;
             walk.counters.succeeded.fetch_add(1, Ordering::SeqCst);
@@ -2707,8 +3284,12 @@ impl BaseDownloadService {
         }
         .await;
         if let Err(e) = attempt {
-            // Held in the one hold path for the album's hearts: their chain files it, and no later
-            // walk of the album fetches it again.
+            // Stopped while it waited: nothing, as for any track once the walk is stopped.
+            if walk.cancellation_token.is_cancelled() && e.downcast_ref::<OperationCanceled>().is_some() {
+                return;
+            }
+            // Held in the one hold path for the album's hearts: filed as their hold now, and no
+            // later walk of the album fetches it again.
             if let Some(held) = e.downcast_ref::<AcquisitionHeld>()
                 && let Some(album_gates) = &self.services.album_gates
             {
@@ -2716,7 +3297,7 @@ impl BaseDownloadService {
                     "Track {track_id} '{}' waits in the hold path: {}",
                     track.title, held.line
                 );
-                album_gates.held(provider, walk.album_external_id, &askers, track_id, held.clone());
+                album_gates.held_and_filed(provider, walk.album_external_id, &askers, track_id, held.clone());
                 return;
             }
             warn!("Failed to download track {track_id} '{}': {e:#}", track.title);
@@ -2725,7 +3306,9 @@ impl BaseDownloadService {
             // walk picks the track up again.
             if !walk.suppress_summary {
                 let message = e.to_string();
-                self.track(|t| t.fail(provider, track_id, Some(&message)));
+                // Only the walk's own askers miss the track: another person's want of it, and one a
+                // turn of Lidarr's follow speaks for, stays open.
+                self.track(|t| t.fail_wants(provider, track_id, &askers, Some(&message)));
             }
         }
     }
@@ -2873,8 +3456,13 @@ impl BaseDownloadService {
             .map(str::to_string)
             .unwrap_or_else(|| if ext == "FLAC" { "Soulseek" } else { "YouTube" }.to_string());
         let size = std::fs::metadata(local_path).map(|m| m.len() as i64).unwrap_or(0);
-        let requested_by: Option<Vec<String>> =
-            requested_by.filter(|r| !r.is_empty()).map(<[String]>::to_vec);
+        // Who asked, as Show who asked lets the log and the notification name them: an entry
+        // written while it is off stays unnamed, also once it is turned on again.
+        let requested_by: Option<Vec<String>> = Some(shown_names::shown(
+            &self.settings.current(),
+            requested_by.unwrap_or_default(),
+        ))
+        .filter(|names| !names.is_empty());
         self.history.record(DownloadHistoryEntry {
             artist: song.artist.clone(),
             title: song.title.clone(),
@@ -2936,6 +3524,8 @@ impl BaseDownloadService {
             .filter(|user| actions.is_allowed(Some(user)))
             .cloned()
             .collect();
+        // Marked on each question, so a page that hides who asked hides only the people who did.
+        let asker = !owners.is_empty();
         if owners.is_empty() {
             owners = actions
                 .allowed_users
@@ -2945,7 +3535,7 @@ impl BaseDownloadService {
                 .collect();
         }
         for owner in owners {
-            if notices.add_review(&owner, local_path, song, verdict) {
+            if notices.add_review(&owner, local_path, song, verdict, asker) {
                 info!(
                     "Asking {owner} about '{} - {}': {}",
                     song.artist, song.title, verdict.reason
@@ -3192,16 +3782,18 @@ impl IDownloadService for BaseDownloadService {
         .await
     }
 
-    fn hold_album_listing(&self, external_provider: &str, album: &Album) {
+    fn hold_album_listing(&self, external_provider: &str, album: &Album) -> Option<u64> {
+        (external_provider == self.provider_name()).then(|| self.hold_album(album))
+    }
+
+    async fn finish_album_listing(&self, external_provider: &str, album: &Album, hold: u64) {
         if external_provider == self.provider_name() {
-            self.hold_album(album);
+            self.finish_held_album(album, hold).await;
         }
     }
 
-    async fn finish_album_listing(&self, external_provider: &str, album: &Album) {
-        if external_provider == self.provider_name() {
-            self.finish_held_album(album).await;
-        }
+    fn let_go_album_listing(&self, hold: u64) {
+        self.let_go_held_album(hold);
     }
 
     async fn download_album_with_source(
@@ -3267,11 +3859,12 @@ impl IDownloadService for BaseDownloadService {
         self.active_download(song_id)
     }
 
+    fn has_library_sources(&self) -> bool {
+        self.library_sources.get().is_some()
+    }
+
     fn has_active_downloads(&self) -> bool {
-        self.active_downloads
-            .lock()
-            .values()
-            .any(|info| info.status == DownloadStatus::InProgress)
+        self.active_downloads.any_in_progress()
     }
 
     async fn place_held(

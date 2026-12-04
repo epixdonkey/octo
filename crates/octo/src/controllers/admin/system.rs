@@ -4,6 +4,7 @@
 //! recovery levers (clear rejected peers, clear the metadata caches).
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::time::Duration;
 
 use axum::Extension;
@@ -18,7 +19,7 @@ use octo_core::lidarr::lidarr_heart_acquisition_service::{IndexerHealth, indexer
 use octo_core::settings::HeartDownloadSource;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::json_body::bind_body;
 use super::json_body::{FromBody, Shape, text_record};
@@ -32,7 +33,10 @@ use crate::services::admin::directory_browser::is_writable;
 use crate::services::admin::fetched_covers::{entry_cover_path, side_for};
 use crate::services::common::acquisition_tracker::key_of;
 use crate::services::common::heart_acquisition_coordinator::waiting_line;
+use crate::services::common::shown_names;
+use crate::services::fingerprint::acoust_id_link::LinkView;
 use crate::services::http_client_factory::{connect_failure_message, timeout_message};
+use crate::services::last_fm::last_fm_key::{self, KeyVerdict};
 use crate::services::lidarr::{CANNOT_SEE, NO_INDEXER_SEARCHES};
 use crate::services::metadata::Reach;
 use crate::services::soulseek::soulseek_link::ISoulseekLink;
@@ -46,12 +50,23 @@ pub const VERIFICATION_OFF: &str = "Octo is not checking imported downloads by t
 pub const ACOUST_ID_OFF: &str = "AcoustID is off: Octo checks what played against the catalog's own clip of each song, and keeps a copy only when it is the very master you played";
 /// The downloads card's line while a heart waits for AcoustID to answer.
 pub const ACOUST_ID_HOLDS: &str = "AcoustID is not answering; hearts wait for it";
-/// The downloads card's line once AcoustID refused the user's submission key.
-pub const SUBMISSION_KEY_REFUSED: &str = "AcoustID refused your submission key";
-/// The downloads card's line once AcoustID refused Octo's own key, set aside until the settings
-/// change.
-pub const BUILT_IN_KEY_REFUSED: &str =
-    "AcoustID refused Octo's own key. Add a free key of your own under Soulseek, Verify downloads";
+/// The downloads card's line once AcoustID refused the user key pasted in Settings.
+pub const SUBMISSION_KEY_REFUSED: &str = "AcoustID does not accept the user key you pasted. Fix or clear it under Soulseek, Verify downloads, Paste a user key instead";
+/// The downloads card's line once AcoustID refused Octo's own application key, set aside until
+/// the settings change.
+pub const BUILT_IN_KEY_REFUSED: &str = "AcoustID refused Octo's application key, so AcoustID is off. Update Octo; meanwhile an application key under Soulseek, Verify downloads, Use your own AcoustID application works";
+/// The downloads card's account line before the date lookups need a user key.
+pub const ACOUST_ID_CONNECT_BEFORE: &str =
+    "Connect your AcoustID account before January 1, 2027, so Octo keeps checking downloads by their sound";
+/// The downloads card's account line from that date.
+pub const ACOUST_ID_CONNECT_AFTER: &str =
+    "AcoustID now needs your AcoustID account to check downloads. Connect it";
+/// The downloads card's account line while AcoustID is off for want of a user key.
+pub const ACOUST_ID_NEEDS_KEY: &str = "AcoustID is off until you connect your AcoustID account";
+/// The downloads card's account line while a link waits for the person's approval.
+pub const ACOUST_ID_PENDING: &str = "Waiting for you to approve Octo on acoustid.org";
+/// The downloads card's account line for a link made through another application key.
+pub const ACOUST_ID_OTHER_APP: &str = "Your AcoustID account was connected through a different application key than Octo uses now. Connect again";
 /// The yt-dlp shim's line when it is too old to answer a fresh lookup.
 pub const OLD_SHIM: &str = "Update the yt-dlp shim so Octo can check YouTube";
 /// The setting the verification line's switch turns on.
@@ -121,6 +136,8 @@ pub async fn test_notification(State(state): State<AppState>) -> Response {
 /// entry's saved download log stays out of the list (it can run to hundreds of lines); `hasLog`
 /// says one was kept, and `downloads/log` reads it. With `q`, the kept entries matching every
 /// word of it instead (artist, title, album or path), so an older download can be looked up.
+/// `requestedBy` names who asked only while Show who asked is on; `nameHidden` says an entry keeps
+/// a name that is held back, so the page can say Hidden.
 pub async fn downloads(State(state): State<AppState>, uri: Uri) -> Response {
     let recent = match query(&uri, "q").filter(|q| !is_blank(q)) {
         Some(q) => state.download_history.search(&q, DOWNLOAD_SEARCH_LIMIT),
@@ -128,6 +145,7 @@ pub async fn downloads(State(state): State<AppState>, uri: Uri) -> Response {
     };
     // The entries are written to disk PascalCase; the API answer is camelCase, with the
     // report's dictionaries keeping their keys.
+    let settings = state.settings.current();
     let downloads: Vec<serde_json::Value> = recent
         .iter()
         .map(|entry| {
@@ -135,6 +153,20 @@ pub async fn downloads(State(state): State<AppState>, uri: Uri) -> Response {
             let mut value = camel_case_value(value, &["fields", "stageSeconds"]);
             if let Some(fields) = value.as_object_mut() {
                 fields.remove("log");
+                let stored = entry.requested_by.as_deref().unwrap_or_default();
+                let askers = shown_names::shown(&settings, stored);
+                fields.insert(
+                    "nameHidden".into(),
+                    serde_json::Value::Bool(askers.is_empty() && stored.iter().any(|name| !is_blank(name))),
+                );
+                fields.insert(
+                    "requestedBy".into(),
+                    if askers.is_empty() {
+                        serde_json::Value::Null
+                    } else {
+                        json!(askers)
+                    },
+                );
                 fields.insert(
                     "hasLog".into(),
                     serde_json::Value::Bool(entry.log.as_ref().is_some_and(|log| !log.is_empty())),
@@ -172,16 +204,18 @@ pub async fn download_cover(State(state): State<AppState>, uri: Uri) -> Response
 
 /// `GET /api/admin/acquisitions`: every hearted download in flight or ended in the last half
 /// hour, everyone's, newest first. The rows the app reads through getAcquisitions, plus the
-/// provider key, and who asked only while Record who asked is on, the rule the fetched-songs
+/// provider key, and who asked only while Show who asked is on, the rule the fetched-songs
 /// log follows too. A row says `keepAnyway` while someone waiting in its holds may keep it
 /// anyway, and `heldTracks` on a hearted album holding tracks; who may keep it is read from
-/// `acquisitions/holders`.
+/// `acquisitions/holders`. A row says `removable` while anyone's heart on it can be taken back;
+/// whose is read from the same menu (`removers`).
 pub async fn acquisitions(State(state): State<AppState>) -> Response {
-    let show_askers = state.settings.current().subsonic.record_requested_by;
+    let settings = state.settings.current();
     let coordinator = &state.heart_acquisition_coordinator;
     let held = coordinator.keep_marks("");
     // The rows someone may keep anyway now, read once for every row.
     let keepable: HashSet<String> = coordinator.keepable_rows();
+    let read = coordinator.remove_read();
     let rows: Vec<serde_json::Value> = state
         .acquisition_tracker
         .all()
@@ -192,14 +226,18 @@ pub async fn acquisitions(State(state): State<AppState>) -> Response {
             row.held_tracks = held
                 .held_tracks(&row.key)
                 .map(|count| i32::try_from(count).unwrap_or(i32::MAX));
+            // The line says a replay will not change it only while that holds for everyone.
+            held.mark_line(&mut row);
+            row.removable = !coordinator.removers_in(&read, &row.key).is_empty();
             row
         })
         .map(|row| {
             let mut fields = acquisition_json(&row);
             fields.insert("provider".into(), json!(row.provider));
             fields.insert("externalId".into(), json!(row.external_id));
-            if show_askers && !row.requested_by.is_empty() {
-                fields.insert("requestedBy".into(), json!(row.requested_by));
+            let askers = shown_names::shown(&settings, &row.requested_by);
+            if !askers.is_empty() {
+                fields.insert("requestedBy".into(), json!(askers));
             }
             serde_json::Value::Object(fields)
         })
@@ -474,20 +512,46 @@ async fn probe_sonic(state: &AppState) -> ServiceProbe {
 
 async fn probe_last_fm(state: &AppState) -> ServiceProbe {
     let key = state.settings.current().last_fm.api_key.clone();
-    // Optional: without a key search still shows your library and Deezer albums, and radio
-    // falls back to Navidrome. Red here read as a broken install.
+    // Optional: without a key search still finds outside songs and albums through Deezer, and
+    // radio uses its other sources. Red here read as a broken install.
     if key.is_empty() {
-        return ServiceProbe::new(true, "No API key, so song discovery and radio are off. Optional.")
-            .unconfigured();
+        return ServiceProbe::new(
+            true,
+            "No API key. Search finds outside songs through Deezer; Last.fm radio and scrobbling are off. Optional.",
+        )
+        .unconfigured();
+    }
+    // A key Last.fm refuses is asked nothing more here: the background probe asks again.
+    let record = state.last_fm.key();
+    if !record.usable("track.getinfo") {
+        return ServiceProbe::new(true, LAST_FM_REFUSED).warning(true);
     }
     let target = format!(
         "https://ws.audioscrobbler.com/2.0/?method=track.getInfo&artist=cher&track=believe&api_key={key}&format=json"
     );
-    match probe_get(state, &target).await {
-        Ok(status) => ServiceProbe::new(status.is_success(), format!("HTTP {}", status.as_u16())),
-        Err(message) => ServiceProbe::new(false, message),
+    let seq = record.begin();
+    let request = match state.http.get(&target).timeout(PROBE_TIMEOUT).build() {
+        Ok(request) => request,
+        Err(e) => return ServiceProbe::new(false, format!("An invalid request URI was provided. {e}")),
+    };
+    let answer = match state.http.execute(request).await {
+        Ok(response) => match crate::services::framework::HttpAnswer::read(response).await {
+            Ok(answer) => answer,
+            Err(e) => return ServiceProbe::new(false, e.to_string()),
+        },
+        Err(e) => return ServiceProbe::new(false, probe_failure(&e)),
+    };
+    let verdict = last_fm_key::classify(&answer);
+    record.note(&key, "track.getinfo", seq, verdict);
+    match verdict {
+        KeyVerdict::Refused(_) => ServiceProbe::new(true, LAST_FM_REFUSED).warning(true),
+        _ => ServiceProbe::new(answer.is_success(), format!("HTTP {}", answer.status.as_u16())),
     }
 }
+
+/// The status line for a key Last.fm refuses: not a failure, since radio and search go on without
+/// it.
+pub const LAST_FM_REFUSED: &str = "Last.fm refused this API key. From December 1, 2026 a key works only on an account with Last.fm Pro. Search finds outside songs through Deezer, and your stations keep their songs until Last.fm takes the key again.";
 
 /// Where albums, artists and song details come from: Deezer, or Apple Music's catalog standing in
 /// where Deezer does not serve the server or cannot be reached. Read from the reach; asks nothing.
@@ -549,8 +613,63 @@ pub async fn get_status(State(state): State<AppState>, caller: Caller) -> Respon
         "services": services,
         "downloads": download_lines(&state),
         "acoustIdBuiltInKey": state.acoust_id.has_built_in_key(),
+        "acoustIdLink": state.acoust_id.link_view(),
+        "memory": memory_json(&state, process_rss_bytes()),
         "time": round_trip_offset(Utc::now()),
     }))
+}
+
+/// The big caches' sizes and the process's resident memory, for an admin. `processRssBytes` is
+/// left out when it could not be read, and `appleCatalog` when the server wires no catalog.
+fn memory_json(state: &AppState, rss_bytes: Option<u64>) -> serde_json::Value {
+    let covers = state.cover_art_aggregator.stats();
+    let badged = state.cover_art_service.badged_stats();
+    let cuts = state.local_cover_cache.cut_stats();
+    let lists = state.animated_art.playlist_stats();
+    let mut memory = json!({
+        "coverArt": { "entries": covers.entries, "bytes": covers.size, "limitBytes": covers.limit },
+        "badgedCovers": { "entries": badged.entries, "bytes": badged.bytes, "limitBytes": badged.limit_bytes },
+        "coverCuts": { "entries": cuts.entries, "bytes": cuts.bytes, "limitBytes": cuts.limit_bytes },
+        "animatedArtLists": { "entries": lists.entries, "bytes": lists.size, "limitBytes": lists.limit },
+    });
+    if let Some(apple) = &state.apple_catalog {
+        let kept = apple.cache_stats();
+        memory["appleCatalog"] = json!({ "entries": kept.entries, "kib": kept.size, "limitKib": kept.limit });
+    }
+    if let Some(rss) = rss_bytes {
+        memory["processRssBytes"] = json!(rss);
+    }
+    memory
+}
+
+/// The process's resident memory in bytes, `VmRSS` in `/proc/self/status`.
+fn process_rss_bytes() -> Option<u64> {
+    process_rss_bytes_at(Path::new("/proc/self/status"))
+}
+
+/// [`process_rss_bytes`] from the status file at `path`. `None` when it cannot be read or has no
+/// `VmRSS` line, said once at debug.
+fn process_rss_bytes_at(path: &Path) -> Option<u64> {
+    static UNREAD_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let rss = std::fs::read_to_string(path)
+        .ok()
+        .as_deref()
+        .and_then(vm_rss_bytes);
+    if rss.is_none() && !UNREAD_SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        debug!(
+            "The process's resident memory could not be read from {}",
+            path.display()
+        );
+    }
+    rss
+}
+
+/// The `VmRSS:` line of a `/proc/<pid>/status` text, in bytes (the file counts in kB of 1024).
+fn vm_rss_bytes(status: &str) -> Option<u64> {
+    let line = status.lines().find_map(|line| line.strip_prefix("VmRSS:"))?;
+    let mut words = line.split_whitespace();
+    let kib: u64 = words.next()?.parse().ok()?;
+    (words.next() == Some("kB")).then_some(kib * 1024)
 }
 
 /// Mornye's row of the admin status, kept between answers so a slow Mornye never holds the
@@ -767,39 +886,60 @@ fn download_lines(state: &AppState) -> Vec<serde_json::Value> {
     let waits_for_acoust_id = holds
         .iter()
         .any(|record| record.waiting_for == Some(WaitingFor::AcoustId));
-    let lines = [
-        (
-            !state.settings.current().soulseek.verify_downloads,
-            "verificationOff",
-            VERIFICATION_OFF,
-            true,
-        ),
-        (
-            state.acoust_id.built_in_key_refused(),
-            "builtInKeyRefused",
-            BUILT_IN_KEY_REFUSED,
-            true,
-        ),
-        (!state.acoust_id.is_on(), "acoustIdOff", ACOUST_ID_OFF, false),
-        (waits_for_acoust_id, "acoustIdHolds", ACOUST_ID_HOLDS, true),
-        (
-            state.acoust_id.submission_key_refused(),
-            "submissionKeyRefused",
-            SUBMISSION_KEY_REFUSED,
-            true,
-        ),
-    ];
+    let line = |id: &str, text: &str, warning: bool| json!({ "id": id, "text": text, "warning": warning });
+    let mut lines = Vec::new();
+    if !state.settings.current().soulseek.verify_downloads {
+        let mut off = line("verificationOff", VERIFICATION_OFF, true);
+        off["turnOn"] = json!(VERIFY_DOWNLOADS_SETTING);
+        lines.push(off);
+    }
+    if state.acoust_id.built_in_key_refused() {
+        lines.push(line("builtInKeyRefused", BUILT_IN_KEY_REFUSED, true));
+    }
+    lines.extend(account_line(&state.acoust_id.link_view()));
+    // Off by its setting or for want of an application key; off for want of a user key has the
+    // account line instead.
+    if !state.acoust_id.is_on() && !state.acoust_id.needs_user_key() {
+        lines.push(line("acoustIdOff", ACOUST_ID_OFF, false));
+    }
+    if waits_for_acoust_id {
+        lines.push(line("acoustIdHolds", ACOUST_ID_HOLDS, true));
+    }
+    if state.acoust_id.submission_key_refused() {
+        lines.push(line("submissionKeyRefused", SUBMISSION_KEY_REFUSED, true));
+    }
     lines
-        .into_iter()
-        .filter(|(shown, ..)| *shown)
-        .map(|(_, id, text, warning)| {
-            let mut line = json!({ "id": id, "text": text, "warning": warning });
-            if id == "verificationOff" {
-                line["turnOn"] = json!(VERIFY_DOWNLOADS_SETTING);
+}
+
+/// The downloads card's one AcoustID account line, read from the account row's state alone: a
+/// prompt to connect while no user key is in use (a warning once lookups need one, or from the
+/// date), a wait while a link waits for the person, a link made through another application key.
+/// None while a key is in use or AcoustID is off for another reason. `connect` marks a line whose
+/// button runs Connect; a waiting line carries the page to approve on.
+pub fn account_line(view: &LinkView) -> Option<serde_json::Value> {
+    let (id, text, warning, connect) = match view.state {
+        "idle" | "pastedRefused" | "declined" | "expired" | "revoked" | "unknown" if view.needs_key => {
+            ("acoustIdNeedsKey", ACOUST_ID_NEEDS_KEY, true, true)
+        }
+        "idle" | "pastedRefused" | "declined" | "expired" | "revoked" | "unknown" => {
+            if view.deadline_passed {
+                ("acoustIdConnect", ACOUST_ID_CONNECT_AFTER, true, true)
+            } else {
+                ("acoustIdConnect", ACOUST_ID_CONNECT_BEFORE, false, true)
             }
-            line
-        })
-        .collect()
+        }
+        "pending" | "checking" => ("acoustIdPending", ACOUST_ID_PENDING, false, false),
+        "otherApp" => ("acoustIdOtherApp", ACOUST_ID_OTHER_APP, true, true),
+        _ => return None,
+    };
+    let mut line = json!({ "id": id, "text": text, "warning": warning });
+    if connect {
+        line["connect"] = json!(true);
+    }
+    if let Some(url) = view.url.as_deref().filter(|_| id == "acoustIdPending") {
+        line["url"] = json!(url);
+    }
+    Some(line)
 }
 
 /// Every service's probe, by name. They run in parallel: the total is the slowest, not the sum.
@@ -1015,6 +1155,133 @@ pub async fn clear_metadata_cache(State(state): State<AppState>) -> Response {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    /// A test server whose Navidrome, slskd and shim refuse at once, so the status probes end
+    /// quickly.
+    fn status_state() -> AppState {
+        let url = format!("http://{}", crate::services::test_support::refused_address());
+        let state = AppState::for_tests(octo_core::settings::AppSettings {
+            subsonic: octo_core::settings::SubsonicSettings {
+                url: Some(url.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        state.settings.set_raw("Soulseek:BaseUrl", Some(url.as_str()));
+        state.settings.set_raw("YouTube:ShimUrl", Some(url.as_str()));
+        state
+    }
+
+    fn caller(kind: crate::services::admin::AdminCallerKind) -> Caller {
+        Some(Extension(AdminCaller::new(Some("someone".into()), kind)))
+    }
+
+    async fn status_as(state: &AppState, caller: Caller) -> serde_json::Value {
+        use http_body_util::BodyExt;
+        let reply = get_status(State(state.clone()), caller).await;
+        let body = reply.into_body().collect().await.expect("the body").to_bytes();
+        serde_json::from_slice(&body).expect("a JSON answer")
+    }
+
+    fn repo_file(name: &str) -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(name);
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} reads: {e}", path.display()))
+    }
+
+    /// The lines of `text` from the first one starting with `from` up to the next one starting
+    /// with `to`.
+    fn section<'a>(text: &'a str, from: &str, to: &str) -> Vec<&'a str> {
+        let mut lines = text.lines().skip_while(|line| !line.starts_with(from));
+        let first = lines
+            .next()
+            .unwrap_or_else(|| panic!("no line starts with {from}"));
+        std::iter::once(first)
+            .chain(lines.take_while(|line| !line.starts_with(to)))
+            .collect()
+    }
+
+    fn count_lines<'a>(lines: impl IntoIterator<Item = &'a str>, wanted: &str) -> usize {
+        lines.into_iter().filter(|line| line.trim() == wanted).count()
+    }
+
+    #[tokio::test]
+    async fn only_an_admin_sees_the_memory_object() {
+        let state = status_state();
+        let admin = status_as(&state, caller(crate::services::admin::AdminCallerKind::Dashboard)).await;
+        assert!(admin["memory"]["coverArt"]["entries"].is_u64(), "{admin}");
+        assert_eq!(admin["memory"]["coverArt"]["limitBytes"], json!(134_217_728));
+        assert_eq!(admin["memory"]["badgedCovers"]["limitBytes"], json!(134_217_728));
+        assert_eq!(admin["memory"]["coverCuts"]["limitBytes"], json!(67_108_864));
+        assert_eq!(
+            admin["memory"]["animatedArtLists"]["limitBytes"],
+            json!(16_777_216)
+        );
+
+        let listener = status_as(&state, caller(crate::services::admin::AdminCallerKind::Listener)).await;
+        assert!(listener.get("memory").is_none(), "{listener}");
+        let anyone = status_as(&state, None).await;
+        assert!(anyone.get("memory").is_none(), "{anyone}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_admin_reads_the_processs_resident_memory_on_linux() {
+        let state = status_state();
+        let admin = status_as(&state, caller(crate::services::admin::AdminCallerKind::Dashboard)).await;
+        assert!(
+            admin["memory"]["processRssBytes"]
+                .as_u64()
+                .is_some_and(|rss| rss > 0),
+            "{admin}"
+        );
+    }
+
+    #[test]
+    fn resident_memory_is_vm_rss_in_bytes() {
+        let status = "Name:\tocto\nVmPeak:\t  999999 kB\nVmRSS:\t  123456 kB\nThreads:\t9\n";
+        assert_eq!(vm_rss_bytes(status), Some(123_456 * 1024));
+        assert_eq!(vm_rss_bytes("Name:\tocto\nThreads:\t9\n"), None);
+    }
+
+    #[tokio::test]
+    async fn memory_that_cannot_be_read_leaves_its_key_out() {
+        let folder = tempfile::tempdir().expect("a temp dir");
+        assert_eq!(process_rss_bytes_at(&folder.path().join("status")), None);
+        let state = status_state();
+        let memory = memory_json(&state, None);
+        assert!(memory.get("processRssBytes").is_none(), "{memory}");
+        assert_eq!(memory_json(&state, Some(4096))["processRssBytes"], json!(4096));
+    }
+
+    #[test]
+    fn the_large_allocation_threshold_is_pinned_where_the_server_starts() {
+        let pinned_env = "ENV GLIBC_TUNABLES=glibc.malloc.mmap_threshold=131072";
+        let pinned_unit = "Environment=GLIBC_TUNABLES=glibc.malloc.mmap_threshold=131072";
+
+        let dockerfile = repo_file("Dockerfile");
+        let runtime = dockerfile
+            .rsplit("FROM debian:bookworm-slim")
+            .next()
+            .expect("text after the last runtime FROM");
+        assert_ne!(
+            runtime.len(),
+            dockerfile.len(),
+            "the Dockerfile has a bookworm-slim stage"
+        );
+        assert_eq!(count_lines(runtime.lines(), pinned_env), 1);
+        assert_eq!(
+            dockerfile.matches("GLIBC_TUNABLES").count(),
+            1,
+            "named once, in the runtime stage"
+        );
+
+        let unit = repo_file("deploy/native/octo.service");
+        assert_eq!(count_lines(unit.lines(), pinned_unit), 1);
+
+        let readme = repo_file("README.md");
+        let units = section(&readme, "<summary>The example units</summary>", "</details>");
+        assert_eq!(count_lines(units.iter().copied(), pinned_unit), 1);
+    }
 
     #[test]
     fn status_time_is_written_as_round_trip_with_an_offset() {

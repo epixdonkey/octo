@@ -6,8 +6,8 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use chrono::Utc;
 use octo_core::common::dotnet::ordinal_ignore_case_key;
@@ -24,8 +24,10 @@ use super::genre_backfill_journal::{GenreBackfillJournal, GenreJournalEntry};
 use super::genre_backfill_state::{
     GenreBackfillChange, GenreBackfillRun, GenreBackfillScope, GenreBackfillStatus, GenreBackfillStore,
 };
+use crate::services::library::edit_written::EditWritten;
 use crate::services::library::library_walk;
 use crate::services::library::library_write_gate::LibraryWriteGate;
+use crate::services::library::stamp_written::{StampTarget, Stamper, time_of};
 use crate::services::local::ILocalLibraryService;
 
 /// What the dashboard asks for: a walk over `scope` (a preview when `dry_run`), or an undo of
@@ -82,6 +84,8 @@ pub struct GenreBackfillWorker {
     receiver: tokio::sync::Mutex<mpsc::Receiver<GenreBackfillRequest>>,
     /// A run that writes takes this gate whole, one library job at a time.
     write_gate: LibraryWriteGate,
+    /// Told of each file a genre is written into, for the song its path names.
+    edit_written: OnceLock<Arc<EditWritten>>,
 }
 
 enum FileOutcome {
@@ -117,7 +121,13 @@ impl GenreBackfillWorker {
             sender,
             receiver: tokio::sync::Mutex::new(receiver),
             write_gate: LibraryWriteGate::new(),
+            edit_written: OnceLock::new(),
         }
+    }
+
+    /// Notes every file a genre is written into in `written`. Once only.
+    pub fn use_edit_written(&self, written: Arc<EditWritten>) {
+        let _ = self.edit_written.set(written);
     }
 
     /// The gate shared with the other jobs that write the music folder.
@@ -226,9 +236,11 @@ impl GenreBackfillWorker {
         self.cancel_requested.store(true, Ordering::SeqCst);
     }
 
-    /// The worker's loop: one request at a time until `stopping`.
+    /// The worker's loop: one request at a time until `stopping`. The journal is compacted
+    /// first, and again after each apply.
     pub async fn run(self: Arc<Self>, stopping: CancellationToken) -> anyhow::Result<()> {
         let mut queue = self.receiver.lock().await;
+        self.compact_journal().await;
         loop {
             let request = tokio::select! {
                 request = queue.recv() => request,
@@ -237,6 +249,7 @@ impl GenreBackfillWorker {
             let Some(request) = request else {
                 break;
             };
+            let applies = !request.undo && !request.dry_run;
             let job = if request.undo || !request.dry_run {
                 match self.write_gate.begin_job(Self::JOB_NAME).await {
                     Ok(job) => Some(job),
@@ -267,9 +280,20 @@ impl GenreBackfillWorker {
                 });
             }
             drop(job);
+            if applies {
+                self.compact_journal().await;
+            }
             self.pending.store(false, Ordering::SeqCst);
         }
         Ok(())
+    }
+
+    /// One entry per file in the journal, on the blocking pool.
+    async fn compact_journal(&self) {
+        let journal = self.journal.clone();
+        if let Err(panic) = tokio::task::spawn_blocking(move || journal.compact()).await {
+            warn!("genre backfill journal compaction stopped: {panic}");
+        }
     }
 
     /// One walk.
@@ -357,8 +381,9 @@ impl GenreBackfillWorker {
                     self.journal.clone(),
                     run_id.clone(),
                 );
+                let noted = self.edit_written.get().cloned();
                 tokio::task::spawn_blocking(move || {
-                    process_file(&path, &settings, dry_run, &run_id, &journal)
+                    process_file(&path, &settings, dry_run, &run_id, &journal, noted.as_deref())
                 })
                 .await
                 .unwrap_or_else(|panic| FileOutcome::Failed(panic.to_string()))
@@ -481,8 +506,12 @@ impl GenreBackfillWorker {
                 let (path, before) = (entry.path.clone(), entry.before.clone());
                 let written = tokio::task::spawn_blocking(move || -> Result<(), TagError> {
                     let mut file = TagFile::open(&path)?;
+                    let time_before = time_of(Path::new(&path));
                     file.set_genres(&before);
-                    file.save()
+                    file.save()?;
+                    // The tag library has closed the file: its time is set before anything else.
+                    Stamper::default().stamp(StampTarget::Path, Path::new(&path), time_before);
+                    Ok(())
                 })
                 .await
                 .map_err(|panic| panic.to_string())
@@ -648,6 +677,7 @@ fn process_file(
     dry_run: bool,
     run_id: &str,
     journal: &GenreBackfillJournal,
+    written: Option<&EditWritten>,
 ) -> FileOutcome {
     let mut file = match TagFile::open(path) {
         Ok(file) => file,
@@ -699,8 +729,17 @@ fn process_file(
     ));
 
     file.set_genres(&after);
+    let size_before = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
+    let time_before = time_of(Path::new(path));
     match file.save() {
-        Ok(()) => FileOutcome::Changed(change),
+        Ok(()) => {
+            // The tag library has closed the file: its time is set before anything else.
+            let stamped = Stamper::default().stamp(StampTarget::Path, Path::new(path), time_before);
+            if let (Some(written), Some(stamp)) = (written, stamped.stamp()) {
+                written.note_path(stamp, size_before);
+            }
+            FileOutcome::Changed(change)
+        }
         Err(failure) => failure_outcome(path, failure),
     }
 }

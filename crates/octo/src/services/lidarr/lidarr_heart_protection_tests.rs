@@ -390,6 +390,8 @@ struct Options {
     timeout_seconds: i32,
     music_brainz: Option<Arc<MusicBrainzClient>>,
     catalog: Option<Arc<dyn CatalogQuestions>>,
+    /// The catalog the songs' lengths are asked of; one that knows no track when None.
+    lengths: Option<Arc<dyn crate::services::common::expected_length::LengthCatalog>>,
     /// Where Octo's library is, when it is not where Lidarr's root folder lies: Octo then sees
     /// none of the files lying in Lidarr's folders.
     octo_root: Option<PathBuf>,
@@ -422,6 +424,7 @@ fn owned(id: &str, title: &str, suffix: &str, bit_rate: i32) -> Candidate {
         suffix: suffix.into(),
         bit_rate,
         isrcs: Vec::new(),
+        musicbrainz_id: None,
     }
 }
 
@@ -607,6 +610,11 @@ impl Fixture {
                 upgrades: Some(self.upgrades.clone()),
                 pending: Some(self.pending.clone()),
                 catalog: options.catalog,
+                lengths: Some(
+                    options
+                        .lengths
+                        .unwrap_or_else(|| Arc::new(crate::services::common::test_fakes::NoLengths)),
+                ),
                 rounds: options.rounds,
                 album_gates: options.album_gates,
                 gates: options.gates,
@@ -1821,6 +1829,49 @@ async fn eye_of_the_tiger_searches_at_most_four_groups_of_its_own_in_the_walks_o
     assert_eq!(f.searched_albums(), [60, 61, 62, 63]);
 }
 
+/// While the catalog the song's length is asked of cannot answer, a heart's walk waits on it and
+/// asks Lidarr for nothing; a family request's walk goes on with the bulk lane's answer.
+#[tokio::test]
+async fn a_busy_length_catalog_holds_a_hearts_walk_and_lets_a_requests_go_on() {
+    use octo_core::fingerprint::heart_gate::{ExpectedSeconds, HeardReading};
+    for (origin, searches) in [
+        (AcquisitionOrigin::Heart, false),
+        (AcquisitionOrigin::Request, true),
+    ] {
+        let f = Fixture::new().await;
+        survivors_albums(&f, None);
+        let (id, music_brainz, _server) = f.recorded_row(&EYE_OF_THE_TIGER).await;
+        let lengths = Arc::new(crate::services::common::test_fakes::BusyLengths::default());
+        let service = f.service_with(Options {
+            timeout_seconds: 1,
+            music_brainz: Some(music_brainz),
+            catalog: Some(RecordedCatalog::open() as Arc<dyn CatalogQuestions>),
+            lengths: Some(lengths.clone()),
+            ..Default::default()
+        });
+        let gate = HeartGate {
+            user: "alice".into(),
+            origin,
+            r: None,
+            heard: None,
+            heard_seconds: None,
+            expected_seconds: ExpectedSeconds::NotComputed,
+            legacy_heard_seconds: None,
+            reading: HeardReading::NotHeard,
+        };
+
+        let landed =
+            within(service.try_acquire_track("soulseek", &id, false, Some("alice"), origin, &[gate])).await;
+
+        assert!(!landed, "{origin:?}");
+        assert!(
+            lengths.asked.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "{origin:?}"
+        );
+        assert_eq!(!f.searched_albums().is_empty(), searches, "{origin:?}");
+    }
+}
+
 /// Against All Odds heard live at Live Aid: Phil Collins leads no group that carries it, so the
 /// walk asks for the Live Aid release, which Lidarr files under Various Artists.
 #[tokio::test]
@@ -1865,7 +1916,10 @@ async fn the_pin_is_followed_by_its_rescan_and_a_file_it_links_makes_the_pick_sk
     let f = Fixture::new().await;
     let (id, music_brainz, _server) = f.recorded_row(&EYE_OF_THE_TIGER).await;
     let catalog = RecordedCatalog::open();
-    let song = heart_song(&f.ids.resolve_song(&id, false).expect("registered").snapshot());
+    let song = heart_song(
+        &f.ids.resolve_song(&id, false).expect("registered").snapshot(),
+        None,
+    );
     let listened = HeartQuestions::new(music_brainz.clone(), catalog.clone(), Lane::Heart)
         .identity(&song, Some(EYE_OF_THE_TIGER.catalog_album))
         .await
@@ -1966,6 +2020,40 @@ async fn an_artist_octo_used_before_whose_records_octo_deleted_is_used_again() {
 
 #[path = "lidarr_follow_tests.rs"]
 mod follow;
+
+/// A walk never holds for the search by the artist's name: MusicBrainz not answering it leaves
+/// the first pass's identity, on each origin's own lane.
+#[tokio::test]
+async fn a_walk_never_holds_for_the_artist_search() {
+    let code = r#"{"isrc":"JPXX02400001","recordings":[{"id":"rec-odori","title":"踊りたくなる","length":165000,"disambiguation":"","isrcs":["JPXX02400001"],"first-release-date":"2024","artist-credit":[{"name":"千葉雄喜","artist":{"id":"780269c0-a66f-4970-9c75-27f7f948fbff","name":"千葉雄喜"}}]}]}"#;
+    let server = MockServer::builder().start().await;
+    Mock::given(wiremock::matchers::path("/ws/2/isrc/JPXX02400001"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(code, "application/json"))
+        .mount(&server)
+        .await;
+    Mock::given(wiremock::matchers::path("/ws/2/artist/"))
+        .respond_with(wiremock::ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let music_brainz = Arc::new(quick(&server, Duration::from_secs(5)));
+    let song = HeartSong {
+        artist: "Yuki Chiba".into(),
+        title: "Odoritakunaru".into(),
+        isrc: "JPXX02400001".into(),
+        seconds: 165,
+        ..HeartSong::default()
+    };
+    for origin in [AcquisitionOrigin::Heart, AcquisitionOrigin::Import] {
+        let questions = walk_questions(Arc::clone(&music_brainz), RecordedCatalog::open(), origin);
+        assert_eq!(questions.lane(), lane_for(origin), "{origin:?}");
+        let identity = questions
+            .identity(&song, None)
+            .await
+            .expect("a walk never holds for the search");
+        assert!(identity.recordings.is_empty(), "{origin:?}");
+        assert!(identity.names_only, "{origin:?}");
+    }
+}
 
 #[path = "lidarr_hold_folder_tests.rs"]
 mod hold_folder;

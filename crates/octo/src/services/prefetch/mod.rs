@@ -6,6 +6,7 @@
 pub mod convert_rules;
 pub mod converted_copies;
 pub mod heard_samples;
+pub mod held_files;
 pub mod keep_ready;
 pub mod play_source;
 pub mod prefetch_service;
@@ -25,10 +26,12 @@ pub use keep_ready::{
     KeepReadyView, ListSongs, ListView, Picks, UnknownList,
 };
 pub use play_source::{Answered, PlaySources, Source, from_start};
-pub use prefetch_service::{JobView, ONE_AT_A_TIME, PrefetchParts, PrefetchService, PrefetchStatus};
+pub use prefetch_service::{
+    JobView, NextUpInputs, ONE_AT_A_TIME, PrefetchParts, PrefetchService, PrefetchStatus,
+};
 pub use preview_copies::{
-    CopyFeed, CopyHold, Copying, HeardCopy, PreviewCopies, PreviewSource, WholePreview, asks_for_pieces,
-    is_video_id,
+    CopyFeed, CopyHold, CopyLength, Copying, HeardCopy, PreviewCopies, PreviewSource, WholePreview,
+    asks_for_pieces, is_video_id,
 };
 pub use queue_window::{SavedQueue, window};
 pub use store::{

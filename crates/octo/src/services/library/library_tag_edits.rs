@@ -16,9 +16,10 @@ use octo_media::tags::credit_names::{self, NamedField, StrayAlbumArtists};
 use octo_media::tags::field_names::{self, FieldName};
 use octo_media::tags::kept_identity::{KeptIdentity, KeptIdentityTags};
 use octo_media::tags::tag_writer_extras::{self as extras, TagFields};
-use octo_media::tags::{TagError, TagFile, TagPicture};
+use octo_media::tags::{FRONT_COVER, TagError, TagFile, TagPicture};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use tracing::warn;
 
 use crate::services::state_file::{self, null_as_default};
@@ -445,15 +446,16 @@ pub fn read_identity(file: &mut TagFile, field: &str) -> Option<String> {
 }
 
 /// Gives the target file the album of the lead file: the title, album artists, version, release
-/// date, MusicBrainz album id, compilation flag and year, which are what Navidrome tells albums
-/// apart by. The target keeps its own title, track and disc. `lead_album_artist` is the album
-/// artist Navidrome shows for the lead, used only when its file names none, so the target hashes
-/// to the same album.
+/// date, compilation flag and year, which are what Navidrome tells albums apart by, and the
+/// MusicBrainz album id unless `keep_release_id` (then the target keeps the one it has). The
+/// target keeps its own title, track and disc. `lead_album_artist` is the album artist Navidrome
+/// shows for the lead, used only when its file names none, so the target hashes to the same album.
 pub fn join_album(
     target_path: &Path,
     lead_path: &Path,
     lead_album_artist: Option<&str>,
     target_album_artist: Option<&str>,
+    keep_release_id: bool,
 ) -> TagEditResult {
     let Some(lead) = KeptIdentityTags::read(lead_path, lead_album_artist) else {
         return TagEditResult::failed("could not read the album's tags");
@@ -472,7 +474,11 @@ pub fn join_album(
         album_artists: lead.album_artists.clone(),
         album_version: lead.album_version.clone(),
         release_date: lead.release_date.clone(),
-        album_id: lead.album_id.clone(),
+        album_id: if keep_release_id {
+            mine.album_id.clone()
+        } else {
+            lead.album_id.clone()
+        },
         compilation: lead.compilation,
         track_count: if lead.track_count > 0 {
             lead.track_count
@@ -531,6 +537,70 @@ pub fn restore_album(path: &Path, identity: &KeptIdentity, year: Option<&str>) -
 /// The advisory a file carries now, as the journal keeps it ("1", "2", "0"), or None.
 pub fn read_advisory(file: &TagFile) -> Option<String> {
     extras::read_advisory(file).map(|advisory| advisory.to_string())
+}
+
+/// The values Octo reads back from a file right after its own write, to tell its write from a
+/// later edit of the same size and second: for a tag edit the edited fields (`keys`), for an
+/// advisory the advisory, for a cover a hash of the front picture, for a join the album fields
+/// the join writes. Read the way they were written, so a value a tag library stores in its own
+/// form compares as that form. None when the file cannot be read.
+pub fn read_back(kind: &str, path: &Path, keys: &[String]) -> Option<TagValues> {
+    if kind == tag_edit_kinds::JOIN_ALBUM {
+        let album = KeptIdentityTags::read(path, None)?;
+        let mut values = TagValues::new();
+        let mut put = |name: &str, value: Option<String>| {
+            values.insert(name.to_string(), value);
+        };
+        put("album", album.album);
+        put("albumArtist", Some(album.album_artist.join(fields::SEPARATOR)));
+        put("albumArtists", Some(album.album_artists.join(fields::SEPARATOR)));
+        put("albumVersion", album.album_version);
+        put("releaseDate", album.release_date);
+        put("compilation", Some(album.compilation.to_string()));
+        return Some(values);
+    }
+    let mut file = TagFile::open(path).ok()?;
+    match kind {
+        tag_edit_kinds::ADVISORY => Some(advisory_only(read_advisory(&file))),
+        tag_edit_kinds::COVER => {
+            let pictures = file.pictures();
+            let front = pictures
+                .iter()
+                .find(|picture| picture.picture_type == FRONT_COVER)
+                .or_else(|| pictures.first());
+            let mut values = TagValues::new();
+            values.insert(
+                tag_edit_kinds::COVER.into(),
+                front.map(|picture| hex::encode(sha2::Sha256::digest(&picture.data))),
+            );
+            Some(values)
+        }
+        _ => {
+            let now = read_file(&file);
+            let mut values = TagValues::new();
+            for key in keys {
+                let Some(field) = fields::canonical(key) else {
+                    continue;
+                };
+                if let Some(value) = now.get(field) {
+                    values.insert(key.clone(), value.clone());
+                } else if fields::is_identity(field) {
+                    values.insert(key.clone(), read_identity(&mut file, field));
+                }
+            }
+            Some(values)
+        }
+    }
+}
+
+/// Whether the file still holds what Octo read back after its write (`expected`); a journal
+/// entry from before Octo read anything back always holds.
+pub fn reads_back(kind: &str, path: &Path, expected: Option<&TagValues>) -> bool {
+    let Some(expected) = expected else {
+        return true;
+    };
+    let keys: Vec<String> = expected.keys().cloned().collect();
+    read_back(kind, path, &keys).as_ref() == Some(expected)
 }
 
 /// Writes the explicit advisory (1 explicit, 2 clean, 0 neither), or takes it out when
@@ -629,6 +699,11 @@ pub fn why(error: &TagError) -> String {
     }
 }
 
+/// For `skip_serializing_if`: an entry that never had the field is written as it always was.
+fn is_zero(value: &i64) -> bool {
+    *value == 0
+}
+
 /// One edit the apps made to one file, kept so it can be undone and so a person can see later
 /// which files were changed, by whom and how. Its fields in the state file's order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -660,6 +735,20 @@ pub struct TagEditEntry {
     /// The library-wide run that made this edit, when one did (the explicit marking), so the
     /// whole run can be undone at once.
     pub run_id: Option<String>,
+    /// For an album join: the song it was joined onto, that song's file, and the file as the
+    /// join found it (its size and last write), so a later read can tell what the join showed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_path: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub lead_size: i64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub lead_write_ticks: i64,
+    /// What Octo read back from the file right after its write ([`read_back`]): an undo leaves
+    /// alone a file that holds anything else. None for an entry from before Octo read it back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_back: Option<IndexMap<String, Option<String>>>,
 }
 
 impl Default for TagEditEntry {
@@ -678,6 +767,11 @@ impl Default for TagEditEntry {
             album_before: None,
             undone: false,
             run_id: None,
+            lead_id: None,
+            lead_path: None,
+            lead_size: 0,
+            lead_write_ticks: 0,
+            read_back: None,
         }
     }
 }
@@ -792,6 +886,20 @@ impl TagEditJournal {
             .rev()
             .find(|entry| entry.navidrome_id == navidrome_id && !entry.undone)
             .cloned()
+    }
+
+    /// The newest album joins not undone that kept their lead, newest first, at most `limit`.
+    pub fn recent_joins(&self, limit: usize) -> Vec<TagEditEntry> {
+        self.entries
+            .lock()
+            .iter()
+            .rev()
+            .filter(|entry| {
+                entry.kind == tag_edit_kinds::JOIN_ALBUM && !entry.undone && entry.lead_id.is_some()
+            })
+            .take(limit)
+            .cloned()
+            .collect()
     }
 
     /// The newest edits first, at most `limit`.

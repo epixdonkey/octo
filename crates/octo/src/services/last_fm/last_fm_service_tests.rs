@@ -89,23 +89,12 @@ fn has_api_key_depends_only_on_the_key() {
 }
 
 #[test]
-fn is_radio_enabled_needs_both_the_key_and_the_switch() {
-    for (key, radio, expected) in [
-        ("abc123", true, true),
-        ("abc123", false, false),
-        ("", true, false),
-    ] {
-        assert_eq!(with(key, radio).is_radio_enabled(), expected, "{key:?} {radio}");
-    }
-}
-
-#[test]
 fn radio_off_still_leaves_search_discovery_available() {
-    // The regression this pair exists to prevent.
+    // Radio switched off never empties the search bar's discovery: the key alone decides.
     let svc = with("abc123", false);
 
     assert!(svc.has_api_key());
-    assert!(!svc.is_radio_enabled());
+    assert!(svc.key_usable_for("track.search"));
 }
 
 #[tokio::test]
@@ -676,5 +665,164 @@ async fn similar_artist_songs_skip_an_unanswered_artist_and_are_kept_only_when_w
         titles(last_fm.get_similar_artist_tracks("Seed", 10).await),
         ["One song", "Two song"],
         "the list missing Two was not kept"
+    );
+}
+
+/// A key Last.fm refuses is remembered for that key only: nothing more is sent with it, a new key
+/// is asked at once, and only the probe's clean answer clears the mark.
+#[tokio::test]
+async fn a_refused_key_is_remembered_until_last_fm_answers_it_cleanly() {
+    let refusing = Arc::new(Mutex::new(Some((
+        403u16,
+        r#"{"error":10,"message":"Invalid API key"}"#,
+    ))));
+    let answer = Arc::clone(&refusing);
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(move |_: &Request| match *answer.lock() {
+            Some((status, body)) => ResponseTemplate::new(status).set_body_string(body),
+            None => ResponseTemplate::new(200).set_body_string(
+                r#"{"results":{"trackmatches":{"track":[{"name":"Song","artist":"Artist"}]}}}"#,
+            ),
+        })
+        .mount(&server)
+        .await;
+    let settings = store("key", false, "en");
+    let last_fm = Arc::new(LastFmService::with_base_url(
+        Arc::clone(&settings),
+        &format!("{}/", server.uri()),
+    ));
+    assert!(last_fm.key_usable_for("track.search"));
+
+    assert!(last_fm.search_tracks("song", 5).await.is_empty());
+    assert!(last_fm.key().refused());
+    assert!(!last_fm.key_usable_for("track.search"));
+    // While refused, nothing more is sent.
+    let sent = server.received_requests().await.unwrap_or_default().len();
+    assert!(last_fm.search_tracks("song", 5).await.is_empty());
+    assert_eq!(server.received_requests().await.unwrap_or_default().len(), sent);
+
+    // Another key set now is not the refused one.
+    let mut other = settings.current().as_ref().clone();
+    other.last_fm.api_key = "other".into();
+    settings.set(other.clone());
+    assert!(!last_fm.key().refused());
+    other.last_fm.api_key = "key".into();
+    settings.set(other);
+    assert!(last_fm.key().refused());
+
+    // Only a clean answer clears the mark: the probe's, asking the whole key with track.getInfo.
+    *refusing.lock() = None;
+    last_fm.key().set_recheck(Duration::ZERO);
+    let probing = tokio::spawn(Arc::clone(&last_fm).run_key_probe(CancellationToken::new()));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while last_fm.key().refused() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    probing.abort();
+    assert!(
+        !last_fm.key().refused(),
+        "the probe's clean answer clears the mark"
+    );
+    assert!(
+        received(&server)
+            .await
+            .iter()
+            .any(|request| request.url.as_str().contains("method=track.getInfo")),
+        "the probe asks the whole key with track.getInfo"
+    );
+    assert_eq!(last_fm.search_tracks("song", 5).await.len(), 1);
+}
+
+/// A refused read inside a station build's lookup marks that build, so the station keeps its
+/// songs; with no key at all nothing is marked, as before.
+#[tokio::test]
+async fn a_refused_key_marks_the_build_that_wanted_the_answer() {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(
+            ResponseTemplate::new(403).set_body_string(r#"{"error":10,"message":"Invalid API key"}"#),
+        )
+        .mount(&server)
+        .await;
+    let last_fm = LastFmService::with_base_url(store("key", true, "en"), &format!("{}/", server.uri()));
+    // The refusal met while asking marks the scope.
+    let (_, trouble) = lookup_trouble::watch(last_fm.get_similar_artists("Cher", 5)).await;
+    assert!(trouble.core);
+    // Already refused: nothing is sent, and the scope is marked all the same.
+    let sent = server.received_requests().await.unwrap_or_default().len();
+    let (_, trouble) = lookup_trouble::watch(last_fm.get_artist_top_tags("Cher", 5)).await;
+    assert!(trouble.core);
+    assert_eq!(server.received_requests().await.unwrap_or_default().len(), sent);
+
+    let keyless = with("", true);
+    let (_, trouble) = lookup_trouble::watch(keyless.get_similar_artists("Cher", 5)).await;
+    assert!(!trouble.core);
+}
+
+/// A method Last.fm refuses is not asked by any path, the similar-artist fallback inside a song's
+/// radio included.
+#[tokio::test]
+async fn a_refused_method_is_not_sent_by_an_inner_fallback() {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(|request: &Request| {
+            let url = request.url.as_str().to_ascii_lowercase();
+            if url.contains("method=artist.gettoptracks") {
+                ResponseTemplate::new(400).set_body_string(r#"{"error":27,"message":"Deprecated"}"#)
+            } else if url.contains("method=track.getsimilar") {
+                ResponseTemplate::new(200).set_body_string(r#"{"similartracks":{"track":[]}}"#)
+            } else if url.contains("method=artist.getsimilar") {
+                ResponseTemplate::new(200).set_body_string(
+                    r#"{"similarartists":{"artist":[{"name":"Sonny","match":"0.9"},{"name":"Gregg","match":"0.8"}]}}"#,
+                )
+            } else {
+                ResponseTemplate::new(200).set_body_string("{}")
+            }
+        })
+        .mount(&server)
+        .await;
+    let last_fm = LastFmService::with_base_url(store("key", true, "en"), &format!("{}/", server.uri()));
+    let seq = last_fm.key().begin();
+    last_fm
+        .key()
+        .note("key", "artist.gettoptracks", seq, KeyVerdict::Refused(27));
+
+    let _ = last_fm.find_similar_tracks("Cher", "Believe", 10).await;
+
+    let asked_top = received(&server).await.iter().any(|request| {
+        request
+            .url
+            .as_str()
+            .to_ascii_lowercase()
+            .contains("method=artist.gettoptracks")
+    });
+    assert!(!asked_top, "the refused method was sent");
+}
+
+/// Another Last.fm error code refuses only the method it answered: the rest are asked as before.
+#[tokio::test]
+async fn a_method_refusal_leaves_the_other_methods_asked() {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(|request: &Request| {
+            if request.url.as_str().contains("method=artist.getsimilar")
+                || request.url.as_str().contains("method=artist.getSimilar")
+            {
+                ResponseTemplate::new(400).set_body_string(r#"{"error":27,"message":"Deprecated"}"#)
+            } else {
+                ResponseTemplate::new(200).set_body_string(r#"{"toptags":{"tag":[{"name":"pop"}]}}"#)
+            }
+        })
+        .mount(&server)
+        .await;
+    let last_fm = LastFmService::with_base_url(store("key", true, "en"), &format!("{}/", server.uri()));
+    let _ = last_fm.get_similar_artists("Cher", 5).await;
+    assert!(!last_fm.key_usable_for("artist.getsimilar"));
+    assert!(last_fm.key_usable_for("artist.gettoptags"));
+    assert!(!last_fm.key().refused_whole());
+    assert_eq!(
+        last_fm.get_artist_top_tags("Cher", 5).await.expect("tags"),
+        ["pop"]
     );
 }

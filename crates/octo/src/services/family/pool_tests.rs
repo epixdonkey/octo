@@ -157,6 +157,32 @@ async fn remove_last_ref_trashes_file() {
     assert!(!Path::new(&format!("{}/Artist", world.pool.pool_root_path())).exists());
 }
 
+/// Trashing a pool file no longer empties the members' trash: the trash sweep worker alone sweeps
+/// by the retention setting, so an old day folder stays until its tick.
+#[tokio::test]
+async fn trashing_a_pool_file_leaves_old_trash_to_the_trash_sweep() {
+    let world = World::new(None);
+    let old_day = (chrono::Utc::now() - chrono::TimeDelta::days(400)).format("%Y-%m-%d");
+    let old = format!("{}/.octo-trash/{old_day}", world.members());
+    std::fs::create_dir_all(&old).expect("old trash");
+    std::fs::write(format!("{old}/Old.mp3"), [1u8; 8]).expect("written");
+    std::fs::write(
+        format!("{old}/Old.mp3.octo-action.json"),
+        json!({"OriginalPath": format!("{}/Old.mp3", world.members()), "NavidromeId": "",
+               "Action": "Delete", "Username": "family", "AtUtc": "2025-01-01T00:00:00Z"})
+        .to_string(),
+    )
+    .expect("written");
+    let pooled = world.pool_file(SONG, 10);
+    world.library.map("test", "1", &pooled);
+    world.pool.link(&pooled, "alex").await.expect("linked");
+
+    world.pool.unlink(&pooled, "alex").await.expect("unlinked");
+
+    assert!(!Path::new(&pooled).exists(), "the pool file went to the trash");
+    assert!(Path::new(&old).is_dir(), "old trash waits for the trash sweep");
+}
+
 #[tokio::test]
 async fn copy_mode_when_links_fail() {
     let world = World::new(None);
@@ -436,6 +462,116 @@ async fn settle_links_members_and_moves_a_shared_ask() {
         world.pool.settle(&moved, &["sam".to_string()], false, None).await,
         moved
     );
+}
+
+/// An album walk takes a member's download into the shared library for the owner before the
+/// worker settles it. The settle of the old pool path that comes after answers where the file is
+/// now: a member who sees the shared library is served there with no link, one who joined since
+/// and cannot see it gets a pool copy, and a heart waiting on the answer is placed.
+#[tokio::test]
+async fn a_settle_after_a_walk_took_the_pool_copy_answers_where_the_file_is_now() {
+    let world = World::new(None);
+    let shared = format!("{}/{SONG}", world.music());
+    let navidrome = navidrome_with_songs(json!([song_row("shared-1", 1, &world.music(), SONG, 10)])).await;
+    world.point_at(&navidrome.uri());
+    world.index.refresh().await.expect("read");
+    let mut sam = crate::services::family::test_support::member(
+        "sam",
+        octo_core::family::abilities::Preset::Listener,
+        4,
+    );
+    sam.shared_libraries = SharedLibraries::Ids(vec![2]);
+    world.family.upsert_member(sam);
+    let pooled = world.pool_file(SONG, 10);
+    world
+        .pool
+        .placed(&pooled, &song(), "test", "1", &["alex".to_string()], false)
+        .await;
+
+    // The walk's move takes the file's claim first.
+    assert_eq!(
+        world.pool.for_owner(&pooled).await.as_deref(),
+        Some(shared.as_str())
+    );
+    // Then the worker settles the download it placed, with Sam joined since.
+    let settled = world
+        .pool
+        .settle(
+            &pooled,
+            &["alex".to_string(), "sam".to_string()],
+            false,
+            Some("test:1"),
+        )
+        .await;
+
+    assert_eq!(settled, shared, "the settle answers where the file is now");
+    assert!(Path::new(&settled).is_file());
+    assert!(
+        std::fs::symlink_metadata(format!("{}/alex/{SONG}", world.members())).is_err(),
+        "Alex sees it in the shared library"
+    );
+    let sam_copy = format!("{}/sam/{SONG}", world.members());
+    assert_eq!(std::fs::read(&sam_copy).expect("Sam has a copy").len(), 10);
+    assert!(
+        world.pool.store().list().iter().any(|file| file.refs == ["sam"]),
+        "Sam's copy is a pool file"
+    );
+    assert!(world.pool.moves.lock().is_empty(), "the move is used up");
+
+    let shown = world
+        .pool
+        .link_path(&settled, "alex")
+        .unwrap_or_else(|| settled.clone());
+    world.pool.star_when_indexed("alex", &shown);
+    let placed = ("alex".to_string(), "shared-1".to_string());
+    assert!(
+        eventually(|| world.stars.asked.lock().contains(&placed)).await,
+        "Alex's heart is placed on the shared song: {:?}",
+        world.stars.asked.lock()
+    );
+}
+
+/// The moves kept for settles still to come stay few: only the newest are kept.
+#[tokio::test]
+async fn moves_kept_for_settles_are_only_the_newest() {
+    let world = World::new(None);
+    for n in 0..=MOVES_KEPT {
+        world.pool.remember_move(
+            &format!("/pool/{n}.flac"),
+            Vec::new(),
+            &format!("/music/{n}.flac"),
+        );
+    }
+    let moves = world.pool.moves.lock();
+    assert_eq!(moves.len(), MOVES_KEPT);
+    assert_eq!(
+        moves.front().map(|moved| moved.from.as_str()),
+        Some("/pool/1.flac")
+    );
+}
+
+/// A new file recorded at a move's old path ends that move: a settle of the path is about the
+/// new file.
+#[tokio::test]
+async fn a_new_file_at_a_moves_old_path_ends_the_move() {
+    let world = World::new(None);
+    for n in 0..MOVES_KEPT {
+        world.pool.remember_move(
+            &format!("/pool/{n}.flac"),
+            Vec::new(),
+            &format!("/music/{n}.flac"),
+        );
+    }
+    world.pool.record(unrecorded_file("/pool/5.flac", 1, Vec::new()));
+    assert!(
+        !world
+            .pool
+            .moves
+            .lock()
+            .iter()
+            .any(|moved| moved.from == "/pool/5.flac")
+    );
+    assert_eq!(world.pool.moves.lock().len(), MOVES_KEPT - 1);
 }
 
 #[tokio::test]
@@ -1992,4 +2128,93 @@ async fn relayout_undo() {
     assert_eq!(std::fs::read(&link).expect("alex has it again").len(), 10);
     assert!(Path::new(&link.replace(".mp3", ".lrc")).exists());
     assert!(!Path::new(&format!("{}/alex/Artist/Album (2004)", world.members())).exists());
+}
+
+/// A Navidrome whose admin signs in and whose song list fails: at its first page, or (`deep`)
+/// after a first page of 1000 songs, so a read of the index fails after reading pages.
+async fn navidrome_failing(deep: bool) -> wiremock::MockServer {
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "token": "jwt-1", "isAdmin": true, "username": "admin",
+            "subsonicToken": "tok", "subsonicSalt": "salt"
+        })))
+        .mount(&server)
+        .await;
+    if deep {
+        let page: Vec<serde_json::Value> = (0..1000)
+            .map(|at| song_row(&format!("s{at}"), 1, "/music", &format!("A/B/{at}.flac"), 1))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/api/song"))
+            .and(query_param("_start", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/api/song"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// How many song list requests `server` got.
+async fn song_list_requests(server: &wiremock::MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .expect("recorded")
+        .iter()
+        .filter(|request| request.url.path() == "/api/song")
+        .count()
+}
+
+/// After a read of the index that read pages and then failed, waiting for a file leaves
+/// Navidrome alone while the index holds off; after a failure that read nothing, waiting for a
+/// file reads the index again at each poll.
+/// Fails without: `pool.rs`, `library_index.rs`.
+#[tokio::test]
+async fn waiting_for_a_file_holds_off_reading_the_index_after_a_failure_that_read_pages() {
+    for deep in [true, false] {
+        let server = navidrome_failing(deep).await;
+        let world = World::new(Some(&server.uri()));
+        let shared = world.music();
+        let pool = FamilyPool::with_timing(
+            PoolParts {
+                settings: world.settings.clone(),
+                store: std::sync::Arc::new(FamilyPoolStore::in_memory()),
+                family: world.family.clone(),
+                index: world.index.clone(),
+                library: world.library.clone(),
+                playlists: world.playlists.clone(),
+                stars: world.stars.clone(),
+                shared_root: Box::new(move || shared.clone()),
+            },
+            // Every poll finds the index's last try older than the poll interval.
+            PoolTiming {
+                poll: Duration::from_nanos(1),
+                max_wait: Duration::from_millis(10),
+            },
+        );
+        assert!(world.index.refresh().await.is_err());
+        let before = song_list_requests(&server).await;
+        assert_eq!(before, if deep { 2 } else { 1 });
+
+        let found = pool
+            .wait_for_path(&format!("{}/Artist/Album/01.flac", world.music()), None)
+            .await;
+
+        assert!(found.is_none());
+        let while_waiting = song_list_requests(&server).await - before;
+        if deep {
+            assert_eq!(while_waiting, 0, "Navidrome is left alone");
+        } else {
+            assert!(while_waiting > 0, "a failure that read nothing is tried again");
+        }
+    }
 }

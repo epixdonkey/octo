@@ -10,6 +10,8 @@ use indexmap::IndexMap;
 use octo_core::common::dotnet;
 use octo_core::json::element::{ElementResult, enumerate_array, get_int32, get_string, try_get_property};
 use octo_core::models::domain::Song;
+use octo_core::soulseek::StreamFacts;
+use octo_core::soulseek::catalog_length::CatalogSource;
 use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
 use serde_json::Value;
 use tracing::debug;
@@ -17,8 +19,9 @@ use tracing::debug;
 pub use octo_core::last_fm::last_fm_radio_track_resolver::is_same_recording;
 
 use crate::services::i_music_metadata_service::IMusicMetadataService;
-use crate::services::soulseek::{ExternalIdRegistry, SoulseekMetadataService};
+use crate::services::soulseek::{ExternalIdRegistry, SoulseekMetadataService, TakeOffer};
 use crate::services::subsonic::SubsonicProxyService;
+use crate::services::you_tube::YouTubeHit;
 
 /// What a scrobbled library song's entry says beside the song itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -72,6 +75,7 @@ impl LastFmRadioTrackResolver {
             && route.snapshot().kind == RoutingKind::Song
         {
             let route = route.snapshot();
+            let catalog_seconds = ExternalIdRegistry::catalog_of(&route);
             let details = ScrobbleDetails {
                 cover_art: Some(id.to_string()),
                 ..Default::default()
@@ -81,8 +85,11 @@ impl LastFmRadioTrackResolver {
                     id: id.to_string(),
                     artist: route.artist.unwrap_or_default(),
                     title: route.title.unwrap_or_default(),
-                    album: route.album.unwrap_or_default(),
+                    album: route.album.clone().unwrap_or_default(),
+                    // The mint length, read by a re-mint of the song; scrobbles read the
+                    // catalog's length.
                     duration: route.duration,
+                    catalog_seconds,
                     is_local: false,
                     external_provider: Some(SoulseekMetadataService::PROVIDER_NAME.to_string()),
                     external_id: Some(id.to_string()),
@@ -144,14 +151,17 @@ impl LastFmRadioTrackResolver {
 
     /// The library's copy when it has the recording, else the first external placeholder.
     ///
-    /// `you_tube_id`: a video a source already named for this song (YouTube Music).
+    /// `duration` is the placeholder's mint length (its id's input); `catalog` the track's own
+    /// catalog length with its source; `you_tube`: a video a source already named for this song
+    /// (YouTube Music), with that row's length of it.
     pub async fn resolve(
         &self,
         artist: &str,
         title: &str,
         duration: Option<i32>,
+        catalog: Option<(i32, CatalogSource)>,
         authenticated_parameters: &IndexMap<String, String>,
-        you_tube_id: Option<&str>,
+        you_tube: Option<(&str, Option<i32>)>,
     ) -> Option<Song> {
         if let Some(local) = self
             .try_find_local_match(artist, title, authenticated_parameters)
@@ -161,16 +171,33 @@ impl LastFmRadioTrackResolver {
         }
         let hit = self
             .metadata
-            .search_songs_by_artist_title(artist, title, 1, duration)
+            .search_songs_by_artist_title(artist, title, 1, duration, catalog)
             .await
             .into_iter()
             .next()?;
         // A source that already named the video saves the search later, and plays exactly what
-        // it suggested.
-        if let Some(video) = you_tube_id.filter(|video| !video.is_empty()) {
-            self.registry.pin_video(&hit.id, video, false);
-            self.registry
-                .remember_pick(&hit.id, video, SoulseekRouting::VIDEO_NAMED);
+        // it suggested; its row's length of the video is that video's listed length.
+        if let Some((video, seconds)) = you_tube.filter(|(video, _)| !video.is_empty()) {
+            let facts = StreamFacts::default().with_listed_seconds(seconds);
+            // The video a source named is offered as no song row: on a song whose takes have
+            // marks it never replaces a marked pin and never fills an empty one; only the take's
+            // proven video lands, through the one writer over a marked pin, and a marked pin is
+            // left to the recheck.
+            let named = YouTubeHit {
+                video_id: video.to_string(),
+                duration: seconds,
+                pick: SoulseekRouting::VIDEO_PICK,
+                ..Default::default()
+            };
+            let plays = match self.registry.offer_background_hit(&hit.id, &named) {
+                TakeOffer::AsBefore => self.registry.remember_hit_with_row(&hit.id, video, &facts),
+                TakeOffer::Offered(plays) => plays,
+                TakeOffer::Kept => false,
+            };
+            if plays {
+                self.registry
+                    .remember_pick(&hit.id, video, SoulseekRouting::VIDEO_NAMED);
+            }
         }
         Some(hit)
     }
@@ -506,6 +533,7 @@ fn library_song(song: &Value) -> ElementResult<Song> {
         isrcs: texts(song, "isrc")?,
         music_brainz_recording_id: nullable_string(song, "musicBrainzId")?,
         is_local: true,
+        library_row: Some(std::sync::Arc::new(song.clone())),
         ..Default::default()
     })
 }
@@ -592,6 +620,7 @@ mod tests {
                 "The Artist",
                 "The Song",
                 Some(200),
+                None,
                 &auth(&[("u", "alice"), ("t", "token"), ("s", "salt")]),
                 None,
             )
@@ -626,7 +655,7 @@ mod tests {
         )
         .await;
         let song = resolver
-            .resolve("A", "T", Some(180), &auth(&[("u", "alice")]), None)
+            .resolve("A", "T", Some(180), None, &auth(&[("u", "alice")]), None)
             .await;
         assert_eq!(song.map(|song| song.id), Some(expected.id));
     }
@@ -669,14 +698,68 @@ mod tests {
         };
 
         resolver
-            .resolve("A", "T", Some(180), &IndexMap::new(), Some("video-1"))
+            .resolve(
+                "A",
+                "T",
+                Some(180),
+                None,
+                &IndexMap::new(),
+                Some(("video-1", None)),
+            )
             .await;
         assert_eq!(video(&resolver).as_deref(), Some("video-1"));
 
         resolver
-            .resolve("A", "T", Some(180), &IndexMap::new(), Some("video-2"))
+            .resolve(
+                "A",
+                "T",
+                Some(180),
+                None,
+                &IndexMap::new(),
+                Some(("video-2", None)),
+            )
             .await;
         assert_eq!(video(&resolver).as_deref(), Some("video-1"));
+    }
+
+    #[tokio::test]
+    async fn a_radio_tracks_catalog_and_named_video_lengths_reach_the_routing_apart() {
+        let metadata = Arc::new(FakeMetadata::default());
+        let (resolver, _server) = resolver(
+            r#"{"subsonic-response":{"status":"ok","searchResult3":{}}}"#,
+            metadata.clone(),
+        )
+        .await;
+        let id = resolver.registry.register(octo_core::soulseek::SoulseekRouting {
+            kind: octo_core::soulseek::RoutingKind::Song,
+            artist: Some("Kavinsky".into()),
+            title: Some("Nightcall".into()),
+            duration: Some(258),
+            ..Default::default()
+        });
+        metadata.hits.lock().insert(
+            ("Kavinsky".into(), "Nightcall".into()),
+            Song {
+                id: id.clone(),
+                ..Default::default()
+            },
+        );
+        resolver
+            .resolve(
+                "Kavinsky",
+                "Nightcall",
+                Some(258),
+                Some((257, CatalogSource::LastFm)),
+                &auth(&[("u", "alice"), ("t", "token"), ("s", "salt")]),
+                Some(("vid-named", Some(259))),
+            )
+            .await
+            .expect("a song");
+        let r = resolver.registry.lookup(&id).expect("registered").snapshot();
+        assert_eq!(r.you_tube_id.as_deref(), Some("vid-named"));
+        assert_eq!(r.stream_seconds, Some(259));
+        assert_eq!(r.duration, Some(258), "the mint length stays the id's input");
+        assert!(r.song_row_video);
     }
 
     /// The library is searched with the main artist and the core title, a seed is a song, an

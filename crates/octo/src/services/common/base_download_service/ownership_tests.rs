@@ -2,6 +2,7 @@
 //! album walk or a play never adds a second copy of a song already in the library; a lossy copy
 //! is upgraded in place instead. And the album walk's notices (its refusal and its summary).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::FutureExt;
@@ -10,6 +11,8 @@ use octo_core::settings::{
     AppSettings, DownloadSource, LibraryAction, LibraryActionDefinition, LibraryActionSettings,
     SettingsStore, SubsonicSettings,
 };
+use octo_core::soulseek::catalog_length::CatalogSource;
+use octo_core::soulseek::{RoutingKind, SoulseekRouting};
 use tokio_util::sync::CancellationToken;
 
 use super::test_support::{Harness, build};
@@ -17,6 +20,7 @@ use super::*;
 use crate::services::common::test_fakes::FakeMetadata;
 use crate::services::library::library_ownership::{Candidate, ResolveFn, search_from};
 use crate::services::local::test_support::FakeLocalLibrary;
+use crate::services::soulseek::ExternalIdRegistry;
 
 fn c(id: &str, artist: &str, title: &str, seconds: Option<i32>, suffix: &str, bit_rate: i32) -> Candidate {
     Candidate {
@@ -28,6 +32,7 @@ fn c(id: &str, artist: &str, title: &str, seconds: Option<i32>, suffix: &str, bi
         suffix: suffix.into(),
         bit_rate,
         isrcs: Vec::new(),
+        musicbrainz_id: None,
     }
 }
 
@@ -43,6 +48,8 @@ struct Owned {
     harness: Harness,
     queue: Arc<UpgradeQueue>,
     root: tempfile::TempDir,
+    /// Each track's registered id, by its place in the album's listing (`t1` to `t4`).
+    ids: HashMap<String, String>,
 }
 
 impl Owned {
@@ -50,12 +57,12 @@ impl Owned {
         self.root.path().join(name).to_string_lossy().into_owned()
     }
 
-    async fn get(&self, id: &str, upgrade_search: bool) -> String {
+    async fn get(&self, track: &str, upgrade_search: bool) -> String {
         self.harness
             .service
             .execute_acquisition(
                 "test",
-                id,
+                &self.ids[track],
                 false,
                 true,
                 None,
@@ -99,6 +106,9 @@ fn resolve_to_files(root: &std::path::Path) -> ResolveFn {
 
 fn build_owned(library: Vec<Candidate>, source: DownloadSource, better_quality: bool) -> Owned {
     let root = tempfile::tempdir().expect("a temp dir");
+    // Each track minted from the catalog's row of it, which names its length.
+    let registry = Arc::new(ExternalIdRegistry::in_memory());
+    let mut ids = HashMap::new();
     let songs: Vec<Song> = [
         ("t1", "Intro", 90),
         ("t2", "Hold On", 200),
@@ -107,15 +117,28 @@ fn build_owned(library: Vec<Candidate>, source: DownloadSource, better_quality: 
     ]
     .iter()
     .enumerate()
-    .map(|(i, (id, title, seconds))| Song {
-        external_provider: Some("test".into()),
-        external_id: Some(id.to_string()),
-        title: title.to_string(),
-        artist: "Drake".into(),
-        album: "NWTS".into(),
-        duration: Some(*seconds),
-        track: Some(i as i32 + 1),
-        ..Default::default()
+    .map(|(i, (track, title, seconds))| {
+        let id = registry.register(SoulseekRouting {
+            kind: RoutingKind::Song,
+            artist: Some("Drake".into()),
+            title: Some(title.to_string()),
+            album: Some("NWTS".into()),
+            duration: Some(*seconds),
+            catalog_seconds: Some(*seconds),
+            catalog_seconds_from: Some(CatalogSource::Deezer),
+            ..Default::default()
+        });
+        ids.insert(track.to_string(), id.clone());
+        Song {
+            external_provider: Some("test".into()),
+            external_id: Some(id),
+            title: title.to_string(),
+            artist: "Drake".into(),
+            album: "NWTS".into(),
+            duration: Some(*seconds),
+            track: Some(i as i32 + 1),
+            ..Default::default()
+        }
     })
     .collect();
     let metadata = FakeMetadata::default();
@@ -165,6 +188,7 @@ fn build_owned(library: Vec<Candidate>, source: DownloadSource, better_quality: 
     let services = DownloadServices {
         ownership: Some(Arc::new(ownership)),
         upgrade_queue: Some(Arc::clone(&queue)),
+        id_registry: Some(registry),
         ..Default::default()
     };
     let harness = build(root.path(), settings, None, Some(Arc::new(metadata)), services);
@@ -176,7 +200,12 @@ fn build_owned(library: Vec<Candidate>, source: DownloadSource, better_quality: 
         std::fs::write(&landed, crate::services::test_support::mp3()).expect("written");
         landed.to_string_lossy().into_owned()
     });
-    Owned { harness, queue, root }
+    Owned {
+        harness,
+        queue,
+        root,
+        ids,
+    }
 }
 
 #[tokio::test]
@@ -292,6 +321,78 @@ async fn an_album_walk_fetches_only_what_is_missing() {
     assert_eq!(jobs[0].navidrome_id, "nd-4");
 }
 
+#[tokio::test]
+async fn a_finished_download_record_goes_with_the_next_download_once_its_time_is_up() {
+    let owned = build_owned(Vec::new(), DownloadSource::Soulseek, false);
+    owned.get("t1", false).await;
+    let first = format!("ext-test-{}", owned.ids["t1"]);
+    assert!(
+        matches!(
+            owned
+                .harness
+                .service
+                .active_download(&first)
+                .map(|info| info.status),
+            Some(DownloadStatus::Completed)
+        ),
+        "read right after it ended"
+    );
+
+    owned.harness.service.set_finished_for(Duration::ZERO);
+    owned.get("t2", false).await;
+
+    assert!(
+        owned.harness.service.active_download(&first).is_none(),
+        "the next download's start let it go"
+    );
+    assert_eq!(owned.harness.backend.transfers(), 2);
+}
+
+#[tokio::test]
+async fn an_album_walk_after_a_record_went_takes_the_librarys_copy() {
+    let owned = build_owned(
+        vec![
+            flac("nd-1", "Drake", "Intro", 90),
+            flac("nd-3", "Drake", "Started", 181),
+            flac("nd-4", "Drake", "Too Much", 260),
+        ],
+        DownloadSource::Soulseek,
+        true,
+    );
+    assert!(owned.album("album-1").await);
+    assert_eq!(owned.harness.backend.transfers(), 1, "only Hold On");
+    let hold_on = format!("ext-test-{}", owned.ids["t2"]);
+    assert!(owned.harness.service.active_download(&hold_on).is_some());
+
+    // The library now shows Hold On, and Intro has left it since.
+    let ownership = owned
+        .harness
+        .service
+        .services
+        .ownership
+        .clone()
+        .expect("ownership");
+    ownership.set_search(search_from(Some(vec![
+        flac("nd-2", "Drake", "Hold On", 200),
+        flac("nd-3", "Drake", "Started", 181),
+        flac("nd-4", "Drake", "Too Much", 260),
+    ])));
+    ownership.forget();
+    owned.harness.service.set_finished_for(Duration::ZERO);
+
+    assert!(owned.album("album-1").await);
+
+    assert_eq!(
+        owned.harness.backend.transfers(),
+        2,
+        "Intro is fetched, and Hold On is never fetched twice"
+    );
+    assert!(
+        owned.harness.service.active_download(&hold_on).is_none(),
+        "Intro's start let Hold On's record go"
+    );
+}
+
 fn album(artist: &str, title: &str, songs: Vec<Song>) -> Album {
     Album {
         artist: artist.into(),
@@ -397,4 +498,71 @@ async fn a_walk_with_no_track_list_is_refused_and_downloads_nothing() {
             .await
             .expect("answered")
     );
+}
+
+/// Alice's album walk misses a track no source brings. Her want of it ends; Bob's own want of the
+/// same song, which his own chain still fetches, stays open and his row is not failed.
+#[tokio::test]
+async fn a_walk_that_misses_a_track_fails_only_its_askers_want_of_it() {
+    let root = tempfile::tempdir().expect("a temp dir");
+    let tracker = Arc::new(AcquisitionTracker::new(None, octo_core::common::Clock::system()));
+    let track = Song {
+        title: "Song t1".into(),
+        artist: "Artist".into(),
+        album: "Album".into(),
+        duration: Some(1),
+        external_provider: Some("test".into()),
+        external_id: Some("t1".into()),
+        ..Default::default()
+    };
+    let metadata = FakeMetadata::default();
+    metadata
+        .songs
+        .lock()
+        .insert(("test".into(), "t1".into()), track.clone());
+    metadata.albums.lock().insert(
+        ("test".into(), "a1".into()),
+        Album {
+            id: "a1".into(),
+            title: "Album".into(),
+            artist: "Artist".into(),
+            songs: vec![track],
+            ..Default::default()
+        },
+    );
+    let harness = build(
+        root.path(),
+        AppSettings::default(),
+        None,
+        Some(Arc::new(metadata)),
+        DownloadServices {
+            tracker: Some(tracker.clone()),
+            ..Default::default()
+        },
+    );
+    for user in ["alice", "bob"] {
+        tracker.begin("test", "t1", None, Some(user), None, None, None);
+    }
+    let ended: Arc<Mutex<usize>> = Arc::default();
+    let counted = ended.clone();
+    tracker.subscribe_ended(Arc::new(move |_| *counted.lock() += 1));
+
+    let walked = harness
+        .service
+        .download_album_with_source(
+            "test",
+            "a1",
+            DownloadSource::Soulseek,
+            false,
+            &CancellationToken::new(),
+            Some(vec!["alice".into()]),
+        )
+        .await
+        .expect("walked");
+
+    assert!(!walked);
+    assert_eq!(harness.backend.transfers(), 1, "the walk tried the track");
+    assert_eq!(tracker.open_wants("test", "t1"), ["bob"]);
+    assert_ne!(tracker.state_of("test", "t1"), Some(AcquisitionState::Failed));
+    assert_eq!(*ended.lock(), 0);
 }

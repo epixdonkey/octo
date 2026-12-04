@@ -345,6 +345,15 @@ async fn gated_with(root: &Root, source: DownloadSource, peers: Vec<Peer>, optio
         catalog: Arc::new(NoCatalog),
         holds: holds.clone(),
         rejected: rejected.clone(),
+        picker: crate::services::soulseek::song_video_pick::VideoPicker::new(
+            youtube.clone(),
+            registry.clone(),
+            Some(rig.samples.clone()),
+            rejected.clone(),
+        ),
+        copies: rig.copies.clone(),
+        lane: Arc::new(crate::services::fingerprint::imitation_play::ImitationLane::new()),
+        checked: Arc::new(crate::services::fingerprint::checked_videos::CheckedVideos::for_tests()),
     });
     let parts = SoulseekDownloadParts {
         slskd: client,
@@ -358,10 +367,11 @@ async fn gated_with(root: &Root, source: DownloadSource, peers: Vec<Peer>, optio
         spotiflac: None,
         preview_copies: Some(rig.copies.clone()),
     };
-    let (service, _) = SoulseekDownloadService::build(core, services, parts);
+    let (service, backend) = SoulseekDownloadService::build(core, services, parts);
     Gated {
         walk: Walk {
             service,
+            backend,
             registry,
             slskd,
             songs,
@@ -414,6 +424,8 @@ impl Gated {
             heard_at: Utc::now(),
             source,
             sample_id: Some(sample),
+            seconds: None,
+            server_made: false,
         }
     }
 
@@ -504,6 +516,665 @@ fn started_clear() -> String {
 }
 
 // ---- A2 at Soulseek ------------------------------------------------------------------------------
+
+// ---- Ids before names in the shipped checks --------------------------------------------------
+
+/// "千葉雄喜 - 踊りたくなる", 163 s, by `sources` submissions.
+fn odori(sources: i32) -> octo_core::fingerprint::AcoustIdRecording {
+    octo_core::fingerprint::AcoustIdRecording {
+        sources,
+        duration_seconds: Some(163),
+        ..octo_core::fingerprint::AcoustIdRecording::new(
+            "rec-odori",
+            "踊りたくなる",
+            ["千葉雄喜"],
+            None,
+            None,
+        )
+    }
+}
+
+/// A 163 s file AcoustID names "rec-odori" in another script, with `recordings` in its answer.
+fn named_in_another_script(recordings: Vec<octo_core::fingerprint::AcoustIdRecording>) -> VerificationResult {
+    VerificationResult {
+        verdict: VerificationVerdict::Inconclusive,
+        reason: InconclusiveReason::OtherScript,
+        recording_id: Some("rec-odori".into()),
+        duration_seconds: 163,
+        lookup: Some(octo_core::fingerprint::AcoustIdLookup::new(
+            true,
+            None,
+            vec![octo_core::fingerprint::AcoustIdResult::new(1.0, recordings)],
+        )),
+        ..Default::default()
+    }
+}
+
+/// A short silent MP3 titled "Karma" whose tags credit `artists` and `album_artists`.
+fn credited_mp3(path: &std::path::Path, artists: &[&str], album_artists: &[&str]) {
+    let mut bytes = vec![0u8; 417 * 20];
+    for frame in 0..20 {
+        bytes[frame * 417..frame * 417 + 4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x64]);
+    }
+    std::fs::write(path, bytes).expect("written");
+    let mut file = TagFile::open(path).expect("an MP3");
+    file.set_title(Some("Karma"));
+    file.set_performers(&artists.iter().map(|name| name.to_string()).collect::<Vec<_>>());
+    file.set_album_artists(
+        &album_artists
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>(),
+    );
+    file.save().expect("saved");
+}
+
+/// A romanized request, "Yuki Chiba - Odoritakunaru", AcoustID naming "千葉雄喜 - 踊りたくなる" at
+/// 100%. Its names neither confirm nor refuse it: it is kept unproven, so nothing is remembered
+/// against it, and Review stores it as a source that disagreed, in its own words.
+#[test]
+fn romanized_request_against_native_names_is_kept_for_review() {
+    let lookup = octo_core::fingerprint::AcoustIdLookup::new(
+        true,
+        None,
+        vec![octo_core::fingerprint::AcoustIdResult::new(1.0, vec![odori(12)])],
+    );
+    let verdict = VerificationResult {
+        duration_seconds: 163,
+        ..DownloadVerificationService::decide(
+            &lookup,
+            Some("Yuki Chiba"),
+            Some("Odoritakunaru"),
+            0.85,
+            true,
+            163,
+            &Takes::Any,
+        )
+    };
+    assert_eq!(verdict.verdict, VerificationVerdict::Inconclusive);
+    assert_eq!(verdict.reason, InconclusiveReason::OtherScript);
+    assert!(verdict.needs_review());
+    let OtherScriptSays::Settled(kept) = settle_other_script(verdict, None, None, Some(163)) else {
+        panic!("kept unproven");
+    };
+    assert_eq!(kept.verdict, VerificationVerdict::Inconclusive);
+    assert_eq!(
+        kept.proof,
+        octo_core::fingerprint::verification::RecordingProof::SongNotProven
+    );
+    let queue = crate::services::library::NoticeQueue::new();
+    let song = Song {
+        artist: "Yuki Chiba".into(),
+        title: "Odoritakunaru".into(),
+        ..Default::default()
+    };
+    assert!(queue.add_review("alice", "/music/odori.flac", &song, &kept));
+    let entry = queue
+        .for_user("alice", octo_core::settings::NoticeKind::Review)
+        .remove(0);
+    assert_eq!(entry.cause, InconclusiveReason::SourceDisagreed);
+    assert_eq!(
+        entry.reason,
+        "AcoustID names it in another script ('千葉雄喜 - 踊りたくなる'); Octo could not tell whether it is this song"
+    );
+}
+
+/// A file named in another script is confirmed when the song's video now is proven by its sound
+/// to be that very recording, never by a proof of another video; and a stream proven to be one of
+/// the asked recordings confirms it, never one proven to be another.
+#[test]
+fn proven_ids_confirm_other_script() {
+    let verdict = named_in_another_script(vec![odori(12)]);
+    let proven = octo_core::soulseek::ProvenIds {
+        video: "VIDEO1".into(),
+        recording: Some("rec-odori".into()),
+        ..Default::default()
+    };
+    let OtherScriptSays::Settled(confirmed) =
+        settle_other_script(verdict.clone(), Some(&proven), Some("VIDEO1"), Some(163))
+    else {
+        panic!("confirmed");
+    };
+    assert_eq!(confirmed.verdict, VerificationVerdict::Confirmed);
+    assert_eq!(confirmed.recording_id.as_deref(), Some("rec-odori"));
+    let OtherScriptSays::Settled(unproven) =
+        settle_other_script(verdict, Some(&proven), Some("VIDEO2"), Some(163))
+    else {
+        panic!("kept unproven");
+    };
+    assert_eq!(unproven.verdict, VerificationVerdict::Inconclusive);
+
+    let routing = SoulseekRouting {
+        proven: Some(octo_core::soulseek::ProvenIds {
+            video: "VIDEO1".into(),
+            recording: Some("rec-r".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let identity = AskedIdentity {
+        recordings: vec!["rec-r".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        proven_asked(&routing, "VIDEO1", &identity).as_deref(),
+        Some("rec-r")
+    );
+    assert_eq!(proven_asked(&routing, "VIDEO2", &identity), None);
+    assert_eq!(proven_asked(&routing, "VIDEO1", &AskedIdentity::default()), None);
+}
+
+/// The song's YouTube stream is asked about a file named in another script and never about one
+/// checked by names alone; a believed stream that sounds nothing like it refuses it, and one that
+/// is not believed refuses nothing.
+#[test]
+fn a_trusted_stream_mismatch_refuses_other_script() {
+    let other_script = VerificationResult {
+        verdict: VerificationVerdict::Inconclusive,
+        reason: InconclusiveReason::OtherScript,
+        ..Default::default()
+    };
+    assert!(preview_check::wanted(&other_script, true));
+    let names_only = VerificationResult {
+        reason: InconclusiveReason::NamesOnly,
+        ..other_script
+    };
+    assert!(!preview_check::wanted(&names_only, false));
+    let apart = preview_check::Comparison {
+        bit_error: 0.45,
+        offset_seconds: 0.0,
+    };
+    assert_eq!(preview_check::judge(&apart, true), Heard::Mismatch);
+    assert_eq!(preview_check::judge(&apart, false), Heard::Unclear);
+}
+
+/// A replacement of "Drake - Started" through the walk: its own gate's R carries the song's
+/// recording and artist id, and AcoustID names "Started" by another artist with an id of its own.
+/// The shipped checks refuse it as not the song at all, so the peer's file is remembered for the
+/// song (a refusal only one asker's gate made would be kept for that asker instead), and only for
+/// this song: never for every song, nor for another song of the album.
+#[tokio::test]
+async fn a_replacement_refuses_a_same_title_by_another_artist() {
+    let root = Root::new("octo-gate-replacement-");
+    let g = gated_with(
+        &root,
+        DownloadSource::Soulseek,
+        vec![peer(
+            "otherartist",
+            FIRST,
+            named_flac("other-started", "other-master", "other-started", None),
+            1_000_000,
+        )],
+        Options {
+            key: "key",
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    g.answers.answer(
+        "other-started",
+        &json!({"status": "ok", "results": [{"id": "fp", "score": 0.97, "recordings": [{
+            "id": "rec-other-started", "title": "Started",
+            "artists": [{"id": "art-taylor", "name": "Taylor Swift"}],
+            "duration": 180, "sources": 40,
+        }]}]})
+        .to_string(),
+    );
+    let gate = HeartGate {
+        origin: AcquisitionOrigin::Replacement,
+        r: Some(HeardRecording {
+            ids: vec!["rec-started".into()],
+            artist_ids: vec!["art-drake".into()],
+            title: "Started".into(),
+            artist: "Drake".into(),
+            ..Default::default()
+        }),
+        ..import_gate(&[])
+    };
+    let identity =
+        soulseek_gate::asked_identity(Some(AcquisitionOrigin::Replacement), std::slice::from_ref(&gate));
+    assert!(identity.holds_recording("rec-started"));
+    assert_eq!(identity.artist_ids, vec!["art-drake".to_string()]);
+    let refused = acquire_as(
+        &g,
+        DownloadSource::Soulseek,
+        AcquisitionPlace {
+            origin: Some(AcquisitionOrigin::Replacement),
+            gates: vec![gate],
+            ledger: GateLedger::default(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(
+        g.answers.asked(),
+        ["other-started"],
+        "its own print was looked up"
+    );
+    let rejected = &g.walk.rejected;
+    assert!(rejected.is_denied_for_song(Some(&started_scope(&g.walk)), Some("otherartist"), Some(FIRST)));
+    assert!(
+        !rejected.is_denied_for_song(None, Some("otherartist"), Some(FIRST)),
+        "not for every song"
+    );
+    let intro = &g.walk.songs[0];
+    let intro_scope = SongScope::of(
+        "soulseek",
+        intro.external_id.as_deref().expect("an id"),
+        &intro.artist,
+        &intro.title,
+        Some(&intro.album),
+        intro.duration,
+    );
+    assert!(!rejected.is_denied_for_song(Some(&intro_scope), Some("otherartist"), Some(FIRST)));
+}
+
+/// "Maignardi - Karma" from a search by title alone with no AcoustID answer: refused when its tags
+/// name another artist, kept as it was when they name the song's, and asked about when they name
+/// none. Its own artist is its ARTIST, else its ALBUMARTIST, a placeholder read as none.
+#[test]
+fn a_title_only_file_is_held_to_the_artist() {
+    let unanswered = VerificationResult {
+        reason: InconclusiveReason::LookupFailed,
+        ..Default::default()
+    };
+    let none = AskedIdentity::default();
+    assert!(matches!(
+        soulseek_gate::title_only_says(
+            unanswered.clone(),
+            Some("Taylor Swift"),
+            "Maignardi",
+            "Karma",
+            &none
+        ),
+        soulseek_gate::TitleOnlySays::Refuse(_)
+    ));
+    assert_eq!(
+        soulseek_gate::title_only_says(unanswered.clone(), Some("Maignardi"), "Maignardi", "Karma", &none),
+        soulseek_gate::TitleOnlySays::Keep(unanswered.clone())
+    );
+    let soulseek_gate::TitleOnlySays::Keep(asked) =
+        soulseek_gate::title_only_says(unanswered.clone(), None, "Maignardi", "Karma", &none)
+    else {
+        panic!("kept for Review");
+    };
+    assert_eq!(asked.verdict, VerificationVerdict::Inconclusive);
+    assert_eq!(asked.reason, InconclusiveReason::SourceDisagreed);
+    assert!(asked.needs_review());
+    assert_eq!(
+        asked.proof,
+        octo_core::fingerprint::verification::RecordingProof::SongNotProven
+    );
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let tagged = dir.path().join("tagged.mp3");
+    credited_mp3(&tagged, &["Unknown Artist"], &["Taylor Swift"]);
+    let tagged = tagged.to_string_lossy().into_owned();
+    assert_eq!(
+        soulseek_gate::own_artist(&tagged, &LabelSource::TheFile).as_deref(),
+        Some("Taylor Swift")
+    );
+    assert_eq!(soulseek_gate::own_artist(&tagged, &LabelSource::None), None);
+    let bare = dir.path().join("bare.mp3");
+    credited_mp3(&bare, &[], &[]);
+    assert_eq!(
+        soulseek_gate::own_artist(&bare.to_string_lossy(), &LabelSource::TheFile),
+        None
+    );
+}
+
+/// A joiner's R never becomes the asked identity: only the gates of the download's own origin
+/// count.
+#[test]
+fn a_joiners_r_changes_nothing() {
+    let joiner = HeartGate {
+        user: "anna".into(),
+        r: Some(HeardRecording {
+            ids: vec!["rec-joiner".into()],
+            ..Default::default()
+        }),
+        ..started_gate()
+    };
+    let identity = soulseek_gate::asked_identity(
+        Some(AcquisitionOrigin::Import),
+        &[joiner, import_gate(&["rec-started"])],
+    );
+    assert_eq!(identity.recordings, vec!["rec-started".to_string()]);
+    assert!(!identity.holds_recording("rec-joiner"));
+}
+
+/// A download whose R came from names alone (a request, or a replacement while MusicBrainz was
+/// silent) is never confirmed by names: kept for Review, stored as a source that disagreed. An
+/// ISRC still confirms it, and so do names once R has recordings.
+#[test]
+fn a_request_checked_by_names_only_goes_to_review() {
+    let names_only = AskedIdentity {
+        names_only: true,
+        ..Default::default()
+    };
+    let confirmed = VerificationResult {
+        verdict: VerificationVerdict::Confirmed,
+        matched_title: Some("Started".into()),
+        matched_artist: Some("Drake".into()),
+        recording_id: Some("rec-started".into()),
+        ..Default::default()
+    };
+    let asked = names_only_settled(confirmed.clone(), &names_only);
+    assert_eq!(asked.verdict, VerificationVerdict::Inconclusive);
+    assert_eq!(asked.reason, InconclusiveReason::NamesOnly);
+    assert!(asked.needs_review());
+    assert_eq!(
+        asked.proof,
+        octo_core::fingerprint::verification::RecordingProof::SongNotProven
+    );
+    let by_code = DownloadVerificationService::with_tagged_isrc(
+        VerificationResult {
+            verdict: VerificationVerdict::Inconclusive,
+            reason: InconclusiveReason::NoEntry,
+            ..confirmed.clone()
+        },
+        Some("USCM51400001"),
+        true,
+    );
+    assert!(by_code.by_code);
+    assert_eq!(names_only_settled(by_code.clone(), &names_only), by_code);
+    // Words that mention an ISRC are no confirmation by it.
+    let worded = VerificationResult {
+        evidence: Some("AcoustID agrees; the ISRC was not asked".into()),
+        ..confirmed.clone()
+    };
+    assert_eq!(
+        names_only_settled(worded, &names_only).reason,
+        InconclusiveReason::NamesOnly
+    );
+    let known = AskedIdentity {
+        names_only: true,
+        recordings: vec!["rec-started".into()],
+        ..Default::default()
+    };
+    assert_eq!(names_only_settled(confirmed.clone(), &known), confirmed);
+    assert_eq!(
+        names_only_settled(confirmed.clone(), &AskedIdentity::default()),
+        confirmed
+    );
+    let queue = crate::services::library::NoticeQueue::new();
+    let song = Song {
+        artist: "Drake".into(),
+        title: "Started".into(),
+        ..Default::default()
+    };
+    assert!(queue.add_review("alice", "/music/started.flac", &song, &asked));
+    let entry = queue
+        .for_user("alice", octo_core::settings::NoticeKind::Review)
+        .remove(0);
+    assert_eq!(entry.reason, "Checked by names only: MusicBrainz did not answer");
+    assert_eq!(entry.cause, InconclusiveReason::SourceDisagreed);
+}
+
+/// The names-only R is asked of MusicBrainz once per download: a silent answer leaves it, and a
+/// second file asks nothing; on another download an answer within the wait takes R's place; an
+/// answer past the wait leaves R as it was.
+#[tokio::test]
+async fn names_only_reruns_once() {
+    let names_only = || HeartGate {
+        origin: AcquisitionOrigin::Request,
+        r: Some(HeardRecording {
+            title: "Started".into(),
+            artist: "Drake".into(),
+            names_only: true,
+            ..Default::default()
+        }),
+        ..import_gate(&[])
+    };
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let silent = |_: HeartGate| {
+        let asked = Arc::clone(&asked);
+        async move {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            None::<HeardRecording>
+        }
+    };
+    let mut gates = vec![names_only()];
+    let mut done = false;
+    let wait = Duration::from_millis(200);
+    let first = soulseek_gate::rerun_names_only(
+        &mut gates,
+        Some(AcquisitionOrigin::Request),
+        &mut done,
+        wait,
+        &silent,
+    )
+    .await;
+    assert!(first.is_empty());
+    assert!(done);
+    let second = soulseek_gate::rerun_names_only(
+        &mut gates,
+        Some(AcquisitionOrigin::Request),
+        &mut done,
+        wait,
+        &silent,
+    )
+    .await;
+    assert!(second.is_empty());
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let mut fresh = vec![names_only()];
+    let mut fresh_done = false;
+    let rebuilt = soulseek_gate::rerun_names_only(
+        &mut fresh,
+        Some(AcquisitionOrigin::Request),
+        &mut fresh_done,
+        wait,
+        |_: HeartGate| async {
+            Some(HeardRecording {
+                ids: vec!["rec-started".into()],
+                title: "Started".into(),
+                artist: "Drake".into(),
+                ..Default::default()
+            })
+        },
+    )
+    .await;
+    assert_eq!(rebuilt.len(), 1);
+    assert_eq!(
+        fresh[0].r.as_ref().map(|r| r.ids.clone()),
+        Some(vec!["rec-started".to_string()])
+    );
+
+    let mut slow = vec![names_only()];
+    let mut slow_done = false;
+    soulseek_gate::rerun_names_only(
+        &mut slow,
+        Some(AcquisitionOrigin::Request),
+        &mut slow_done,
+        Duration::from_millis(20),
+        |_: HeartGate| async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Some(HeardRecording {
+                ids: vec!["rec-late".into()],
+                ..Default::default()
+            })
+        },
+    )
+    .await;
+    assert!(
+        slow[0]
+            .r
+            .as_ref()
+            .is_some_and(|r| r.names_only && r.ids.is_empty())
+    );
+}
+
+/// The first file named in another script that is not refused lands for Review only when its
+/// recording can be believed and the file runs the song's catalog length; otherwise it is not
+/// kept and nothing is remembered. Every other verdict passes as it is.
+#[test]
+fn other_script_lands_only_when_it_fits() {
+    let believed = named_in_another_script(vec![odori(12)]);
+    assert!(matches!(
+        settle_other_script(believed.clone(), None, None, Some(165)),
+        OtherScriptSays::Settled(_)
+    ));
+    assert!(matches!(
+        settle_other_script(believed.clone(), None, None, Some(240)),
+        OtherScriptSays::Drop(_)
+    ));
+    assert!(matches!(
+        settle_other_script(believed, None, None, None),
+        OtherScriptSays::Drop(_)
+    ));
+    let dwarfed = named_in_another_script(vec![
+        odori(1),
+        octo_core::fingerprint::AcoustIdRecording {
+            sources: 50,
+            duration_seconds: Some(163),
+            ..octo_core::fingerprint::AcoustIdRecording::new("rec-bon", "盆踊り", ["千葉雄喜"], None, None)
+        },
+    ]);
+    assert!(matches!(
+        settle_other_script(dwarfed, None, None, Some(163)),
+        OtherScriptSays::Drop(_)
+    ));
+    let plain = VerificationResult {
+        reason: InconclusiveReason::NoEntry,
+        ..Default::default()
+    };
+    assert_eq!(
+        settle_other_script(plain.clone(), None, None, None),
+        OtherScriptSays::Settled(plain)
+    );
+}
+
+/// With Review off (the default) a file named in another script, one checked by names alone and
+/// a title-only file short of agreement land with no recording tags and the row "not proven to be
+/// this song".
+#[test]
+fn review_off_lands_unproven_files_marked() {
+    let OtherScriptSays::Settled(other_script) =
+        settle_other_script(named_in_another_script(vec![odori(12)]), None, None, Some(163))
+    else {
+        panic!("kept unproven");
+    };
+    let names_only = names_only_settled(
+        VerificationResult {
+            verdict: VerificationVerdict::Confirmed,
+            recording_id: Some("rec-started".into()),
+            ..Default::default()
+        },
+        &AskedIdentity {
+            names_only: true,
+            ..Default::default()
+        },
+    );
+    let soulseek_gate::TitleOnlySays::Keep(title_only) = soulseek_gate::title_only_says(
+        VerificationResult {
+            reason: InconclusiveReason::LookupFailed,
+            ..Default::default()
+        },
+        None,
+        "Maignardi",
+        "Karma",
+        &AskedIdentity::default(),
+    ) else {
+        panic!("kept unproven");
+    };
+    for verdict in [other_script, names_only, title_only] {
+        assert_eq!(
+            verdict.proof.row_mark(),
+            Some("not proven to be this song"),
+            "{verdict:?}"
+        );
+        assert!(!verdict.proof.allows_recording_tags(), "{verdict:?}");
+        let mut song = Song::default();
+        verdict.apply_tags_to(&mut song);
+        assert_eq!(song.music_brainz_recording_id, None, "{verdict:?}");
+    }
+}
+
+/// The import rule reads only the gates of the download's own origin, and a replacement's only
+/// when its R is the original's own recording or it is a Wrong version.
+#[test]
+fn import_refuses_reads_the_downloads_own_origin() {
+    let joiner = HeartGate {
+        user: "anna".into(),
+        r: Some(HeardRecording {
+            ids: vec!["rec-joiner".into()],
+            ..Default::default()
+        }),
+        ..started_gate()
+    };
+    let own = import_gate(&["rec-own"]);
+    let r =
+        soulseek_gate::import_r(Some(AcquisitionOrigin::Import), &[joiner.clone(), own], false).expect("R");
+    assert_eq!(r.ids, vec!["rec-own".to_string()]);
+    assert_eq!(
+        soulseek_gate::import_r(Some(AcquisitionOrigin::Import), &[joiner], false),
+        None
+    );
+    let replacement = HeartGate {
+        origin: AcquisitionOrigin::Replacement,
+        ..import_gate(&["rec-catalog"])
+    };
+    assert_eq!(
+        soulseek_gate::import_r(
+            Some(AcquisitionOrigin::Replacement),
+            std::slice::from_ref(&replacement),
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        soulseek_gate::import_r(Some(AcquisitionOrigin::Replacement), &[replacement], true).map(|r| r.ids),
+        Some(vec!["rec-catalog".to_string()])
+    );
+}
+
+/// R ids taken from an unclear reading never become the asked recordings; their artist ids
+/// still count.
+#[test]
+fn unclear_ids_never_join_the_asked_identity() {
+    let mut unclear = import_gate(&["rec-unclear"]);
+    if let Some(r) = unclear.r.as_mut() {
+        r.from_unclear = true;
+        r.artist_ids = vec!["art-1".into()];
+    }
+    let identity = soulseek_gate::asked_identity(Some(AcquisitionOrigin::Import), &[unclear]);
+    assert!(identity.recordings.is_empty());
+    assert_eq!(identity.artist_ids, vec!["art-1".to_string()]);
+}
+
+/// Only a hit no search with the artist also returned is title-only; such a file short of
+/// agreement goes to Review, a lookup that failed included.
+#[test]
+fn a_hit_the_artist_query_found_is_not_title_only() {
+    let hit = |user: &str| SoulseekFileHit {
+        username: user.into(),
+        filename: format!(r"{user}\Karma.flac"),
+        ..Default::default()
+    };
+    let marked = title_only_hits(&[
+        (false, vec![hit("both")]),
+        (true, vec![hit("both"), hit("titleonly")]),
+    ]);
+    assert!(marked.contains(&("titleonly".to_string(), r"titleonly\Karma.flac".to_string())));
+    assert!(!marked.contains(&("both".to_string(), r"both\Karma.flac".to_string())));
+    assert_eq!(marked.len(), 1);
+    let soulseek_gate::TitleOnlySays::Keep(asked) = soulseek_gate::title_only_says(
+        VerificationResult {
+            reason: InconclusiveReason::LookupFailed,
+            ..Default::default()
+        },
+        Some("千葉雄喜"),
+        "Yuki Chiba",
+        "Odoritakunaru",
+        &AskedIdentity::default(),
+    ) else {
+        panic!("kept for Review");
+    };
+    assert!(asked.needs_review());
+}
 
 /// With an empty heard answer only A0 or A2 can keep a file: the first peer's upload of the song,
 /// another master, is not kept, and since nothing could decide which version it is it is
@@ -804,6 +1475,8 @@ async fn stream_copy_kept(heard_size: Option<u64>, heard_itag: u32) -> anyhow::R
             itag: Some(heard_itag),
         },
         sample_id: None,
+        seconds: None,
+        server_made: false,
     };
     let gate = gate_of("brandon", Some(heard), HeardReading::OnlyHeardOrMaster);
     let kept = acquire_as(
@@ -836,6 +1509,157 @@ async fn the_heard_videos_own_stream_is_kept_only_at_its_heard_format_and_size()
     assert!(other_size.is_err(), "another size: {other_size:?}");
     let other_format = stream_copy_kept(None, 251).await;
     assert!(other_format.is_err(), "another format: {other_format:?}");
+}
+
+/// What a YouTube heart keeps of the record Octo made of `HEARD` (named at size 1 and format 251,
+/// so only its id names the video) with AcoustID off, the song playing `plays` now: the shim's
+/// fresh stream of `HEARD`, at any format, is real AAC marked fresh, and no copy of it is stored.
+/// `low_disk` puts the disk under the copies' floor.
+async fn made_keep(plays: &str, low_disk: bool) -> (Root, Gated, anyhow::Result<String>) {
+    made_keep_with(plays, low_disk, |_| {}).await
+}
+
+/// [`made_keep`], `prepare` run on the rig before the keep.
+async fn made_keep_with(
+    plays: &str,
+    low_disk: bool,
+    prepare: impl FnOnce(&Gated),
+) -> (Root, Gated, anyhow::Result<String>) {
+    let root = Root::new("octo-gate-made-");
+    let g = gated(&root, DownloadSource::YouTube, "off", Vec::new()).await;
+    g.walk.registry.set_you_tube_id(&g.started(), plays);
+    if low_disk {
+        g.rig.copies.set_disk_for_tests(1, 2);
+    }
+    prepare(&g);
+    // A fresh fetch counts only with the shim's fresh mark, which the rig's helper sends.
+    g.shim_streams(HEARD, None, aac_stream()).await;
+    let made = HeardRecord {
+        heard_at: Utc::now(),
+        source: HeardSource::Video {
+            id: HEARD.into(),
+            size: Some(1),
+            content_type: "audio/mp4".into(),
+            itag: Some(251),
+        },
+        sample_id: None,
+        seconds: None,
+        server_made: true,
+    };
+    let gate = gate_of("brandon", Some(made), HeardReading::OnlyHeardOrMaster);
+    let kept = acquire_as(
+        &g,
+        DownloadSource::YouTube,
+        heart_place(vec![gate], &GateLedger::default()),
+    )
+    .await;
+    (root, g, kept)
+}
+
+/// The keep of the version Octo plays checks the song still plays that video: the song moved on,
+/// so nothing is kept and the heart runs again for the new video.
+#[tokio::test]
+async fn the_keep_checks_the_video() {
+    let (_root, _g, kept) = made_keep("OTHERVIDEO1", false).await;
+    let failure = kept.expect_err("another video plays now");
+    let held = failure
+        .downcast_ref::<crate::services::common::AcquisitionHeld>()
+        .expect("held");
+    assert_eq!(
+        held.waiting_for,
+        octo_core::fingerprint::heart_gate::WaitingFor::NotYetProven
+    );
+    assert_eq!(
+        held.line,
+        crate::services::common::heart_acquisition_coordinator::VIDEO_CHANGED
+    );
+}
+
+/// Nobody heard particular bytes of the stream Octo made its record of: a copy of that very video
+/// is kept whatever its size and format.
+#[tokio::test]
+async fn a_server_made_keep_takes_the_video_by_id() {
+    let (_root, _g, kept) = made_keep(HEARD, false).await;
+    let kept = kept.expect("the video's stream is kept");
+    assert!(kept.ends_with(".m4a"), "{kept}");
+    assert!(std::path::Path::new(&kept).is_file(), "{kept}");
+}
+
+/// With the disk under the copies' floor the stream goes straight into the download's incoming
+/// folder and is kept from there; nothing is written to the copies.
+#[tokio::test]
+async fn no_room_keeps_into_the_incoming_folder() {
+    let (_root, g, kept) = made_keep(HEARD, true).await;
+    let kept = kept.expect("kept under the floor");
+    assert!(std::path::Path::new(&kept).is_file(), "{kept}");
+    assert_eq!(g.rig.copies.sizes(), (0, 0), "nothing in the copies");
+}
+
+/// The song still pins a video the person's imitation may not take (denied for the song's
+/// hearts, or one they tried): the video the imitation took instead is the version Octo plays,
+/// kept at once, with no run again for a video that never changed.
+#[tokio::test]
+async fn a_keep_of_the_video_taken_past_a_skipped_pin_is_kept_once() {
+    const PIN: &str = "OTHERVIDEO1";
+    let (_root, _g, kept) = made_keep_with(PIN, false, |g| {
+        g.walk.rejected.deny_for_heart(
+            &g.started(),
+            &octo_core::fingerprint::heart_gate::HeardRecording::default(),
+            Some(crate::services::fingerprint::download_verification_service::YOUTUBE_PEER),
+            Some(PIN),
+            "another take",
+        );
+    })
+    .await;
+    assert!(kept.expect("kept past a denied pin").ends_with(".m4a"));
+
+    let (_root, _g, kept) = made_keep_with(PIN, false, |g| {
+        g.holds.hold(crate::services::common::HeldAcquisition {
+            kind: crate::services::common::HeldKind::Track,
+            provider: "soulseek".into(),
+            external_id: g.started(),
+            requested_by: Some("brandon".into()),
+            held_since_utc: Utc::now(),
+            origin: Some(AcquisitionOrigin::Heart),
+            waiting_for: Some(octo_core::fingerprint::heart_gate::WaitingFor::NotYetProven),
+            holders: vec![crate::services::common::Holder {
+                user: "brandon".into(),
+                imitation_tries: vec![PIN.into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    })
+    .await;
+    assert!(kept.expect("kept past a tried pin").ends_with(".m4a"));
+
+    let (_root, _g, kept) = made_keep_with(PIN, false, |g| {
+        g.rig.samples.note_imitation_tries(
+            &crate::services::common::heart_acquisition_coordinator::track_base_key("soulseek", &g.started()),
+            "brandon",
+            &[PIN.to_string()],
+        );
+    })
+    .await;
+    assert!(
+        kept.expect("kept past a pin the running chain tried")
+            .ends_with(".m4a")
+    );
+
+    // Nothing skips the pin: the song plays another video, and the keep checks that one.
+    let (_root, _g, kept) = made_keep(PIN, false).await;
+    let failure = kept.expect_err("a pin it may take is the version Octo plays");
+    let held = failure
+        .downcast_ref::<crate::services::common::AcquisitionHeld>()
+        .expect("held");
+    assert_eq!(
+        held.waiting_for,
+        octo_core::fingerprint::heart_gate::WaitingFor::NotYetProven
+    );
+    assert_eq!(
+        held.line,
+        crate::services::common::heart_acquisition_coordinator::VIDEO_CHANGED
+    );
 }
 
 /// A YouTube video other than the one heard, which AcoustID has no entry for and which is not the
@@ -914,6 +1738,8 @@ fn heard_copy(source: HeardSource) -> HeardRecord {
         heard_at: Utc::now(),
         source,
         sample_id: None,
+        seconds: None,
+        server_made: false,
     }
 }
 
@@ -1554,6 +2380,7 @@ async fn a_heart_behind_an_import_on_a_backed_off_bulk_gap_starts_at_once_and_th
             None,
         )),
         None,
+        g.walk.settings.clone(),
     ));
     tokio::spawn(worker.run(stop.clone()));
 

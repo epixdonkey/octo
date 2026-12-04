@@ -5,7 +5,7 @@
 //! and a family album request's track keeps the import rule against its track's recording.
 
 use async_trait::async_trait;
-use octo_core::fingerprint::heart_gate::{GateVerdict, WaitingFor};
+use octo_core::fingerprint::heart_gate::{ExpectedSeconds, GateVerdict, WaitingFor};
 
 use super::*;
 use crate::services::common::album_gates::{AlbumGate, AlbumGateTrack, AlbumGates};
@@ -463,9 +463,12 @@ impl crate::services::common::HeartGates for CatalogGates {
                 ..Default::default()
             }),
             heard: None,
-            heard_seconds: routing.duration,
+            heard_seconds: None,
+            expected_seconds: ExpectedSeconds::of(
+                routing.duration.and_then(|seconds| u32::try_from(seconds).ok()),
+            ),
+            legacy_heard_seconds: None,
             reading: HeardReading::NotHeard,
-            stand_in: None,
         })
     }
 
@@ -574,6 +577,7 @@ async fn a_family_album_request_and_a_members_album_heart_refuse_another_recordi
                 None,
             )),
             None,
+            g.walk.settings.clone(),
         ));
         tokio::spawn(worker.run(stop.clone()));
 

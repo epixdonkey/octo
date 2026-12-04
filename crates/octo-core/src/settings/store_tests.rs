@@ -96,6 +96,32 @@ fn env_names_map_double_underscores_to_sections_ignoring_case() {
 }
 
 #[test]
+fn a_value_only_the_environment_sets_is_told_apart_from_a_saved_one() {
+    let key = "Family:TrustedProxies";
+    // Nothing sets it.
+    let none = settings_file(None);
+    let store = SettingsStore::from_env(env(&[]), Some(none.path.clone()));
+    assert!(!store.set_outside_the_file(key));
+    // The environment sets it and settings.json says nothing: outside the file.
+    let store = SettingsStore::from_env(
+        env(&[("FAMILY__TRUSTEDPROXIES", "10.0.0.0/8")]),
+        Some(none.path.clone()),
+    );
+    assert!(store.set_outside_the_file(key));
+    // A saved value beats the environment, so the value in use is the file's.
+    let saved = settings_file(Some(r#"{"Family": {"TrustedProxies": "172.18.0.0/16"}}"#));
+    let store = SettingsStore::from_env(
+        env(&[("FAMILY__TRUSTEDPROXIES", "10.0.0.0/8")]),
+        Some(saved.path.clone()),
+    );
+    assert!(!store.set_outside_the_file(key));
+    assert_eq!(store.current().family.trusted_proxies, "172.18.0.0/16");
+    // A blank variable sets nothing.
+    let store = SettingsStore::from_env(env(&[("FAMILY__TRUSTEDPROXIES", "  ")]), Some(none.path.clone()));
+    assert!(!store.set_outside_the_file(key));
+}
+
+#[test]
 fn raw_keys_read_through_every_layer() {
     let file = settings_file(Some(r#"{"YouTube": {"ShimUrl": "http://shim:1"}}"#));
     let store = SettingsStore::from_env(env(&[]), Some(file.path.clone()));
@@ -361,11 +387,77 @@ fn the_search_duration_wait_binds_from_the_environment_and_is_clamped() {
     );
 }
 
+/// YOUTUBE_DOWNLOAD_FORMAT, through the compose file's mapping: Opus when it is unset or not a
+/// format, else the format named in any case. `.env.example` shows the default.
+#[test]
+fn the_youtube_download_format_binds_from_env_through_compose() {
+    use crate::settings::YouTubeDownloadFormat;
+
+    let none = settings_file(None);
+    let default = SettingsStore::from_env(Vec::new(), Some(none.path.clone()));
+    assert_eq!(
+        default.current().subsonic.you_tube_download_format,
+        YouTubeDownloadFormat::Opus
+    );
+    for (value, expected) in [
+        (None, YouTubeDownloadFormat::Opus),
+        (Some("Opus"), YouTubeDownloadFormat::Opus),
+        (Some("m4a"), YouTubeDownloadFormat::M4a),
+        (Some("M4A"), YouTubeDownloadFormat::M4a),
+        (Some("MP3"), YouTubeDownloadFormat::Mp3),
+        (Some("flac"), YouTubeDownloadFormat::Opus),
+    ] {
+        let (key, value_passed) = composed("YOUTUBE_DOWNLOAD_FORMAT", value);
+        assert_eq!(key, "Subsonic__YouTubeDownloadFormat");
+        let file = settings_file(None);
+        let store = SettingsStore::from_env(
+            env(&[(key.as_str(), value_passed.as_str())]),
+            Some(file.path.clone()),
+        );
+        assert_eq!(
+            store.current().subsonic.you_tube_download_format,
+            expected,
+            "{value:?}"
+        );
+    }
+    assert!(
+        repo_file(".env.example")
+            .lines()
+            .any(|line| line == "YOUTUBE_DOWNLOAD_FORMAT=Opus"),
+        ".env.example shows the default"
+    );
+    assert_eq!(YouTubeDownloadFormat::M4a.label(), "M4A");
+    assert_eq!(YouTubeDownloadFormat::Mp3.shim_name(), "mp3");
+}
+
 // ---- The File layout through .env -------------------------------------------------------------
 
 fn repo_file(name: &str) -> String {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     std::fs::read_to_string(repo.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+/// Every mapping line of the compose files Octo ships has a space after its key's colon (or ends
+/// there), so Docker reads each environment entry as a key and its value instead of failing on
+/// the whole file.
+#[test]
+fn every_line_of_the_compose_files_reads_as_a_key_and_its_value() {
+    for name in ["docker-compose.yml", "deploy/cloud/docker-compose.yml"] {
+        for (number, line) in repo_file(name).lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with('-') {
+                continue;
+            }
+            let Some((key, rest)) = line.split_once(':') else {
+                continue;
+            };
+            assert!(
+                rest.is_empty() || rest.starts_with(' '),
+                "{name}:{}: `{key}` runs into its value: {line}",
+                number + 1
+            );
+        }
+    }
 }
 
 /// What `docker-compose.yml` hands Octo for one `.env` variable: the key it maps the variable

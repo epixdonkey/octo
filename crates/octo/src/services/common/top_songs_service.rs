@@ -13,7 +13,8 @@
 //!     for the server's own country only (neither knows another country's chart). The genre
 //!     charts, the rooms and other countries' lists have no stand-in: they keep their last list.
 //!   - An artist's ranking is Last.fm's play counts when a key is set, each row dressed by
-//!     Deezer's own top list; without a key, Deezer's list is the ranking.
+//!     Deezer's own top list; without a key, or with one Last.fm refuses, Deezer's list is the
+//!     ranking.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -271,7 +272,10 @@ impl TopSongsService {
     }
 
     fn has_last_fm_key(&self) -> bool {
-        self.inner.last_fm.as_ref().is_some_and(|l| l.has_api_key())
+        self.inner
+            .last_fm
+            .as_ref()
+            .is_some_and(|l| l.key_usable_for("artist.gettoptracks"))
     }
 
     // ---- artists ---------------------------------------------------------------------------
@@ -314,7 +318,11 @@ impl TopSongsService {
     }
 
     async fn build_artist(&self, name: &str, known: Option<String>) -> (TopList, bool) {
-        let last_fm = self.inner.last_fm.clone().filter(|l| l.has_api_key());
+        let last_fm = self
+            .inner
+            .last_fm
+            .clone()
+            .filter(|l| l.key_usable_for("artist.gettoptracks"));
         let name_owned = name.to_string();
         let counts_task = async move {
             match last_fm {
@@ -850,7 +858,11 @@ impl TopSongsService {
                 error: Some(apple_error),
             };
         }
-        let last_fm = self.inner.last_fm.as_ref().filter(|l| l.has_api_key());
+        let last_fm = self
+            .inner
+            .last_fm
+            .as_ref()
+            .filter(|l| l.key_usable_for("geo.gettoptracks"));
         if let (Some(last_fm), Some(code)) = (last_fm, country)
             && let Some(name) = self
                 .inner
@@ -1027,7 +1039,7 @@ impl TopSongsService {
                     let hits = self
                         .inner
                         .metadata
-                        .search_songs_by_artist_title(&row.artist, &row.title, 1, None)
+                        .search_songs_by_artist_title(&row.artist, &row.title, 1, None, None)
                         .await;
                     match hits.into_iter().next() {
                         Some(song) => {

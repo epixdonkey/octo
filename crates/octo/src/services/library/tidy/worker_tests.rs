@@ -15,6 +15,7 @@ use octo_core::settings::AppSettings;
 use super::*;
 use crate::services::library::explicit_backfill_store::{ExplicitBackfillRow, ExplicitBackfillSong};
 use crate::services::library::library_tag_edits::TagEditEntry;
+use crate::services::library::navidrome_song_list::NavidromeSongEntry;
 use crate::services::local::{LocalSongMapping, ParsedExternalId, ParsedSongId, ScanHold};
 use crate::services::metadata::GenreJournalEntry;
 use crate::services::subsonic::navidrome_version::ServerInfo;
@@ -66,6 +67,16 @@ impl FakeNavidrome {
 
 #[async_trait]
 impl ILocalLibraryService for FakeNavidrome {
+    fn kept_version(
+        &self,
+        _: Option<&str>,
+        _: &str,
+        _: &str,
+        _: bool,
+    ) -> Option<crate::services::local::KeptFile> {
+        None
+    }
+
     async fn get_local_path_for_external_song(&self, _: &str, _: &str) -> Option<String> {
         None
     }
@@ -157,6 +168,8 @@ struct Rig {
     lyrics_undo: Arc<LyricsUndoJournal>,
     explicit: Arc<ExplicitBackfillStore>,
     songs: Arc<Mutex<HashMap<String, NavidromeSongEntry>>>,
+    /// Whether the list is read whole, and whether it is asked for at all.
+    listing: Arc<Mutex<(bool, bool)>>,
     flac: Vec<u8>,
 }
 
@@ -170,6 +183,23 @@ fn quick() -> ScanWaitTiming {
 impl Rig {
     fn new(flac: Vec<u8>) -> Self {
         Self::with(flac, None, |worker| worker)
+    }
+
+    /// Makes the tidy stamp by a clock fixed 100 s back, a third of a second into its second, so
+    /// every time a test sets is well before the fake scan's start whatever second it runs in.
+    /// Returns that second (seconds since 1970).
+    fn stamp_in_the_past(&self) -> u64 {
+        let base = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("after 1970")
+            .as_secs()
+            - 100;
+        let clock = octo_core::common::Clock::fixed(
+            chrono::DateTime::<Utc>::from_timestamp(base as i64, 300_000_000).expect("a time"),
+        );
+        self.worker
+            .use_stamper(crate::services::library::stamp_written::Stamper::new(clock));
+        base
     }
 
     fn with(
@@ -193,13 +223,15 @@ impl Rig {
         let history = Arc::new(DownloadHistoryService::new(config.join("history.json")));
         let songs: Arc<Mutex<HashMap<String, NavidromeSongEntry>>> = Arc::default();
         let on_list: Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>> = Arc::default();
-        let (listed, hook) = (songs.clone(), on_list.clone());
+        let listing: Arc<Mutex<(bool, bool)>> = Arc::new(Mutex::new((true, true)));
+        let (listed, hook, how) = (songs.clone(), on_list.clone(), listing.clone());
         let list_songs: ListSongs = Arc::new(move || {
             if let Some(hook) = hook.lock().as_ref() {
                 hook();
             }
             let songs = listed.lock().clone();
-            Box::pin(async move { songs })
+            let (whole, asked) = *how.lock();
+            Box::pin(async move { SongList { songs, whole, asked } })
         });
         let worker = TidyWorker::new(
             Arc::new(TidyStore::new(
@@ -246,6 +278,7 @@ impl Rig {
             lyrics_undo,
             explicit,
             songs,
+            listing,
             flac,
         }
     }
@@ -912,6 +945,30 @@ async fn a_moved_song_navidrome_lost_track_of_is_listed() {
     );
 }
 
+/// A song list asked for and read in part cannot show which songs lost their place: the run says
+/// it could not check. A list read whole (here empty) and one nobody could ask for say nothing.
+/// Fails without: `tidy/worker.rs`.
+#[tokio::test]
+async fn a_song_list_read_in_part_says_the_check_could_not_be_made() {
+    let flac = audio_or_skip!("flac");
+    for (whole, asked, said) in [(false, true, true), (true, true, false), (false, false, false)] {
+        let rig = Rig::new(flac.clone());
+        *rig.listing.lock() = (whole, asked);
+        rig.song("Beyonce/A/01 - S.flac", "Beyonc\u{e9}", &[], "S");
+
+        rig.preview(WHOLE).await;
+        rig.apply(WHOLE, &[]).await;
+
+        let run = rig.run_state();
+        assert_eq!(
+            run.errors.iter().any(|line| line == SONG_LIST_AROUND_MOVES),
+            said,
+            "whole {whole}, asked {asked}: {:?}",
+            run.errors
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_one_writer_gate_refuses_an_apply_while_another_job_writes() {
     let gate = LibraryWriteGate::new();
@@ -986,6 +1043,48 @@ async fn resume_carries_on_a_stopped_apply() {
     let run = rig.run_state();
     assert_eq!(run.status, TidyStatus::Completed, "{:?}", run.reason);
     assert!(exists(&rig.at("Bizarrap/Album/01 - Session.flac")));
+    assert_eq!(run.moved, 1);
+}
+
+#[tokio::test]
+async fn a_retagged_file_whose_time_the_mount_reports_within_the_same_second_still_moves_on_resume() {
+    let rig = Rig::new(audio_or_skip!("flac"));
+    let base = rig.stamp_in_the_past();
+    rig.navidrome.scans_finish.store(false, Ordering::SeqCst);
+    let source = rig.collab();
+    rig.preview(WHOLE).await;
+    rig.apply(WHOLE, &[]).await;
+    assert_eq!(rig.run_state().status, TidyStatus::Failed);
+    // The retag was stamped at a whole second; the mount now reports another time within it.
+    let stamped = std::fs::metadata(&source)
+        .and_then(|m| m.modified())
+        .expect("a time");
+    let since = stamped.duration_since(std::time::UNIX_EPOCH).expect("after 1970");
+    assert_eq!(since.subsec_nanos(), 0, "the retag is stamped at a whole second");
+    assert_eq!(since.as_secs(), base, "by the clock the test set");
+    std::fs::File::options()
+        .write(true)
+        .open(&source)
+        .and_then(|file| file.set_modified(stamped + Duration::from_millis(400)))
+        .expect("touched");
+
+    rig.navidrome.scans_finish.store(true, Ordering::SeqCst);
+    rig.run(TidyRequest {
+        mode: TidyMode::Apply,
+        scope: WHOLE,
+        resume: true,
+        ..TidyRequest::default()
+    })
+    .await;
+
+    let run = rig.run_state();
+    assert_eq!(
+        run.status,
+        TidyStatus::Completed,
+        "{:?} {:?}",
+        run.reason,
+        run.held_rows
+    );
     assert_eq!(run.moved, 1);
 }
 
@@ -1114,6 +1213,43 @@ async fn undo_puts_the_folder_back_then_its_tags() {
     assert_eq!(rig.navidrome.mappings.lock()[0].local_path, source);
     assert!(!rig.worker.journal().exists());
     assert!(rig.navidrome.starts() >= starts + 2);
+}
+
+#[tokio::test]
+async fn undo_stamps_the_tags_it_puts_back_a_whole_second_after_the_time_the_file_had() {
+    let rig = Rig::new(audio_or_skip!("flac"));
+    let base = rig.stamp_in_the_past();
+    let source = rig.collab();
+    let before = tags(&source);
+    rig.preview(WHOLE).await;
+    rig.apply(WHOLE, &[]).await;
+    let target = rig.at("Bizarrap/Album/01 - Session.flac");
+    assert!(exists(&target));
+    // The file shows a fraction of a second, within the second the retag was stamped at.
+    let fraction = SystemTime::UNIX_EPOCH + Duration::new(base, 600_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&target)
+        .and_then(|file| file.set_modified(fraction))
+        .expect("touched");
+
+    rig.undo(false).await;
+
+    let run = rig.run_state();
+    assert_eq!(run.status, TidyStatus::Completed, "{:?}", run.reason);
+    assert_eq!(tags(&source), before);
+    let since = |time: SystemTime| time.duration_since(std::time::UNIX_EPOCH).expect("after 1970");
+    let after = since(
+        std::fs::metadata(&source)
+            .and_then(|m| m.modified())
+            .expect("a time"),
+    );
+    assert_eq!(after.subsec_nanos(), 0, "a whole second");
+    assert_eq!(
+        after.as_secs(),
+        since(fraction).as_secs() + 1,
+        "the whole second after the time it had"
+    );
 }
 
 #[tokio::test]
@@ -2028,7 +2164,7 @@ async fn a_pool_move_is_checked_in_each_member_library() {
     let listed = songs.clone();
     let list_songs: ListSongs = Arc::new(move || {
         let songs = listed.lock().clone();
-        Box::pin(async move { songs })
+        Box::pin(async move { SongList::whole(songs) })
     });
     let worker = TidyWorker::new(
         Arc::new(TidyStore::new(None, None)),

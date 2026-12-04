@@ -5,6 +5,7 @@
 //! `octo_core::last_fm`.
 
 pub mod icy_metadata_stream;
+pub mod last_fm_key;
 pub mod last_fm_radio_audio_transcoder;
 pub mod last_fm_radio_recommendation_service;
 pub mod last_fm_radio_refresh_queue;

@@ -407,6 +407,7 @@ fn judged<'a>(
         rejected: None,
         remembers_rejections: false,
         artist,
+        scope: None,
     }
 }
 
@@ -1207,6 +1208,7 @@ pub(crate) fn upgrade_worker(
         soulseek_offline: Arc::new(|| async { false }.boxed()),
         mornye_hold_over: Arc::new(|_| async { false }.boxed()),
         source_name: Arc::new(|| "Soulseek".to_string()),
+        acoust_id_on: Arc::new(|| true),
     };
     Arc::new(UpgradeWorker::with_seams(queue.clone(), seams, tracker, None, None).with_picks(Some(picks)))
 }
@@ -1285,6 +1287,124 @@ async fn an_upgrade_with_a_pick_fetches_only_that_copy_and_logs_the_verdict() {
             "The replacement was the wrong recording, so nothing changed."
         )),
         "The copy you picked did not replace yours: it was the wrong recording. Your copy was kept."
+    );
+}
+
+/// An upgrade whose replacement is queued and whose job then reads `outcome`, with nothing landed:
+/// the replacement's row as it stands once the job ends.
+async fn upgrade_row_after(
+    outcome: LibraryActionOutcome,
+) -> crate::services::common::acquisition_tracker::AcquisitionSnapshot {
+    let queue = Arc::new(UpgradeQueue::new());
+    let tracker = new_tracker();
+    queue.add(
+        vec![UpgradeAsk {
+            title: Some("Sexy Boy".into()),
+            artist: Some("Air".into()),
+            suffix: Some("mp3".into()),
+            ..UpgradeAsk::new("nd-1")
+        }],
+        "alice",
+        "find",
+    );
+    let worker = upgrade_worker(
+        &queue,
+        Some(tracker.clone()),
+        Arc::new(DownloadPicks::default()),
+        move |request| {
+            (request.on_replacement_queued.as_ref().expect("a follower"))("soulseek", "ext1");
+            outcome.clone()
+        },
+    );
+
+    worker.tick(&CancellationToken::new()).await;
+    worker.drain().await;
+
+    tracker.detail("soulseek:ext1", Some("alice")).expect("the row")
+}
+
+/// An upgrade waiting for Soulseek leaves its replacement's row open with that line, never failed.
+#[tokio::test]
+async fn an_upgrade_waiting_for_soulseek_leaves_its_row_open_with_that_line() {
+    let row = upgrade_row_after(LibraryActionOutcome {
+        code: Some(LibraryActionCodes::SOULSEEK_OFFLINE.to_string()),
+        ..LibraryActionOutcome::new(LibraryActionState::Failed, Some("offline".into()))
+    })
+    .await;
+
+    assert_ne!(row.state, AcquisitionState::Failed, "{row:?}");
+    assert_eq!(row.note.as_deref(), Some("Waiting for Soulseek"));
+}
+
+/// An upgrade that found nothing fails its replacement's row with the verdict's words.
+#[tokio::test]
+async fn an_upgrade_that_found_nothing_fails_its_row_with_the_verdict() {
+    let row = upgrade_row_after(LibraryActionOutcome {
+        code: Some(LibraryActionCodes::NO_REPLACEMENT.to_string()),
+        ..LibraryActionOutcome::new(LibraryActionState::Failed, Some("nothing".into()))
+    })
+    .await;
+
+    assert_eq!(row.state, AcquisitionState::Failed, "{row:?}");
+    assert_eq!(
+        row.error.as_deref(),
+        Some("No lossless copy of this song on Soulseek right now. Your copy is unchanged.")
+    );
+}
+
+/// An upgrade of Alice's copy fetches a song Bob's heart is fetching too: the upgrade's verdict ends
+/// Alice's want of the replacement's row, never Bob's.
+#[tokio::test]
+async fn an_upgrades_verdict_ends_its_own_persons_want_and_no_one_elses() {
+    let queue = Arc::new(UpgradeQueue::new());
+    let tracker = new_tracker();
+    queue.add(
+        vec![UpgradeAsk {
+            title: Some("Sexy Boy".into()),
+            artist: Some("Air".into()),
+            suffix: Some("mp3".into()),
+            ..UpgradeAsk::new("nd-1")
+        }],
+        "alice",
+        "find",
+    );
+    let worker = {
+        let tracker = tracker.clone();
+        upgrade_worker(
+            &queue,
+            Some(tracker.clone()),
+            Arc::new(DownloadPicks::default()),
+            move |request| {
+                tracker.begin(
+                    "soulseek",
+                    "ext1",
+                    None,
+                    Some("bob"),
+                    Some("Air"),
+                    Some("Sexy Boy"),
+                    None,
+                );
+                (request.on_replacement_queued.as_ref().expect("a follower"))("soulseek", "ext1");
+                LibraryActionOutcome {
+                    code: Some(LibraryActionCodes::NO_REPLACEMENT.to_string()),
+                    ..LibraryActionOutcome::new(LibraryActionState::Failed, Some("nothing".into()))
+                }
+            },
+        )
+    };
+
+    worker.tick(&CancellationToken::new()).await;
+    worker.drain().await;
+
+    assert_eq!(
+        tracker.open_wants("soulseek", "ext1"),
+        ["bob"],
+        "Alice's want ended; Bob's did not"
+    );
+    assert_ne!(
+        tracker.state_of("soulseek", "ext1"),
+        Some(AcquisitionState::Failed),
+        "Bob's heart still fetches it"
     );
 }
 

@@ -431,6 +431,53 @@ async fn streaming_an_outside_song_queues_its_download_only_from_the_first_byte(
     }
 }
 
+/// The play's player key names the client behind the proxy, not the proxy.
+#[tokio::test]
+async fn listen_first_keys_a_play_by_the_client_behind_the_proxy() {
+    let navidrome = ping_ok().await;
+    let downloads = Arc::new(FakeStreams::streaming(
+        "soulseek",
+        "track-id",
+        &[1, 2, 3],
+        "audio/mp4",
+    ));
+    let library = Arc::new(FakeLibrary::with_external(
+        "external-track",
+        "soulseek",
+        "track-id",
+    ));
+    let mut settings = playback_settings(&navidrome.uri(), false, true);
+    settings.subsonic.download_on_play_after_seconds = 30;
+    let state = state_with(settings, |inner| {
+        inner.download_service = downloads.clone();
+        inner.local_library = library.clone();
+    });
+    let app = app(&state);
+    let listening = state.heart_acquisition_coordinator.listening();
+    let player =
+        |client: &str| ListeningPlays::player_key("alice", Some(client.parse().expect("an address")), "test");
+    let mut request = axum::http::Request::builder()
+        .method(Method::GET)
+        .uri("/rest/stream?id=external-track&f=json&u=alice&t=good&s=salt&v=1.16.1&c=test")
+        .header("X-Forwarded-For", "198.51.100.7")
+        .body(Body::empty())
+        .expect("a request");
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo::<std::net::SocketAddr>(
+            "127.0.0.1:50000".parse().expect("an address"),
+        ));
+    let response = tower::ServiceExt::oneshot(app.clone(), request)
+        .await
+        .expect("infallible");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        listening.waiting_song(&player("198.51.100.7")).as_deref(),
+        Some("external-track")
+    );
+    assert!(listening.waiting_song(&player("127.0.0.1")).is_none());
+}
+
 #[tokio::test]
 async fn listen_first_holds_the_plays_download_until_the_player_starts_another_song() {
     let navidrome = ping_ok().await;
@@ -1357,6 +1404,7 @@ mod heard {
             content_range,
             video_id: Some(video.to_string()),
             itag: None,
+            seconds: None,
         }
     }
 
@@ -1555,6 +1603,7 @@ mod heard {
                     content_range: None,
                     video_id: Some(VIDEO_A.into()),
                     itag: None,
+                    seconds: None,
                 })
             }),
         );
@@ -1723,6 +1772,23 @@ mod outcomes {
         assert_eq!(heard.source.video_id(), Some(VIDEO_A));
     }
 
+    /// A stand-in play start asks its song's loudness as a play, for the listener's player, once.
+    #[tokio::test]
+    async fn a_stand_in_play_start_asks_its_loudness_as_a_play() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = lossless_play(false, dir.path()).await;
+        let reply = stream(&p.state, None).await;
+        assert!(is_flac(&reply));
+        let player = ListeningPlays::player_key("alice", None, "test");
+        assert_eq!(
+            p.state
+                .stream_size_warmer
+                .asked_videos(&player, crate::services::you_tube::LoudnessClass::Play),
+            [VIDEO_A],
+            "one play ask, of the stand-in's video"
+        );
+    }
+
     #[tokio::test]
     async fn a_copy_the_gate_could_not_prove_resolves_the_wait_at_once_and_the_flac_stand_in_streams() {
         let dir = tempfile::tempdir().unwrap();
@@ -1749,6 +1815,36 @@ mod outcomes {
         assert_eq!(reply.status, StatusCode::OK);
         assert_eq!(reply.header("content-type"), Some("audio/flac"));
         assert!(is_flac(&reply));
+    }
+
+    /// With Show who asked off, a Wait for lossless play still queues its copy under the person
+    /// who played it.
+    #[tokio::test]
+    async fn a_lossless_plays_copy_carries_the_listener_with_show_who_asked_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = lossless_play(true, dir.path()).await;
+        let mut settings = (*p.state.settings.current()).clone();
+        settings.subsonic.record_requested_by = false;
+        p.state.settings.set(settings);
+        let state = p.state.clone();
+        let reply = tokio::spawn(async move { stream(&state, None).await });
+        let request = tokio::time::timeout(
+            Duration::from_secs(30),
+            p.state.track_acquisition_queue.dequeue(&CancellationToken::new()),
+        )
+        .await
+        .expect("queued")
+        .expect("a request");
+        assert_eq!(request.requested_by(), ["alice"]);
+        p.state.track_acquisition_queue.release(&request);
+        request
+            .completion
+            .try_set_error(anyhow::Error::new(PlayOutcome::NotProven));
+        let reply = tokio::time::timeout(Duration::from_secs(30), reply)
+            .await
+            .expect("the play is answered")
+            .unwrap();
+        assert_eq!(reply.status, StatusCode::OK);
     }
 
     #[tokio::test]
@@ -2014,6 +2110,7 @@ async fn outside_with_video(
                 content_range: None,
                 video_id: Some(video.to_string()),
                 itag: None,
+                seconds: None,
             })
         }),
     );

@@ -10,6 +10,7 @@ Search any song and play it right away. Keep the ones you love as files on your 
 [![License: GPL v3](https://img.shields.io/badge/License-GPL_v3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Rust](https://img.shields.io/badge/Rust-1.99-B7410E)](https://www.rust-lang.org/)
 [![Docker Compose](https://img.shields.io/badge/docker-compose-2496ED)](https://docs.docker.com/compose/)
+[![Downloads](https://img.shields.io/github/downloads/winters27/octo/total?label=downloads)](https://github.com/winters27/octo/releases)
 [![CI](https://github.com/winters27/octo/actions/workflows/ci.yml/badge.svg)](https://github.com/winters27/octo/actions/workflows/ci.yml)
 
 **[Get the Octo apps](https://github.com/winters27/octo-player/releases/latest)** for Android, iPhone, Windows and Linux · [Octo Player on GitHub](https://github.com/winters27/octo-player)
@@ -52,7 +53,7 @@ cd octo
 The installer asks a few questions, starts everything, and prints where to go next:
 
 - **Do you already run Navidrome?** Answer **no** and Octo starts its own Navidrome beside it, with an admin login made for you. Answer **yes** and give its address (a LAN IP, not `localhost`), and Octo sits in front of your server.
-- **A free [Last.fm API key](https://www.last.fm/api/account/create)** powers radio and discovery. It's optional, but without it search only finds your own music.
+- **A [Last.fm API key](https://www.last.fm/api/account/create)** powers Last.fm radio, scrobbling and the best ranked search. It's optional: without it, search finds outside songs through Deezer. From December 1, 2026 Last.fm only lets a key work while the account that owns it has Last.fm Pro.
 - **A free [Soulseek account](https://www.slsknet.org/news/node/1)** lets Octo download the songs you keep. Also optional; an existing [Lidarr](https://github.com/Lidarr/Lidarr) with working indexers can do the downloading instead.
 
 When it finishes:
@@ -220,7 +221,7 @@ scripts/updater/install-updater.sh --remove
 Without the helper, **About** shows the command for the new release. From the Octo folder:
 
 ```bash
-git fetch --tags && git checkout --detach 2026.11.15
+git fetch --tags && git checkout --detach 2026.12.02
 docker compose pull octo yt-dlp-shim octo-sonic || docker compose --profile source build octo-source yt-dlp-shim-source octo-sonic-source
 docker compose up -d
 ```
@@ -264,6 +265,152 @@ docker compose --profile source build octo-source && docker compose up -d
 `octo-source` is Octo itself; `yt-dlp-shim-source` and `octo-sonic-source` are the sidecars. A later `docker compose pull`, or Update now, puts the published image back. The update helper and `install.sh` build an image that will not pull by themselves, and `install.sh` also builds one whose folder changed since its release (on `main`, or with changes of your own), and says so.
 
 An override from 2026.10.05 or earlier that made Octo pulled (`build: !reset null` and `image:` under `octo` in `docker-compose.override.yml`) is no longer needed. It does no harm; delete it when you like.
+
+### Run without Docker
+
+Every release also carries native Linux files beside its images, for a server you run under systemd:
+
+| File | What it is |
+| --- | --- |
+| `octo-<release>-linux-amd64.tar.gz` | Octo for x86-64 |
+| `octo-<release>-linux-arm64.tar.gz` | Octo for ARM64 (a Raspberry Pi 4 or 5 on a 64-bit OS included) |
+| `octo-yt-dlp-shim-<release>.tar.gz` | the yt-dlp shim's Python source, with its pinned `requirements.txt` |
+| `SHA256SUMS` | their checksums: `sha256sum -c --ignore-missing SHA256SUMS` checks the ones you downloaded |
+
+The `octo` binary is copied out of the release's own image, so it is the very file Docker runs. Each Octo file holds `octo` with `wwwroot/`, `Assets/` and `data/places.bin` beside it (Octo finds them there), `native-install.txt` (by which Octo knows it runs from these files, not from Docker; keep it), the licenses and an example `octo.service`. The shim's holds an example `octo-yt-dlp-shim.service`.
+
+**What it needs:**
+
+- **glibc 2.35 or newer:** Debian 12, Ubuntu 22.04 or newer, Fedora 36 or newer. RHEL 9 and its rebuilds (glibc 2.34) cannot start it; use Docker there.
+- **For Octo:** the system's root certificates (`ca-certificates`; without them Octo stops at start, and its log says to install them), ffmpeg and fpcalc (on Debian and Ubuntu `ffmpeg libchromaprint-tools`), and the fonts covers are drawn with (`fonts-dejavu-core fonts-noto-cjk fonts-symbola`).
+- **For the shim:** Python 3 with venv, ffmpeg, [yt-dlp](https://github.com/yt-dlp/yt-dlp) as its own binary (the shim keeps it up to date), and [deno](https://github.com/denoland/deno), which yt-dlp solves YouTube's challenges with.
+- **Navidrome**, installed [its own way](https://www.navidrome.org/docs/installation/), scanning the folder Octo downloads into. slskd stays optional, as with Docker.
+
+**Install** on Debian or Ubuntu, as root (on ARM64, take the arm64 file and deno's `aarch64` zip):
+
+```bash
+apt install ca-certificates ffmpeg libchromaprint-tools fonts-dejavu-core fonts-noto-cjk fonts-symbola python3-venv curl unzip
+useradd --system --home-dir /var/lib/octo --shell /usr/sbin/nologin octo
+mkdir -p /srv/music && chown octo:octo /srv/music
+sha256sum -c --ignore-missing SHA256SUMS
+
+tar -xzf octo-<release>-linux-amd64.tar.gz -C /opt && mv /opt/octo-<release>-linux-amd64 /opt/octo
+tar -xzf octo-yt-dlp-shim-<release>.tar.gz -C /opt && mv /opt/octo-yt-dlp-shim-<release> /opt/octo-yt-dlp-shim
+python3 -m venv /opt/octo-yt-dlp-shim/venv
+/opt/octo-yt-dlp-shim/venv/bin/pip install -r /opt/octo-yt-dlp-shim/requirements.txt
+mkdir -p /opt/octo-yt-dlp-shim/bin
+curl -fsSL -o /opt/octo-yt-dlp-shim/bin/yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp
+chmod +x /opt/octo-yt-dlp-shim/bin/yt-dlp && chown -R octo:octo /opt/octo-yt-dlp-shim/bin
+curl -fsSL -o /tmp/deno.zip https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip
+unzip -o /tmp/deno.zip -d /usr/local/bin
+
+cp /opt/octo/octo.service /opt/octo-yt-dlp-shim/octo-yt-dlp-shim.service /etc/systemd/system/
+mkdir -p /etc/systemd/system/octo.service.d
+cd /etc/systemd/system/octo.service.d
+t=glibc.malloc.mmap_threshold=131072
+printf '[Service]\nEnvironment=GLIBC_TUNABLES=%s\n' "$t" > memory.conf
+systemctl daemon-reload && systemctl enable --now octo-yt-dlp-shim octo
+```
+
+Then open `http://<server>:5274/admin`. Without Navidrome at the address in the unit, Octo starts anyway and tells every app it cannot reach Navidrome until it can. With slskd, add its address and login to `/etc/octo/octo.env` (`Soulseek__BaseUrl`, `Soulseek__Username`, `Soulseek__Password`); without it, add `Soulseek__Enabled=false`, so Octo does not look for slskd at start.
+
+**Where things are** (the example units' paths; change them in the units):
+
+| Path | What it is |
+| --- | --- |
+| `/opt/octo` | the release folder, replaced by the next release |
+| `/var/lib/octo/settings.json` | what the dashboard saves (`OCTO_SETTINGS_PATH`). Everything else Octo keeps (caches, stores, held files) goes in the same folder. |
+| `/etc/octo/octo.env` | settings of your own, one `Section__Key=value` per line, with the names `docker-compose.yml` passes (for example `Soulseek__BaseUrl=http://127.0.0.1:5030`). An `.env` name in this README, such as `YOUTUBE_DOWNLOAD_FORMAT`, is the variable `docker-compose.yml` maps to one of them. |
+| `/srv/music` | where downloads land (`Library__DownloadPath`); Navidrome scans it, and it is the shim's `DOWNLOAD_ROOT` too |
+| `/opt/octo-yt-dlp-shim`, `/var/lib/octo-yt-dlp-shim`, `/var/cache/octo-yt-dlp-shim` | the shim, its lookup cache, and yt-dlp's player cache |
+
+Beside `/opt/octo-yt-dlp-shim/bin/yt-dlp` the shim keeps an unpacked copy of it (a `yt-dlp-unpacked-<hash>` folder) and runs that, because it starts faster; the `yt-dlp` file stays what it updates. Leave the folder alone: the shim removes old ones itself.
+
+Octo listens on the port `ASPNETCORE_URLS` names in its unit (5274 there, 8080 when it names none).
+
+**Updating:** when a new release is out, the dashboard's update card (About) shows these steps for this server, with its Octo folder and its CPU's file filled in, and all of them as one command to paste as root:
+
+1. Download the new release's Octo file for your CPU, the shim's file and `SHA256SUMS`.
+2. Check them: `sha256sum -c --ignore-missing SHA256SUMS`.
+3. Replace `/opt/octo` with the new Octo folder (the card's command keeps the old one as `/opt/octo.previous`, to go back to), and the shim's `*.py` and `requirements.txt` with the new ones, then run its `pip install -r` again.
+4. Give Octo its memory setting, a small systemd file (`/etc/systemd/system/octo.service.d/memory.conf`), so memory Octo frees goes back to the system:
+
+   ```bash
+   mkdir -p /etc/systemd/system/octo.service.d
+   cd /etc/systemd/system/octo.service.d
+   t=glibc.malloc.mmap_threshold=131072
+   printf '[Service]\nEnvironment=GLIBC_TUNABLES=%s\n' "$t" > memory.conf
+   systemctl daemon-reload
+   ```
+
+5. Restart both services: `systemctl restart octo-yt-dlp-shim octo`.
+
+`/var/lib/octo` stays as it is. Update now and the helper (`scripts/updater`) are for Docker installs, so a native Octo never offers them.
+
+**Not included:** octo-sonic, which reads songs for Sounds alike radio and the transition profiles, links one FFmpeg version and stays Docker-only for now. Run its image beside a native Octo and point `RadioSources__SonicUrl` at it, or turn Sounds alike off (`RadioSources__SoundsAlike=false`).
+
+<details>
+<summary>The example units</summary>
+
+`octo.service`:
+
+```ini
+[Unit]
+Description=Octo music server
+Wants=network-online.target octo-yt-dlp-shim.service
+After=network-online.target octo-yt-dlp-shim.service
+
+[Service]
+Type=simple
+User=octo
+Group=octo
+WorkingDirectory=/opt/octo
+ExecStart=/opt/octo/octo
+Environment=ASPNETCORE_URLS=http://0.0.0.0:5274
+Environment=OCTO_SETTINGS_PATH=/var/lib/octo/settings.json
+StateDirectory=octo
+Environment=Library__DownloadPath=/srv/music
+Environment=Subsonic__Url=http://127.0.0.1:4533
+Environment=YouTube__ShimUrl=http://127.0.0.1:8080
+Environment=GLIBC_TUNABLES=glibc.malloc.mmap_threshold=131072
+EnvironmentFile=-/etc/octo/octo.env
+Restart=always
+RestartSec=5
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`octo-yt-dlp-shim.service`:
+
+```ini
+[Unit]
+Description=Octo's yt-dlp shim
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=octo
+Group=octo
+WorkingDirectory=/opt/octo-yt-dlp-shim
+ExecStart=/opt/octo-yt-dlp-shim/venv/bin/gunicorn -b 127.0.0.1:8080 -w 1 --threads 128 --timeout 120 app:app
+Environment=YTDLP_DIST_PATH=/opt/octo-yt-dlp-shim/bin/yt-dlp
+Environment=YTDLP_PATH=/opt/octo-yt-dlp-shim/bin/yt-dlp
+Environment=DOWNLOAD_ROOT=/srv/music
+Environment=XDG_CACHE_HOME=/var/cache/octo-yt-dlp-shim
+CacheDirectory=octo-yt-dlp-shim
+Environment=META_DB_PATH=/var/lib/octo-yt-dlp-shim/meta.db
+StateDirectory=octo-yt-dlp-shim
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+</details>
 
 ## Admin dashboard
 
@@ -320,6 +467,67 @@ change Octo through your signed-in browser.
 Saved passwords, API keys, tokens and webhook addresses never come back out of the admin API:
 they read as "(saved, not shown)", and saving that back keeps what is stored. A saved one is
 also never sent to a new server address unless it is typed again with the address.
+
+## Behind a reverse proxy
+
+Octo works out who is really asking on every request and tells Navidrome, so Navidrome's own
+sign-in limit counts each person on their own (and not everyone as Octo), and its log names the
+real address in `remoteAddr=`. Octo's own sign-in limits, the player keys behind Listen first and
+the Lidarr webhook's limit count each person too.
+
+**On Octo:** if a reverse proxy or tunnel runs beside Octo, list it under **Music server**,
+**Reverse proxy**, **Trusted proxies** (the setting `Family:TrustedProxies`, environment
+variable `FAMILY__TRUSTEDPROXIES`). Only a request from a listed proxy may name the person behind
+it, through `X-Forwarded-For`; any other header is ignored. The dashboard names the address to
+add when it sees a proxy that is not listed. Octo itself and anything else on the same machine
+are listed already.
+
+**On Navidrome:** Navidrome ignores forwarded addresses unless you opt in. Set
+`ND_EXTAUTH_TRUSTEDSOURCES` (named `ReverseProxyWhitelist` before) to Octo's own address as a
+single host (`/32`), and make that address one that never changes and that only Octo can use.
+A private network that only Octo and Navidrome join does that, with Octo's Subsonic URL at
+Navidrome's address on it. Octo stays on the default network too, as the starter does. For the
+starter stack, a `docker-compose.override.yml` next to `docker-compose.yml`:
+
+```yaml
+services:
+  octo:
+    networks:
+      default: {}
+      octo-navidrome:
+        ipv4_address: 172.30.0.2
+  navidrome-starter:
+    environment:
+      ND_EXTAUTH_TRUSTEDSOURCES: 172.30.0.2/32
+    networks:
+      octo-navidrome:
+        ipv4_address: 172.30.0.3
+
+networks:
+  octo-navidrome:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+```
+
+Then set `SUBSONIC_URL=http://172.30.0.3:4533` in `.env` (or the Navidrome URL on the Music server
+page, if you set it there), and run `docker compose config` to see that the file reads as you meant
+before `docker compose up -d`. To check it works, make a wrong sign-in from a phone and read
+Navidrome's log (`docker logs navidrome`): the `API: Invalid login` line ends in `remoteAddr=` and
+the phone's address, not Octo's.
+
+- **That setting lets Octo's address sign in as anyone.** Navidrome then trusts a `Remote-User`
+  header from that address. Octo never passes such a header on from a client, and only Octo can
+  reach Navidrome from that address on the private network. Keep `ND_EXTAUTH_USERHEADER` at its
+  default `Remote-User`: set to `X-Nd-Authorization` or `X-Nd-Client-Unique-Id`, which Octo does
+  pass on, anyone could sign in as anyone through Octo.
+- A proxy in front of Navidrome that sets `X-Real-IP` itself overrides what Octo sends.
+- It needs Navidrome and Octo on networks of their own: with `network_mode: host` there is no
+  address to trust that only Octo has, so leave `ND_EXTAUTH_TRUSTEDSOURCES` unset there. Nothing
+  breaks, Navidrome just sees Octo's address as before.
+- The starter `docker-compose.yml` is unchanged: forwarding stays off until you set Navidrome's
+  side.
 
 ## Family
 
@@ -389,19 +597,36 @@ You can use YouTube, an existing Lidarr server or a Mornye server of your own, f
 
 Use **Streams & hearts → Heart download priority** in the admin UI to order Soulseek, YouTube, and Lidarr and independently choose whether each handles song hearts, album hearts, or both. Octo tries eligible sources from top to bottom and stops at the first success. `DOWNLOAD_SOURCE`, `DOWNLOAD_ON_STAR`, and `DOWNLOAD_ALBUM_ON_STAR` remain migration defaults for existing and env-only installations.
 
+A song from YouTube lands as YouTube's own audio, the same for a heart, a play, an import or a family request. `YOUTUBE_DOWNLOAD_FORMAT` (**YouTube format** under **Streams & hearts, Hearts** in the dashboard) picks the file:
+
+| Value | The file | Re-encoded |
+| --- | --- | --- |
+| `Opus` (default) | YouTube's best audio (Opus, about 160 kbps) as `.opus` | No |
+| `M4A` | YouTube's AAC (about 128 kbps) as `.m4a`, for players that cannot play Opus | No |
+| `MP3` | An MP3 encoded from YouTube's audio, which sounds a little worse | Yes |
+
+A video that lacks the asked stream keeps its other one, still as it comes. Tags, the cover and lyrics are written into every format. Soulseek and Lidarr files are never changed, and songs already in your library stay as they are.
+
 **Heart a song, get its album** (`DOWNLOAD_ALBUM_ON_SONG_STAR`, off by default) makes a heart on an outside song also fetch the rest of its album, through the album-heart sources, as a heart on the album would. The song itself comes first, and the album follows once the song is in your library. Songs you already have are skipped. When Lidarr takes the song, it brings the album itself. A family member's album songs are not starred for them; only the song they hearted is.
 
 Lidarr works at album level, so enabling it for song hearts still fetches the song's full album. It is last and disabled by default; configure its URL, API key, root folder, and profiles on the Lidarr page, then enable the heart types you want in the priority list.
 
 To stop downloading altogether, turn off both heart types for every source. On an env-only installation, set `Subsonic__DownloadOnStar=false` and `Subsonic__DownloadAlbumOnStar=false`. A heart on a song Octo found for you then downloads nothing and is not kept, because Navidrome has no such song to favorite.
 
-`RECORD_REQUESTED_BY` (on by default) names the Subsonic user who asked for each download on
-its entry in **Fetched songs** and on the download notification, so on a shared library you can
-tell one person's acquisitions from another's. A track that two people star while it is still
-downloading lists both, because the second star joins the transfer already running rather than
-starting a second one. Acquisitions Octo starts itself are unattributed, as are all entries
-written before this existed. Turning it off stops the username being captured at all rather
-than hiding it afterwards, so nothing downstream holds it; names already written stay.
+`RECORD_REQUESTED_BY` (on by default; **Show who asked** in Settings) names the Subsonic user who
+asked for each download on its entry in **Fetched songs**, on the download notifications and in
+the dashboard's In progress list, so on a shared library you can tell one person's acquisitions
+from another's. A track that two people star while it is still downloading lists both, because
+the second star joins the transfer already running rather than starting a second one.
+Acquisitions Octo starts itself are unattributed, as are all entries written before this
+existed. Turning it off keeps names out of Fetched songs, the download notifications, the In
+progress list, Better quality and the Questions about downloads, entries written while it was on
+included; Fetched songs and Questions say Hidden where a name is held back. Downloads that finish
+while it is off, and the replacements Octo starts after a download while it is off, stay unnamed
+in Fetched songs, Library actions and the trash, even after it is turned on again. Actions a
+person took themselves keep their name in Library actions and the trash. Octo still keeps each
+person's name with what they ask for, so each heart, hold and follow stays theirs, and the server
+log names them.
 
 A heart on a song you already have is a favorite in Navidrome, straight away, and downloads
 nothing. A heart on a song you do not have only downloads it; heart it again once it is in your
@@ -643,8 +868,8 @@ before they existed.
 
 `LIBRARY_ACTIONS_REVIEW_SWEEP_PER_HOUR` (0, the default, is off) has Review check music that
 was already in the library too, that many songs an hour, and only while nothing is
-downloading. It needs download verification on (`SLSKD_VERIFY_DOWNLOADS`) and an AcoustID key
-(`ACOUSTID_API_KEY`). It asks one person, the library keeper: the Navidrome admin when they are
+downloading. It needs download verification on (`SLSKD_VERIFY_DOWNLOADS`) and AcoustID usable
+(from January 1, 2027, your connected AcoustID account). It asks one person, the library keeper: the Navidrome admin when they are
 on the allowlist, otherwise the first allowed user. Besides the usual questions it asks when AcoustID
 is sure a song is something else, or when a song runs much longer or shorter than the
 recording it matched; those are questions too, never acted on by themselves. It stops while 50
@@ -705,7 +930,7 @@ recording, and a live copy kept beside the studio copy under the same title. Wha
 listed in Library health under "Tags that disagree with the audio", with "Use the audio's tags"
 per song and "Fix all sure ones" for songs whose recording the length or a single match decided.
 Fixes are written in place and can be undone. Stray spaces in titles and albums are taken off by
-the check itself when library actions may change files. Needs the AcoustID key; its place is kept
+the check itself when library actions may change files. Needs AcoustID usable; its place is kept
 in `identity-sweep.json` beside the settings, so a restart carries on where it was.
 
 "Check every song against YouTube" (Library actions, Review) compares each song already in the
@@ -733,11 +958,18 @@ the copies are on purpose and stops Octo asking about them. The library is walke
 and the dashboard can start a walk at once.
 
 `SLSKD_VERIFY_DOWNLOADS` (on by default) fingerprints each finished download with Chromaprint
-and identifies it through AcoustID before it joins the library. Octo's published images bring
-Octo's own AcoustID key, which a blank `ACOUSTID_API_KEY` uses; a server built from source
-without one has AcoustID off until you add a key (the dashboard's AcoustID key setting says
-which yours is). Your own free key in `ACOUSTID_API_KEY` (or Settings) takes its place, and
-`ACOUSTID_API_KEY=off` turns AcoustID off. A file identified as a different recording is
+and identifies it through AcoustID before it joins the library. From January 1, 2027 AcoustID
+answers only for a person's AcoustID account: connect your free account once on the dashboard
+(Soulseek, Verify downloads, AcoustID account, Connect AcoustID), approve Octo on acoustid.org,
+and Octo keeps the key it is given in `/app/config/acoustid-link.json`, readable only by Octo's
+own user. Disconnecting there forgets it; remove it at acoustid.org/my-keys too. A user key from
+acoustid.org/api-key pasted under Paste a user key instead (`ACOUSTID_USER_KEY`) works in its
+place. Until one is connected after that date, AcoustID is off and the Downloads card says so;
+nothing is refused for it. Octo's published images bring Octo's own AcoustID application key,
+which a blank `ACOUSTID_API_KEY` uses; a server built from source without one has AcoustID off
+until an application key is set (the dashboard's Use your own AcoustID application says which
+yours is). An application key of your own in `ACOUSTID_API_KEY` (or Settings) takes its place,
+and `ACOUSTID_API_KEY=off` turns AcoustID off. A file identified as a different recording is
 deleted and its peer and filename are remembered in `/app/config/rejected-peers.json`, so that
 exact file is never downloaded again; entries lapse after 30 days and the Soulseek admin page
 can forget them all at once. `SLSKD_MIN_MATCH_SCORE` (50-99, default 85) is how sure AcoustID
@@ -769,8 +1001,11 @@ checking imported downloads by their sound. Turn it on" while verification is of
 switch that turns it on (an install whose `.env` was written from an older example may still
 say `SLSKD_VERIFY_DOWNLOADS=false`); "AcoustID is off: Octo checks what played against the
 catalog's own clip of each song, and keeps a copy only when it is the very master you played";
-"AcoustID is not answering; hearts wait for it" while a heart holds for it; and "AcoustID
-refused your submission key" once `ACOUSTID_USER_KEY` is refused, until the settings change. The
+"AcoustID is not answering; hearts wait for it" while a heart holds for it; one line about the
+AcoustID account while none is in use ("Connect your AcoustID account before January 1, 2027,
+so Octo keeps checking downloads by their sound", with a Connect button, or "AcoustID is off
+until you connect your AcoustID account" once lookups need one); and "AcoustID does not accept
+the user key you pasted" once a pasted `ACOUSTID_USER_KEY` is refused, until another is pasted. The
 yt-dlp shim's card says "Update the yt-dlp shim so Octo can check YouTube" for a shim too old to
 answer the fresh lookups hearts check what played with, and Lidarr's card says "Waiting for
 Lidarr's indexers" while hearts hold for them, and "Lidarr has no indexer that can search" when
@@ -788,9 +1023,9 @@ Duplicates playlist never suggests one over a genuine lossless copy.
 
 `ACOUSTID_SUBMIT` sends answers back. When someone Keeps a track from Review that AcoustID had
 never heard or was not sure of, Octo submits its fingerprint with the MusicBrainz recording it
-belongs to, so the next lookup of that recording is a confident one. It needs your own
-AcoustID user key in `ACOUSTID_USER_KEY` (from acoustid.org/api-key once signed in) as well as
-the application key, and sends the fingerprint, its length, the recording id and the file
+belongs to, so the next lookup of that recording is a confident one. It needs your connected
+AcoustID account, or a user key pasted in `ACOUSTID_USER_KEY` (from acoustid.org/api-key once
+signed in), and sends the fingerprint, its length, the recording id and the file
 format, never a file name, a path or a username. Nothing is sent in rehearsal mode, for a
 track AcoustID named as something else, for a fingerprint other than the standard 120 seconds
 (`SLSKD_FINGERPRINT_SECONDS`), or when no single MusicBrainz recording fits the track's title,
@@ -965,9 +1200,9 @@ Set `LIDARR_URL` and `LIDARR_API_KEY`, restart Octo, then open the **Lidarr** ad
 
 The selected Lidarr root and Octo's effective Navidrome library root must expose the same underlying files. Their container paths may differ: Octo translates the imported path relative to the selected Lidarr root. For example, Lidarr `/data/music/Artist/Album/file.flac` can map to Octo `/music/Artist/Album/file.flac` when both mounts point at the same host directory.
 
-A heart downloads the song you heard. When the artist has no music in your Lidarr yet, Octo asks Lidarr for the album you were listening from; otherwise your other sources look for it. A download is kept only when its sound proves it is the recording you heard: AcoustID must be certain, or it must be the very master you played, moment by moment. A file's own tags can rule it out but never prove it. When nothing can be proven yet, Octo keeps the version you heard and keeps looking for a better copy it can prove. A song you heart without playing waits for one play. Hearting a whole album keeps the tracks Octo can prove and holds the rest until you play them, or until you choose Keep these anyway. Octo's published images bring Octo's own AcoustID key, used while yours is blank; your own key in Settings takes its place (a server built from source without one needs your own). Tick On Grab and On Health Restored in Lidarr's webhook.
+A heart downloads the song you heard. When the artist has no music in your Lidarr yet, Octo asks Lidarr for the album you were listening from; otherwise your other sources look for it. A download is kept only when its sound proves it is the recording you heard: AcoustID must be certain, or it must be the very master you played, moment by moment. A file's own tags can rule it out but never prove it. When nothing can be proven yet, Octo keeps the version you heard and keeps looking for a better copy it can prove. A song you heart without playing waits for one play. Hearting a whole album keeps the tracks Octo can prove and holds the rest until you play them, or until you choose Keep these anyway. Octo's published images bring Octo's own AcoustID application key; from January 1, 2027 AcoustID also needs your free AcoustID account, connected once under Soulseek, Verify downloads (a server built from source without Octo's application key needs one of your own). Tick On Grab and On Health Restored in Lidarr's webhook.
 
-Those two webhook events (beside On Release Import, in Lidarr's Settings, Connect, on the webhook pointed at Octo) let a heart waiting for Lidarr's indexers go on the moment they search again; without them Octo still reads Lidarr's health at the import poll pace. Such a heart needs nothing from you: it goes on by itself once the indexers search again. A kept copy waiting for Lidarr's download needs nothing from you either: it plays from where it waits, and joins your library once Lidarr's download for that artist is over. A song held while AcoustID is off and a hearted album's held tracks are listed under In progress on the dashboard's Fetched songs page, with Keep anyway or Keep these anyway for the person they wait for. While Record who asked is off, the dashboard lists those people as Listener 1, Listener 2 and so on, never by name.
+Those two webhook events (beside On Release Import, in Lidarr's Settings, Connect, on the webhook pointed at Octo) let a heart waiting for Lidarr's indexers go on the moment they search again; without them Octo still reads Lidarr's health at the import poll pace. Such a heart needs nothing from you: it goes on by itself once the indexers search again. A kept copy waiting for Lidarr's download needs nothing from you either: it plays from where it waits, and joins your library once Lidarr's download for that artist is over. A song held while AcoustID is off and a hearted album's held tracks are listed under In progress on the dashboard's Fetched songs page, with Keep anyway or Keep these anyway for the person they wait for. While Show who asked is off, the dashboard lists those people as Listener 1, Listener 2 and so on, never by name.
 
 When a download Octo asked Lidarr for leaves Lidarr's queue while its download client lists nothing else, Lidarr gives no proof that it is gone, so Octo keeps following it, and taking every heart back does not settle it either. The dashboard's Lidarr card then lists it ("Octo is still following a Lidarr download it cannot see: Artist - Album") with **Put Lidarr back**: once you have checked the download client, that counts the download gone, ends the follow and gives Lidarr back what Octo changed for that album.
 
@@ -1021,7 +1256,7 @@ Tracks already in your library play locally through Navidrome. Missing external 
 
 Set `WAIT_FOR_LOSSLESS_ON_PLAY=true` if you would rather the first play wait for the lossless file. It is off by default because a Soulseek fetch routinely takes minutes and most clients time out long before that, which looks like the play failing. The setting also changes what searches advertise for external tracks, so it needs a restart, and clients that cached earlier results should re-search after you change it.
 
-`WAIT_FOR_SEARCH_DURATIONS` (on by default) has a search wait for the YouTube lengths of the top rows from outside your library before it answers, so the length shown is the length of the video that plays. `SEARCH_DURATION_WAIT_MS` (1000 by default, up to 10000) caps that wait: rows whose length arrives in time show it, and the others show Deezer's length while Octo finds the YouTube one in the background. Turned off, a search never waits. Either way, apps that look the song up again when it starts playing, and the next search for the same words within 10 minutes, show the YouTube length. Both changes take effect without a restart. `SEARCH_LASTFM_WAIT_MS` (1000 by default, up to 10000, 0 waits however long it takes) is how long a search waits for Last.fm: past it, the songs from outside your library come from Deezer's own search for the words instead, and Last.fm's answer, once it arrives, is used by the next search for the same words.
+`WAIT_FOR_SEARCH_DURATIONS` (on by default) has a search wait for the YouTube lengths of the top rows from outside your library before it answers, and has getSong and the Navidrome API song lookup (an app looking a song up when it starts) wait for the song's next play to be settled, so the length shown is the length of what plays. `SEARCH_DURATION_WAIT_MS` (1000 by default, up to 10000) caps those waits: rows whose length arrives in time show it, and the others show Deezer's length while Octo finds the YouTube one in the background. Turned off, neither a search nor a song lookup waits. Either way, the next answer that lists the song, and the next search for the same words within 10 minutes, show the length of what plays. Both changes take effect without a restart. `SEARCH_LASTFM_WAIT_MS` (1000 by default, up to 10000, 0 waits however long it takes) is how long a search waits for Last.fm: past it, the songs from outside your library come from Deezer's own search for the words instead, and Last.fm's answer, once it arrives, is used by the next search for the same words.
 
 `SEARCH_LIBRARY_ONLY_UP_TO` (12 by default, 0 to 100) is the song count up to which a search looks only in your library. A search that small is taken for an app searching as you type, where asking Last.fm, Deezer and YouTube on every keystroke would be wasted. Some apps ask for few songs on a finished search too, such as the Music Assistant app, which asks for 10 in its search overview, and never show a song from outside your library there; set it below their count (0 searches outside at any count). For Octo's apps it is also how many places of a small page your library keeps for itself. It takes effect without a restart and is under **Music server** in the dashboard.
 
@@ -1101,8 +1336,9 @@ Octo hijacks these endpoints; everything else proxies to Navidrome unchanged:
 | `getStreamVersions`, `setStreamVersion` | the `octoStreamVersions` extension: the YouTube videos a song found online can stream from (title, channel, length and kind, the one playing marked with who picked it), and choosing the one it plays for everyone on the server, on every device and in every app, from each play's next start; `video=auto` goes back to Octo's own pick. A play already under way keeps its video to its end. A family's Listener and Kid accounts cannot choose (error 50); while the chooser's own heart or request of the song is being added to their library, its version waits until that finishes |
 | `getStreamVersionChanges` | the `octoStreamVersionChanges` extension: the songs found online whose chosen version changed after a cursor (`epoch`, `since`), with every id each has, so an app drops its saved copies of them; `complete: false` means drop every saved song found online |
 | `getLibraryActions`, `libraryAction`, `getLibraryTrash` | the `octoLibraryActions` extension: what the caller may do to library files, removing one song the way the Delete playlist does, putting it back, and the tag, album and cover fixes of Library health |
-| `getAcquisitions`, `getAcquisition`, `clearAcquisitions` | the `octoAcquisitions` extension: the caller's downloads; version 2 adds each one's log and clearing finished ones; version 4 adds `keepAnyway: true` on a row the caller may keep anyway (a song held while AcoustID is off, or a hearted album's held tracks; only for someone waiting in its hold, and dropped once they asked), and `heldTracks` (how many tracks a hearted album's row holds: the button reads Keep these anyway at 2 or more, else Keep anyway); each is left out otherwise |
+| `getAcquisitions`, `getAcquisition`, `clearAcquisitions` | the `octoAcquisitions` extension: the caller's downloads; version 2 adds each one's log and clearing finished ones; version 4 adds `keepAnyway: true` on a row the caller may keep anyway (a song held while AcoustID is off, or a hearted album's held tracks; only for someone waiting in its hold, and dropped once they asked), and `heldTracks` (how many tracks a hearted album's row holds: the button reads Keep these anyway at 2 or more, else Keep anyway); each is left out otherwise; version 5: a done row carries `libraryId` whenever Navidrome showed its file while Octo watched for it after the import (looked for by the file's own artist and title, then the request's), and null otherwise, so an app keeps its own match for that; version 6: a row carries `removable: true` while the caller has a heart on it that can be taken back (a song's or a hearted album's row that still waits; never a replacement, a picked copy, a play, a request or a finished row), left out otherwise |
 | `keepAcquisitionAnyway` | `octoAcquisitions` 4, by the row's `key`: keeps a held row for the caller (a song keeps the version they heard, a hearted album lands its held tracks, each marked "kept by you, version not proven", and a copy proven later still replaces it). It acts for the caller alone: a hearted album's held tracks land in the caller's library, and stay held for the others who hearted it. It answers a plain `ok` only once the keep is saved, so a restart in the middle still finishes it. An admin may add `user` to keep for someone. Errors: 10 for a missing `key`, and "Name the person whose copy to keep" for an admin who named nobody on a row others wait in; 50 "Only someone who hearted this can keep it" for someone the row is not theirs; 70 "Nothing is waiting to be kept" when nothing waits for the caller (or, for the admin, nothing waits at all) |
+| `removeAcquisition` | `octoAcquisitions` 6, by the row's `key`: takes the caller's own heart on a row that still waits back, as un-hearting it does (a song's held copy and its file go, a hearted album's held tracks are deleted, songs already in the library stay), for the caller alone: another person who hearted it keeps theirs and the row stays for them. Errors: 10 for a missing `key`; 50 "Sign in with a username to remove a download"; 70 "Nothing to remove" when no heart of the caller's on the row can be taken back or the row is not theirs |
 | `findSongs`, `getFoundSongs`, `pickFoundSong` | `octoAcquisitions` 2: a song's search run again on the caller's download sources, every copy found, and fetching the one picked; version 3 adds `anyway` to `pickFoundSong`, so a pick asked about first can replace the library song anyway |
 | `getImports`, `getImport`, `importAction` | the `octoImports` extension: the caller's imported lists with what the library has of each, and the trickle |
 | `getTopSongs` | the standard top songs of an artist (by name, or by id as Navidrome's `topSongsByArtistId`), for every app: ranked as `getArtistTopSongs` ranks them, songs you have as your library's own and the rest as outside songs (only yours while search discovery is off); Navidrome's answer when Octo has none |
@@ -1110,7 +1346,7 @@ Octo hijacks these endpoints; everything else proxies to Navidrome unchanged:
 | `setChartCountry`, `pinChartCountry` | `octoTopSongs` 3: the caller's own chart country (`country`, or `auto` to follow the server's), and pinning (`pinned=true` or `1`) or unpinning (`pinned=false` or `0`) one more `country`, at most 3; error 10 for a country Apple does not have, error 0 while two other countries are already loading for the caller, which frees as they finish; each answers like `getCharts`, which then says the caller's `setting`, `pinned`, the `serverCountry`, Apple's `countries` and `maxPinned` |
 | `getPlace` | the `octoPlaces` extension, for the apps' Live radio near you: a postal code (`code` and `country`, any case or spacing, `UK` for `GB`; a full UK, Canadian or Dutch code finds the part GeoNames keeps, and a ZIP+4 its five digits), a city (`name`, optional `state` by name or code, and `country`; of the towns with that name, and that state when one is sent, the one with the most postal codes, at the postal code nearest its others) or a coordinate (`latitude` and `longitude` in decimal degrees: the nearest place within 30 km), in that order when several are sent, answered as `place` with `code`, `name`, `state` (when known), `country`, `latitude` and `longitude` (2 decimals). Error 70 for a place Octo does not know, error 10 for missing parameters or coordinates that are not decimal degrees. Answered from GeoNames' postal codes, built into the image; nothing is sent anywhere |
 | `/api/artist/{id}`, `/api/album?artist_id=` | Navidrome's own API, for clients that use it (Feishin): an outside artist's page and its albums |
-| `getOpenSubsonicExtensions` | Navidrome's list plus `octoAcquisitions` 1 to 4, `octoLyrics` (while lyrics lookups are on), `octoLibraryActions` (while library actions are on), `octoTopSongs` 1 to 3 (while search discovery is on), `octoImports`, `octoRadioSources` (while radio can answer: radio songs carry `octoSuggestedBy`), `octoPlaces` (while the place data can be read, so an app without it keeps to its own lookup), `octoStreamVersions` (for every account but a family's Listener and Kid accounts), `octoStreamVersionChanges` and `songLyrics` 1 and 2 |
+| `getOpenSubsonicExtensions` | Navidrome's list plus `octoAcquisitions` 1 to 6, `octoLyrics` (while lyrics lookups are on), `octoLibraryActions` (while library actions are on), `octoTopSongs` 1 to 3 (while search discovery is on), `octoImports`, `octoRadioSources` (while radio can answer: radio songs carry `octoSuggestedBy`), `octoPlaces` (while the place data can be read, so an app without it keeps to its own lookup), `octoStreamVersions` (for every account but a family's Listener and Kid accounts), `octoStreamVersionChanges` and `songLyrics` 1 and 2 |
 
 ### Soulseek download details
 
@@ -1132,7 +1368,7 @@ Each Soulseek download lands in a hidden folder of its own (`.octo-incoming/slsk
 
 Starring an album searches the album once and takes one person's folder of it in a single batch, matched to the tracklist by title, length and track number. Songs that folder lacks, or whose file fails a check, are searched one by one, side by side (`SLSKD_ALBUM_FOLDERS`, on by default).
 
-When slskd is up but not logged in to the Soulseek network (Soulseek's server has maintenance now and then), the dashboard shows it as a warning, and hearts wait up to `SLSKD_OUTAGE_HOLD_HOURS` (default 6) for it before using the next source, so a maintenance window does not turn everything you heart into YouTube MP3s. Waiting hearts survive a restart.
+When slskd is up but not logged in to the Soulseek network (Soulseek's server has maintenance now and then), the dashboard shows it as a warning, and hearts wait up to `SLSKD_OUTAGE_HOLD_HOURS` (default 6) for it before using the next source, so a maintenance window does not turn everything you heart into YouTube copies. Waiting hearts survive a restart.
 
 The dashboard's **Better quality** page lists every song in your library that is not lossless, including the ones Octo got from YouTube, and finds a higher quality copy of the ones you pick, several at a time. Octo's apps offer the same as **Find higher quality** on a song or an album. Both go through the Better quality library action, so they need library actions on, the Better quality action on, you on the allowed list, and rehearsal mode off.
 
@@ -1178,7 +1414,7 @@ Yes. Every download is matched against the fingerprint service, the music databa
 The next source in your heart order is tried. If every one fails and notifications are set up, you get a **Download failed** message; your music app itself hears nothing, because the heart was answered straight away. The heart may clear on the app's next sync, since Navidrome never stored a favorite for a song it doesn't have. Try again later or grab the file by hand.
 
 **Can it run without Soulseek?**
-Yes. Enable YouTube for MP3 downloads, Lidarr for album-level heart acquisition, or disable every song-heart source to keep discovery without automatic acquisition.
+Yes. Enable YouTube for lossy downloads (Opus by default, see `YOUTUBE_DOWNLOAD_FORMAT`), Lidarr for album-level heart acquisition, or disable every song-heart source to keep discovery without automatic acquisition.
 
 **Can it run without Last.fm?**
 Yes. Existing snapshots are served first; Starter and pinned stations can fall back to accessible local seeds/genres, but fresh external discovery is degraded. The Last.fm pane reports that state explicitly.

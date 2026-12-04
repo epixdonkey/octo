@@ -181,12 +181,22 @@ impl SettingsStore {
     /// A store holding exactly `settings`, with no configuration behind it, for tests: change
     /// it with [`SettingsStore::set`].
     pub fn for_tests(settings: AppSettings) -> SettingsStore {
+        Self::for_tests_over(settings, ConfigTree::new())
+    }
+
+    /// [`SettingsStore::for_tests`] where the environment `env` (`KEY=value` pairs) is where its
+    /// values are set ([`SettingsStore::set_outside_the_file`]). The snapshot is still `settings`.
+    pub fn for_tests_in(settings: AppSettings, env: &[(String, String)]) -> SettingsStore {
+        Self::for_tests_over(settings, base_layers(env))
+    }
+
+    fn for_tests_over(settings: AppSettings, base: ConfigTree) -> SettingsStore {
         let settings = Arc::new(settings);
         let (tx, _) = watch::channel(settings.clone());
         SettingsStore {
             inner: Arc::new(Inner {
                 settings_path: None,
-                base: ConfigTree::new(),
+                base,
                 bound_from_config: false,
                 use_polling: false,
                 tree: ArcSwap::from_pointee(ConfigTree::new()),
@@ -226,6 +236,23 @@ impl SettingsStore {
     /// settings.json's path; None for a test store.
     pub fn settings_path(&self) -> Option<&Path> {
         self.inner.settings_path.as_deref()
+    }
+
+    /// Whether the value of `key` in use comes from outside settings.json: the environment (or
+    /// appsettings.json) sets it to something and settings.json, which beats them, does not.
+    pub fn set_outside_the_file(&self, key: &str) -> bool {
+        let outside = self
+            .inner
+            .base
+            .get(key)
+            .is_some_and(|value| !value.trim().is_empty());
+        if !outside {
+            return false;
+        }
+        match &self.inner.settings_path {
+            Some(path) => read_file_layer(path).map_or(true, |file| file.get(key).is_none()),
+            None => true,
+        }
     }
 
     /// One line naming `layout-caps.json` and the error, while the caps are not saved; None once

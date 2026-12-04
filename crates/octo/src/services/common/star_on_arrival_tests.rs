@@ -151,6 +151,7 @@ async fn each_starrer_gets_their_own_favorite() {
     let tracker = f.tracker(true);
     let stars = f.stars(&tracker, Clock::system());
     begin(&tracker, "abc", "alice", Some("A"), Some("Song"));
+    begin(&tracker, "abc", "bob", Some("A"), Some("Song"));
     stars.hold_song("soulseek", "abc", &credential("alice"), Some("alice"));
     stars.hold_song("soulseek", "abc", &credential("bob"), Some("bob"));
 
@@ -559,6 +560,8 @@ async fn the_member_heart_stars_their_own_linked_song() {
             async { Ok(Some("shared-1".to_string())) }.boxed()
         }));
     });
+    // As the app installs it: a member who cannot see the shared library still has their own copy.
+    tracker.use_visibility(member_visibility(world.pool.clone()));
     let stars = f.stars(&tracker, Clock::system());
     stars.use_member_copies(world.pool.clone());
     tracker.begin(
@@ -689,4 +692,170 @@ async fn a_landed_favorite_is_remembered_for_a_day() {
     assert!(stars.landed_copy("ext-abc", "alice").is_some());
     *now.lock() += TimeDelta::hours(2);
     assert!(stars.landed_copy("ext-abc", "alice").is_none());
+}
+
+#[tokio::test]
+async fn a_waiting_star_names_its_person_and_an_albums_can_be_released() {
+    let fixture = Fixture::new();
+    let tracker = fixture.tracker(false);
+    let stars = fixture.stars(&tracker, Clock::system());
+    stars.hold_song("soulseek", "help", &credential("alice"), Some("alice"));
+    stars.hold_album("soulseek", "alb", &credential("alice"), Some("alice"));
+
+    assert!(stars.names_song("Soulseek", "help", " ALICE "));
+    assert!(!stars.names_song("soulseek", "help", "bob"));
+    assert!(stars.holds_album("soulseek", "alb"));
+    assert!(stars.names_album("soulseek", "alb", "alice"));
+    assert!(!stars.names_album("soulseek", "alb", "bob"));
+
+    assert!(!stars.release_album("soulseek", "alb", "bob"));
+    assert!(stars.release_album("soulseek", "alb", "alice"));
+    assert!(!stars.holds_album("soulseek", "alb"));
+    assert!(
+        stars.names_song("soulseek", "help", "alice"),
+        "a song's star is not an album's"
+    );
+}
+
+/// The owner and Alex both wait for a favorite of one song. Alex's own chain lands his copy in his
+/// library first: only Alex is starred, and the owner's favorite keeps waiting. When the owner's
+/// copy lands in the shared library, the owner is starred there, once (not forever waiting).
+#[tokio::test]
+async fn a_members_copy_landing_never_uses_up_the_owners_waiting_favorite() {
+    use crate::services::family::SharedLibraries;
+    use crate::services::family::test_support::{World, member, navidrome_with_songs, song_row, write_file};
+    use octo_core::family::abilities::Preset;
+
+    let f = Fixture::new();
+    let world = World::new(None);
+    let mut alex = member("alex", Preset::Member, 3);
+    alex.shared_libraries = SharedLibraries::Ids(vec![2]);
+    world.family.upsert_member(alex);
+    let relative = "Artist/Album/1.flac";
+    let members = world.members();
+    let navidrome = navidrome_with_songs(serde_json::json!([
+        song_row("shared-1", 1, &world.music(), relative, 10),
+        song_row("alex-1", 3, &format!("{members}/alex"), relative, 10),
+    ]))
+    .await;
+    world.point_at(&navidrome.uri());
+    world.index.refresh().await.expect("read");
+    let alex_copy = format!("{members}/alex/{relative}");
+    let shared_copy = format!("{}/{relative}", world.music());
+    write_file(&alex_copy, 10);
+    write_file(&shared_copy, 10);
+
+    // Navidrome shows each copy in its own library.
+    let tracker = Arc::new(AcquisitionTracker::new(None, Clock::system()));
+    let alex_root = format!("{members}/alex/");
+    tracker.configure_watch(move |watch| {
+        watch.visibility_poll = Duration::from_millis(10);
+        watch.library_lookup = Some(Arc::new(move |_: String, _: String, path: String| {
+            let id = if path.starts_with(&alex_root) {
+                "alex-1"
+            } else {
+                "shared-1"
+            };
+            async move { Ok(Some(id.to_string())) }.boxed()
+        }));
+    });
+    tracker.use_visibility(member_visibility(world.pool.clone()));
+    let stars = f.stars(&tracker, Clock::system());
+    stars.use_member_copies(world.pool.clone());
+    for user in ["winters", "alex"] {
+        tracker.begin(
+            "test",
+            "1",
+            Some("1"),
+            Some(user),
+            Some("Artist"),
+            Some("Song"),
+            None,
+        );
+        stars.hold_song("test", "1", &credential(user), Some(user));
+    }
+    let starred_for = |user: &str| -> Vec<String> {
+        f.calls_to("rest/star")
+            .iter()
+            .filter(|call| call["u"] == user)
+            .map(|call| call["id"].clone())
+            .collect()
+    };
+
+    tracker.imported("test", "1", Some("Artist"), Some("Song"), Some(&alex_copy));
+    until(|| !starred_for("alex").is_empty()).await;
+    assert!(starred_for("winters").is_empty(), "{:?}", starred_for("winters"));
+
+    assert_eq!(starred_for("alex"), ["alex-1"]);
+    tracker.imported("test", "1", Some("Artist"), Some("Song"), Some(&shared_copy));
+    until(|| !starred_for("winters").is_empty()).await;
+    assert_eq!(starred_for("winters"), ["shared-1"]);
+    assert_eq!(
+        starred_for("alex"),
+        ["alex-1"],
+        "the owner's copy stars nobody else"
+    );
+    assert_eq!(
+        tracker.landed_library_id_for("test", "1", "winters").as_deref(),
+        Some("shared-1")
+    );
+}
+
+/// A favorite that waits for Navidrome past the row's own watch finds the song in a library its
+/// person does not see: it is not starred there, and it keeps waiting for their own copy.
+#[tokio::test]
+async fn a_slow_favorite_never_stars_a_copy_in_a_library_its_person_cannot_see() {
+    use crate::services::family::SharedLibraries;
+    use crate::services::family::test_support::{World, member, navidrome_with_songs, song_row, write_file};
+    use octo_core::family::abilities::Preset;
+
+    let f = Fixture::new();
+    let world = World::new(None);
+    let mut alex = member("alex", Preset::Member, 3);
+    alex.shared_libraries = SharedLibraries::Ids(vec![]);
+    world.family.upsert_member(alex);
+    let relative = "Artist/Album/1.flac";
+    let navidrome = navidrome_with_songs(serde_json::json!([song_row(
+        "shared-1",
+        1,
+        &world.music(),
+        relative,
+        10
+    )]))
+    .await;
+    world.point_at(&navidrome.uri());
+    world.index.refresh().await.expect("read");
+    let shared_copy = format!("{}/{relative}", world.music());
+    write_file(&shared_copy, 10);
+
+    // The row's own watch never finds it; the favorite's own does, in the shared library.
+    let tracker = f.tracker(false);
+    let stars = f.stars(&tracker, Clock::system());
+    stars.use_member_copies(world.pool.clone());
+    let looked: Arc<AtomicBool> = Arc::default();
+    let found = looked.clone();
+    stars.configure(|seams| {
+        seams.library_lookup = Some(Arc::new(move |_, _, _| {
+            found.store(true, Ordering::SeqCst);
+            async { Ok(Some("shared-1".to_string())) }.boxed()
+        }));
+    });
+    tracker.begin(
+        "test",
+        "1",
+        Some("1"),
+        Some("alex"),
+        Some("Artist"),
+        Some("Song"),
+        None,
+    );
+    stars.hold_song("test", "1", &credential("alex"), Some("alex"));
+
+    tracker.imported("test", "1", Some("Artist"), Some("Song"), Some(&shared_copy));
+
+    until(|| looked.load(Ordering::SeqCst)).await;
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(f.star_count(), 0, "never starred on a copy they cannot see");
 }

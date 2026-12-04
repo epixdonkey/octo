@@ -12,8 +12,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -30,11 +30,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
-use tracing::{debug, info};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
 
-use super::preview_copies::PreviewCopies;
+use super::preview_copies::{IMITATION_BUSY_RETRIES, PreviewCopies};
 use super::store::PrefetchStore;
-use crate::services::common::soulseek_hold_store::{HeldAcquisition, ShimTries, SoulseekHoldStore};
+use crate::services::common::soulseek_hold_store::{HeldAcquisition, Holder, ShimTries, SoulseekHoldStore};
+use crate::services::fingerprint::imitation_play::{ImitationWake, is_busy_hold};
 use crate::services::i_download_service::AudioStream;
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::you_tube::you_tube_resolver::{Failure, Lookup};
@@ -70,6 +72,24 @@ pub const FIXED_PROBES: [&str; 2] = ["t1Jm5epJr10", "q9NtWkikVAE"];
 pub const STUCK_ROUNDS: u32 = 3;
 /// The downloads line of a heart whose heard video stayed busy for [`STUCK_ROUNDS`] rounds.
 pub const STUCK_LINE: &str = "Play it once more so Octo can keep the version you hear";
+/// [`STUCK_LINE`] for the song's YouTube audio Octo streamed itself.
+pub const STUCK_LINE_BY_OCTO: &str =
+    "YouTube did not answer for the song's YouTube audio; Octo tries again later";
+/// How long the re-check loop waits between its looks at what still waits on the shim.
+pub const RECHECK: Duration = Duration::from_secs(10 * 60);
+/// How long a busy or failing round counts once against a waiting video: rounds inside the window
+/// of the one counted before count nothing more.
+pub const COUNT_WINDOW: Duration = RECHECK;
+/// The line of every row that waits on the shim while its probes answer busy.
+pub const SHIM_BUSY_LINE: &str = "The YouTube helper is busy; Octo checks again when it frees up.";
+/// The line of every row that waits on the shim while the shim cannot be reached.
+pub const SHIM_UNREACHABLE_LINE: &str = "Octo cannot reach the YouTube helper; it checks again when it can.";
+/// The line of every row that waits on the shim while the shim is older than Octo.
+pub const SHIM_OLDER_LINE: &str = "The YouTube helper is older than Octo; update it and Octo checks again.";
+/// The line of every row that waits on the shim while its answers prove nothing.
+pub const SHIM_SILENT_LINE: &str = "YouTube is not answering; Octo checks again when it does.";
+/// How many people's songs the noted imitation tries cover before they are let go together.
+const MOST_NOTED_TRIES: usize = 1024;
 /// A fetch with no new bytes for this long is given up, as a preview copy's fill is.
 const FETCH_STALL: Duration = Duration::from_secs(30);
 /// The store's index, beside the prints.
@@ -387,12 +407,34 @@ struct SampleIndex {
 // Shim rounds
 // ---------------------------------------------------------------------------------------
 
-/// One held heart's wait on the shim: its hold, whose it is, and the video they heard.
+/// One held heart's wait on the shim: its hold, whose it is, and the video they heard, when one is
+/// known (a wait with none is resumed once the shim is proven, one at a time).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ShimWait {
     hold_key: String,
     user: String,
-    video: String,
+    video: Option<String>,
+}
+
+/// Why a round's probes proved nothing, as a row says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeFailure {
+    Busy,
+    Unreachable,
+    Other,
+}
+
+impl ProbeFailure {
+    /// A probe's failure as a row says it; None for a fresh gone or refused answer, which is an
+    /// answer, never "not answering".
+    fn of(failure: Failure) -> Option<ProbeFailure> {
+        match failure {
+            Failure::Busy => Some(ProbeFailure::Busy),
+            Failure::Unreachable => Some(ProbeFailure::Unreachable),
+            Failure::Other => Some(ProbeFailure::Other),
+            Failure::Gone | Failure::Refused => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -408,6 +450,16 @@ struct Rounds {
     first_gone: HashMap<String, u64>,
     /// Videos that answered gone twice with a proof between.
     gone: HashSet<String>,
+    /// The holds whose run a round started for a wait that knew no video: only the end of such a
+    /// run moves the next such wait.
+    no_video_running: HashSet<String>,
+    /// For each wait (its hold and person) whose run a round started with no video known and that
+    /// waited again with none: how many such runs are counted, and when the last was, in seconds
+    /// since 1970. Gone once a run of it does not wait so again.
+    no_video_rounds: HashMap<(String, String), (u32, i64)>,
+    /// The next round panics at its start, for a test.
+    #[cfg(test)]
+    panic_next: bool,
 }
 
 /// What topping up a short or missing heard print came to.
@@ -430,6 +482,24 @@ pub enum WholePrint {
     Busy,
     Gone,
     /// The heard audio is here, and `fpcalc` could not print it.
+    NotPrinted,
+}
+
+/// What printing a video from one scratch fetch came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScratchPrint {
+    /// The prints are stored under `sample_id`: the sample of the video's stream at `size` bytes
+    /// of `content_type` and the format asked for.
+    Ready {
+        size: u64,
+        content_type: String,
+        sample_id: String,
+    },
+    /// The shim did not answer, or the fetch broke off.
+    Busy,
+    /// A fresh resolve says YouTube removed or refuses the video.
+    Gone,
+    /// The stream is here, and `fpcalc` could not print it.
     NotPrinted,
 }
 
@@ -460,6 +530,12 @@ pub enum HeardFetch {
 pub type ResumeHold = Arc<dyn Fn(&str) + Send + Sync>;
 /// Called with a hold that moved, so its downloads row says so.
 pub type HoldRow = Arc<dyn Fn(&HeldAcquisition) + Send + Sync>;
+/// Called with the song of a hold (its external id) and the video it waited on, when the rounds
+/// found that video gone.
+pub type GoneVideo = Arc<dyn Fn(&str, &str) + Send + Sync>;
+/// Called with a hold and what its downloads row says over its own line while YouTube cannot be
+/// asked (None takes it back).
+pub type ShimNote = Arc<dyn Fn(&HeldAcquisition, Option<&str>) + Send + Sync>;
 
 /// What a heard-sample store is built from.
 pub struct HeardSampleParts {
@@ -498,8 +574,25 @@ pub struct HeardSamples {
     round_done: tokio::sync::Notify,
     resume: Mutex<Option<ResumeHold>>,
     row: Mutex<Option<HoldRow>>,
+    /// Told of each video the rounds find gone.
+    gone: Mutex<Option<GoneVideo>>,
+    /// Told what to say on the rows that wait on the shim.
+    note: Mutex<Option<ShimNote>>,
+    /// How long the re-check loop waits between looks; None turns it off.
+    recheck: Mutex<Option<Duration>>,
+    /// How long a round counts once against a waiting video.
+    count_window: Mutex<Duration>,
+    /// The holds whose imitation of a play YouTube did not answer for, woken one at a time.
+    wake: ImitationWake,
+    /// The videos each person's imitation of a play tried for a song while its chain runs, by
+    /// the song's hold base key and the person (lowercased): what a keep of the version Octo
+    /// plays reads before any hold carries them.
+    noted_tries: Mutex<std::collections::HashMap<(String, String), Vec<String>>>,
     /// Held while the index is written, so a save never overwrites a newer one.
     save_lock: Mutex<()>,
+    /// How many looks the re-check loop has made.
+    #[cfg(test)]
+    looks: tokio::sync::watch::Sender<u64>,
 }
 
 impl HeardSamples {
@@ -538,10 +631,20 @@ impl HeardSamples {
             round_done: tokio::sync::Notify::new(),
             resume: Mutex::new(None),
             row: Mutex::new(None),
+            gone: Mutex::new(None),
+            note: Mutex::new(None),
+            recheck: Mutex::new(Some(RECHECK)),
+            count_window: Mutex::new(COUNT_WINDOW),
+            wake: ImitationWake::new(),
+            noted_tries: Mutex::new(std::collections::HashMap::new()),
             save_lock: Mutex::new(()),
+            #[cfg(test)]
+            looks: tokio::sync::watch::Sender::new(0),
         };
         samples.load();
         samples.sweep_scratch();
+        // The busy imitations' holds, as Octo's last run left them.
+        samples.wake.rebuild(&samples.holds.snapshot());
         Arc::new(samples)
     }
 
@@ -563,6 +666,305 @@ impl HeardSamples {
     /// Shows a hold that moved on its downloads row.
     pub fn on_hold_row(&self, row: HoldRow) {
         *self.row.lock() = Some(row);
+    }
+
+    /// Tells `gone` of each video the rounds find gone, with the song of the hold that waited on
+    /// it.
+    pub fn on_gone(&self, gone: GoneVideo) {
+        *self.gone.lock() = Some(gone);
+    }
+
+    /// Tells `note` what the rows that wait on the shim say while a round cannot prove it works.
+    pub fn on_shim_note(&self, note: ShimNote) {
+        *self.note.lock() = Some(note);
+    }
+
+    /// The re-check loop looks every `every` from its next sleep on; None turns its looks off.
+    pub fn set_recheck(&self, every: Option<Duration>) {
+        *self.recheck.lock() = every;
+    }
+
+    /// A video's busy or failing round counts once per `window` from now on.
+    pub fn set_count_window(&self, window: Duration) {
+        *self.count_window.lock() = window;
+    }
+
+    /// The loop of the server's whole life that owes the shim's waits a look with no event: it
+    /// sleeps [`RECHECK`] (as set), then runs a round only when something waits on the shim and
+    /// the shim's address is set. No answer of the shim wakes it, so nothing that talks to the
+    /// shim can feed it. It holds the samples only through `samples` and stops on `stopping`.
+    pub async fn recheck_loop(
+        samples: Weak<HeardSamples>,
+        stopping: CancellationToken,
+    ) -> anyhow::Result<()> {
+        loop {
+            let every = match samples.upgrade() {
+                Some(samples) => *samples.recheck.lock(),
+                None => return Ok(()),
+            };
+            let Some(every) = every else {
+                stopping.cancelled().await;
+                return Ok(());
+            };
+            tokio::select! {
+                () = stopping.cancelled() => return Ok(()),
+                () = tokio::time::sleep(every) => {}
+            }
+            let Some(samples) = samples.upgrade() else {
+                return Ok(());
+            };
+            if samples.rechecks_due() {
+                samples.shim_event();
+            }
+            #[cfg(test)]
+            samples.looks.send_modify(|looks| *looks += 1);
+        }
+    }
+
+    /// Whether the loop's look runs a round: the shim's address is set and a hold waits on the
+    /// rounds or a busy imitation waits to be woken.
+    fn rechecks_due(&self) -> bool {
+        self.youtube.shim_configured() && {
+            let rounds = self.rounds.lock();
+            self.waits(&rounds)
+        }
+    }
+
+    /// Whether anything waits on a round: a hold in the queue, or a busy imitation.
+    fn waits(&self, rounds: &Rounds) -> bool {
+        !rounds.waiting.is_empty() || !self.wake.listed().is_empty()
+    }
+
+    /// The video `holder`'s wait on the shim asks about: the one their hold kept for it, else the
+    /// video they heard, else the video a copy they heard was made from while it is still that
+    /// copy, else the one their imitation waits on.
+    pub fn shim_video_of(&self, holder: &Holder) -> Option<String> {
+        holder.shim_video.clone().or_else(|| {
+            holder
+                .heard
+                .as_ref()
+                .and_then(|heard| {
+                    heard
+                        .source
+                        .video_id()
+                        .map(str::to_string)
+                        .or_else(|| self.copy_video(&heard.source))
+                })
+                .or_else(|| holder.imitation_video.clone())
+        })
+    }
+
+    /// The run of the hold `key` that resumed a wait with no video ended: when that hold did not
+    /// put its wait back and other waits with no video remain, a round moves the next one. A run
+    /// that waits again leaves the rest for the loop's next look, so no two such runs hand the
+    /// round to each other; one that waits again with no video counts as a round, and from
+    /// [`STUCK_ROUNDS`] on the wait leaves the queue as a busy video's does. The end of any other
+    /// run (one no round started for a wait with no video) moves nothing.
+    pub fn no_video_run_ended(self: &Arc<Self>, key: &str) {
+        let now = self.clock.now().timestamp();
+        let window = i64::try_from(self.count_window.lock().as_secs()).unwrap_or(i64::MAX);
+        let (moves, stuck) = {
+            let mut rounds = self.rounds.lock();
+            if !rounds.no_video_running.remove(key) {
+                return;
+            }
+            let again: Vec<ShimWait> = rounds
+                .waiting
+                .iter()
+                .filter(|wait| wait.hold_key == key && wait.video.is_none())
+                .cloned()
+                .collect();
+            let person = |wait: &ShimWait| wait.user.to_ascii_lowercase();
+            rounds
+                .no_video_rounds
+                .retain(|(hold, user), _| hold != key || again.iter().any(|wait| person(wait) == *user));
+            let mut stuck = Vec::new();
+            for wait in again {
+                let place = (key.to_string(), person(&wait));
+                let counted = match rounds.no_video_rounds.get(&place).copied() {
+                    Some((counted, at)) if now.saturating_sub(at) < window => counted,
+                    Some((counted, _)) => {
+                        rounds.no_video_rounds.insert(place.clone(), (counted + 1, now));
+                        counted + 1
+                    }
+                    None => {
+                        rounds.no_video_rounds.insert(place.clone(), (1, now));
+                        1
+                    }
+                };
+                if counted >= STUCK_ROUNDS {
+                    rounds.no_video_rounds.remove(&place);
+                    rounds.waiting.retain(|known| *known != wait);
+                    stuck.push(wait);
+                }
+            }
+            let moves = stuck.is_empty()
+                && !rounds.waiting.iter().any(|wait| wait.hold_key == key)
+                && rounds.waiting.iter().any(|wait| wait.video.is_none());
+            (moves, stuck)
+        };
+        for wait in &stuck {
+            self.stuck(wait);
+        }
+        if moves {
+            self.shim_event();
+        }
+    }
+
+    /// What every row that waits on the shim (a hold in the queue, a busy imitation) says: `note`,
+    /// or nothing (None).
+    fn say_rows(&self, note: Option<&str>) {
+        let Some(say) = self.note.lock().clone() else {
+            return;
+        };
+        let mut keys: Vec<String> = self
+            .rounds
+            .lock()
+            .waiting
+            .iter()
+            .map(|wait| wait.hold_key.clone())
+            .collect();
+        keys.extend(self.wake.listed());
+        keys.sort();
+        keys.dedup();
+        for key in keys {
+            if let Some(record) = self.holds.get(&key) {
+                say(&record, note);
+            }
+        }
+    }
+
+    /// What the rows say after a round whose probes proved nothing.
+    fn say_failure(&self, failure: ProbeFailure) {
+        let line = match failure {
+            ProbeFailure::Busy => SHIM_BUSY_LINE,
+            ProbeFailure::Unreachable => SHIM_UNREACHABLE_LINE,
+            ProbeFailure::Other if self.youtube.shim_is_older() => SHIM_OLDER_LINE,
+            ProbeFailure::Other => SHIM_SILENT_LINE,
+        };
+        self.say_rows(Some(line));
+    }
+
+    /// Counts one round against the waiting holder's video unless a round was counted inside the
+    /// counting window (by the hold's clock), and saves the stamp with the hold. Answers how many
+    /// rounds are counted for it now.
+    fn count_round(&self, wait: &ShimWait) -> u32 {
+        let now = self.clock.now().timestamp();
+        let window = i64::try_from(self.count_window.lock().as_secs()).unwrap_or(i64::MAX);
+        let mut counted = 0;
+        self.holds.update(&wait.hold_key, |record| {
+            if let Some(holder) = record
+                .holders
+                .iter_mut()
+                .find(|h| h.user.trim().eq_ignore_ascii_case(&wait.user))
+            {
+                let due = holder
+                    .shim_tries
+                    .last_counted_at
+                    .is_none_or(|at| now.saturating_sub(at) >= window);
+                if due {
+                    holder.shim_tries.busy_rounds += 1;
+                    holder.shim_tries.last_counted_at = Some(now);
+                }
+                counted = holder.shim_tries.busy_rounds;
+            }
+        });
+        counted
+    }
+
+    /// Whether the shim answers fresh facts for `probe` now, which counts as a proof as a round's
+    /// does.
+    async fn prove_with(&self, probe: &str) -> bool {
+        if !matches!(self.youtube.facts_fresh(probe).await, Lookup::Found(_)) {
+            return false;
+        }
+        self.rounds.lock().epoch += 1;
+        true
+    }
+
+    /// YouTube answered (a play's stream, a round's proof, an imitation): one more proof, and the
+    /// oldest busy imitation this proof has not woken runs again, unless one woken runs now.
+    pub fn youtube_answers(&self) {
+        // A woken hold that went away meanwhile never ends its run: its turn ends here.
+        if let Some(key) = self.wake.running()
+            && !self
+                .holds
+                .get(&key)
+                .is_some_and(|record| record.waiting_for.is_some())
+        {
+            self.wake.forget(&key);
+        }
+        let next = self.wake.proof();
+        self.wake_hold(next);
+    }
+
+    /// The imitation of a play of the song `base` (a hold's base key) got an answer, `busy` or
+    /// not: a busy one ends the woken hold's drain, any other is YouTube answering.
+    pub fn imitation_answered(&self, base: &str, busy: bool) {
+        self.wake.answered(base, busy);
+        if !busy {
+            self.youtube_answers();
+        }
+    }
+
+    /// The run of the hold `key` ended: the drain goes on to the next busy imitation when this was
+    /// the woken one and its imitation got an answer, or never ran.
+    pub fn imitation_run_ended(&self, key: &str) {
+        let next = self.wake.run_ended(key);
+        self.wake_hold(next);
+    }
+
+    /// A hold was filed or changed: listed while it is a busy imitation's.
+    pub fn imitation_filed(&self, record: &HeldAcquisition) {
+        self.wake.filed(record);
+    }
+
+    /// Whether a busy round of the hold `key`'s imitation counts now: a proof came since the last
+    /// one counted.
+    pub fn counts_imitation_busy(&self, key: &str) -> bool {
+        self.wake.counts_busy(key)
+    }
+
+    /// The busy imitations' holds, oldest first.
+    pub fn busy_imitations(&self) -> Vec<String> {
+        self.wake.listed()
+    }
+
+    /// Notes the videos `user`'s imitation of a play tried for the song `base` (a hold's base
+    /// key) while its chain runs; none forgets them. At most [`MOST_NOTED_TRIES`] are kept.
+    pub fn note_imitation_tries(&self, base: &str, user: &str, tries: &[String]) {
+        let key = (base.to_string(), user.trim().to_lowercase());
+        let mut noted = self.noted_tries.lock();
+        if tries.is_empty() {
+            noted.remove(&key);
+            return;
+        }
+        if noted.len() >= MOST_NOTED_TRIES && !noted.contains_key(&key) {
+            noted.clear();
+        }
+        noted.insert(key, tries.to_vec());
+    }
+
+    /// The videos noted as tried by `user`'s imitation of a play for the song `base`.
+    pub fn imitation_tries(&self, base: &str, user: &str) -> Vec<String> {
+        self.noted_tries
+            .lock()
+            .get(&(base.to_string(), user.trim().to_lowercase()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Resumes the hold `next`, or the next one after it that still is a busy imitation's.
+    fn wake_hold(&self, mut next: Option<String>) {
+        while let Some(key) = next {
+            if self.holds.get(&key).is_some_and(|record| is_busy_hold(&record)) {
+                info!("YouTube answers; {key}, a heart whose imitation it did not answer, runs again");
+                self.resume(&key);
+                return;
+            }
+            self.wake.forget(&key);
+            next = self.wake.next();
+        }
     }
 
     /// What prints audio files: `fpcalc`, or a test's printer.
@@ -1129,6 +1531,83 @@ impl HeardSamples {
         }
     }
 
+    /// Prints a video from one fetch of its stream on the shim's interactive lane into a scratch
+    /// file of at most [`WHOLE_SONG_CAP_BYTES`], for an imitation while the disk is under its
+    /// floor: nothing of it is kept but the prints, stored as the sample of the video's stream at
+    /// the size the answer names, its type, and `itag`. The open waits as long as a fill's does;
+    /// crowding (the shim's busy answer, or nothing opened within that wait) is asked again at
+    /// once, up to [`IMITATION_BUSY_RETRIES`] times; any other refusal is told by one fresh
+    /// resolve: removed or refused is `Gone`, anything else `Busy`.
+    pub async fn scratch_print(
+        &self,
+        video: &str,
+        itag: Option<u32>,
+        song_seconds: Option<i32>,
+    ) -> ScratchPrint {
+        let mut crowded = 0;
+        let opened = loop {
+            let open = tokio::time::timeout(
+                self.copies.open_wait(),
+                // Octo's own fetch, never a play the shim measures.
+                self.youtube.try_open_check_stream(video, Some("bytes=0-"), false),
+            )
+            .await;
+            match open {
+                Ok(Ok(opened)) => break opened,
+                Ok(Err(refused)) if !refused.busy => {
+                    return match self.youtube.facts_fresh(video).await {
+                        Lookup::Failed(Failure::Gone | Failure::Refused) => ScratchPrint::Gone,
+                        _ => ScratchPrint::Busy,
+                    };
+                }
+                _ if crowded < IMITATION_BUSY_RETRIES => crowded += 1,
+                _ => return ScratchPrint::Busy,
+            }
+        };
+        let range = opened.content_range.as_deref();
+        let total = match opened.status_code {
+            200 => opened.content_length,
+            // Only a partial answer from the first byte is the whole stream.
+            206 if range.is_some_and(|r| r.trim_start().starts_with("bytes 0-")) => range
+                .and_then(|r| r.rsplit_once('/'))
+                .and_then(|(_, total)| total.trim().parse::<u64>().ok()),
+            _ => None,
+        }
+        .filter(|total| *total > 0);
+        let Some(size) = total else {
+            return ScratchPrint::Busy;
+        };
+        let content_type = opened.content_type.clone();
+        let Some(scratch) = self.scratch(FpcalcClass::Heart, extension_of(&content_type)) else {
+            return ScratchPrint::Busy;
+        };
+        if save_stream(opened, &scratch, WHOLE_SONG_CAP_BYTES).await.is_err() {
+            return ScratchPrint::Busy;
+        }
+        let fetched = std::fs::metadata(scratch.path())
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        let Some(prints) = self
+            .print_file(scratch.path(), FpcalcClass::Heart, fetched == size, song_seconds)
+            .await
+        else {
+            return ScratchPrint::NotPrinted;
+        };
+        let source = HeardSource::Video {
+            id: video.to_string(),
+            size: Some(size),
+            content_type: content_type.clone(),
+            itag,
+        };
+        let sample_id = sample_id_of(&source);
+        self.store(&sample_id, &prints, Some(video));
+        ScratchPrint::Ready {
+            size,
+            content_type,
+            sample_id,
+        }
+    }
+
     /// The YouTube video a heard copy fetched ahead was made from, while it is still that copy;
     /// None for any other source.
     pub fn copy_video(&self, source: &HeardSource) -> Option<String> {
@@ -1141,6 +1620,23 @@ impl HeardSamples {
             return None;
         };
         self.prefetch.copy_video(key, *ready_at, source_file.as_deref())
+    }
+
+    /// The length of the copy a heard source played, while it is still that copy.
+    pub fn copy_seconds(&self, source: &HeardSource) -> Option<i32> {
+        let HeardSource::Copy {
+            key,
+            ready_at,
+            source_file,
+        } = source
+        else {
+            return None;
+        };
+        let path = self.prefetch.copy_of(key, *ready_at, source_file.as_deref())?;
+        octo_media::tags::TagFile::open(&path)
+            .ok()
+            .map(|file| file.duration_seconds())
+            .filter(|seconds| *seconds > 0)
     }
 
     // ---- Copies a hold keeps --------------------------------------------------------------
@@ -1232,6 +1728,8 @@ impl HeardSamples {
         match rounds.first_gone.get(video) {
             Some(first) if *first < epoch => {
                 rounds.gone.insert(video.to_string());
+                // Gone for good now: its first answer is no longer needed.
+                rounds.first_gone.remove(video);
                 true
             }
             Some(_) => false,
@@ -1242,9 +1740,40 @@ impl HeardSamples {
         }
     }
 
+    /// Proves the shim works now, outside a round, by one probe as a round's first: the most
+    /// recently heard other video, else one pinned to a song, else a fixed one, never `except` or
+    /// a video a hold waits on. True when it answered, which counts as a proof, as a round's does:
+    /// a video's first gone answer before it can then be confirmed by the next.
+    pub async fn prove_now(&self, except: &str) -> bool {
+        let mut held: HashSet<String> = self
+            .rounds
+            .lock()
+            .waiting
+            .iter()
+            .filter_map(|wait| wait.video.clone())
+            .collect();
+        held.insert(except.to_string());
+        let Some(probe) = self.probe_videos(&held).into_iter().next() else {
+            return false;
+        };
+        if !matches!(self.youtube.facts_fresh(&probe).await, Lookup::Found(_)) {
+            debug!("The probe {probe} found no proof that the shim works");
+            return false;
+        }
+        self.rounds.lock().epoch += 1;
+        true
+    }
+
     /// Joins a hold that waits on the shim for `user`'s heard video to the one round queue. A
     /// gone answer saved with the hold counts as the first.
     pub fn wait_for_shim(&self, hold_key: &str, user: &str, video_id: &str) {
+        self.wait_for_shim_video(hold_key, user, Some(video_id));
+    }
+
+    /// [`Self::wait_for_shim`] for a wait whose video may not be known: one with none joins the
+    /// queue too, and is resumed once the shim is proven. A wait already queued with no video
+    /// takes the video named now.
+    pub fn wait_for_shim_video(&self, hold_key: &str, user: &str, video_id: Option<&str>) {
         let gone_once = self.holds.get(hold_key).is_some_and(|record| {
             record
                 .holders
@@ -1254,19 +1783,36 @@ impl HeardSamples {
         let wait = ShimWait {
             hold_key: hold_key.to_string(),
             user: user.trim().to_string(),
-            video: video_id.to_string(),
+            video: video_id
+                .map(str::trim)
+                .filter(|video| !video.is_empty())
+                .map(str::to_string),
         };
         let mut rounds = self.rounds.lock();
-        if gone_once && !rounds.first_gone.contains_key(video_id) {
-            let epoch = rounds.epoch;
-            rounds.first_gone.insert(video_id.to_string(), epoch);
+        if wait.video.is_some() {
+            // What was counted was a wait with none.
+            rounds
+                .no_video_rounds
+                .remove(&(wait.hold_key.clone(), wait.user.to_ascii_lowercase()));
         }
-        if !rounds
-            .waiting
-            .iter()
-            .any(|w| w.hold_key == wait.hold_key && w.user.eq_ignore_ascii_case(&wait.user))
+        if gone_once
+            && let Some(video) = &wait.video
+            && !rounds.first_gone.contains_key(video)
         {
-            rounds.waiting.push_back(wait);
+            let epoch = rounds.epoch;
+            rounds.first_gone.insert(video.clone(), epoch);
+        }
+        match rounds
+            .waiting
+            .iter_mut()
+            .find(|w| w.hold_key == wait.hold_key && w.user.eq_ignore_ascii_case(&wait.user))
+        {
+            Some(known) => {
+                if known.video.is_none() {
+                    known.video = wait.video;
+                }
+            }
+            None => rounds.waiting.push_back(wait),
         }
     }
 
@@ -1282,9 +1828,8 @@ impl HeardSamples {
                 continue;
             }
             for holder in &record.holders {
-                if let Some(video) = holder.heard.as_ref().and_then(|h| h.source.video_id()) {
-                    self.wait_for_shim(&record.key(), &holder.user, video);
-                }
+                let video = self.shim_video_of(holder);
+                self.wait_for_shim_video(&record.key(), &holder.user, video.as_deref());
             }
         }
     }
@@ -1292,9 +1837,12 @@ impl HeardSamples {
     /// A play or heart of a held song, Octo's start, or a play's first `/stream` success: one
     /// round runs, and events that arrive while it runs fold into one more.
     pub fn shim_event(self: &Arc<Self>) {
+        // A busy imitation this proof has not woken runs again, whatever waits on the rounds.
+        let next = self.wake.next();
+        self.wake_hold(next);
         {
             let mut rounds = self.rounds.lock();
-            if rounds.waiting.is_empty() {
+            if !self.waits(&rounds) {
                 return;
             }
             if rounds.running {
@@ -1306,9 +1854,19 @@ impl HeardSamples {
         let samples = Arc::clone(self);
         tokio::spawn(async move {
             loop {
-                samples.round().await;
+                let ended =
+                    futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(samples.round())).await;
                 let mut rounds = samples.rounds.lock();
-                if !rounds.again || rounds.waiting.is_empty() {
+                if ended.is_err() {
+                    // A bug in one round must not leave the rounds marked running for good.
+                    warn!(
+                        "A round of the shim's checks stopped on an error; the held hearts wait for the next one"
+                    );
+                    rounds.running = false;
+                    rounds.again = false;
+                    break;
+                }
+                if !rounds.again || !samples.waits(&rounds) {
                     rounds.running = false;
                     rounds.again = false;
                     break;
@@ -1322,6 +1880,8 @@ impl HeardSamples {
     /// A play's stream from the shim succeeded: a hint that YouTube answers, which starts a round
     /// once per round.
     pub fn stream_ok(self: &Arc<Self>) {
+        // YouTube answered a play: a busy imitation may run again.
+        self.youtube_answers();
         let first = {
             let mut rounds = self.rounds.lock();
             if rounds.waiting.is_empty() {
@@ -1360,46 +1920,127 @@ impl HeardSamples {
     }
 
     /// One round: a proof that the shim works, then the held videos one at a time, oldest
-    /// first, stopping at the first busy answer.
+    /// first, stopping at the first busy answer. A round with only busy imitations waiting runs
+    /// its probe too, which wakes them. A probe that proved nothing says why on every row that
+    /// waits on the shim (a busy answer among the probes wins, else the last failure); a proof
+    /// takes those words back. A busy answer counts the wait once per counting window and stops
+    /// the round; an answer that fails in another way while the shim still proves itself counts
+    /// the wait too and goes on, so one failing video never starves the waits behind it; a shim
+    /// that cannot be reached ends the round with nothing counted; a wait with no video resumes
+    /// (the oldest one only) once the shim is proven.
     async fn round(self: &Arc<Self>) {
-        let held: HashSet<String> = {
-            let mut rounds = self.rounds.lock();
-            rounds.stream_seen = false;
-            rounds.waiting.iter().map(|w| w.video.clone()).collect()
-        };
-        if held.is_empty() {
-            return;
-        }
-        let mut proven = false;
-        for video in self.probe_videos(&held) {
-            if matches!(self.youtube.facts_fresh(&video).await, Lookup::Found(_)) {
-                proven = true;
-                break;
+        #[cfg(test)]
+        {
+            let panics = std::mem::take(&mut self.rounds.lock().panic_next);
+            if panics {
+                panic!("a round made to panic by a test");
             }
         }
-        if !proven {
-            debug!("The shim's round found no proof that it works; the held hearts wait");
+        // A wait whose hold no longer lists its person (the hold ended or they left it) is dropped,
+        // and so is what was counted for one.
+        let held = |hold_key: &str, user: &str| {
+            self.holds.get(hold_key).is_some_and(|record| {
+                record
+                    .holders
+                    .iter()
+                    .any(|h| h.user.trim().eq_ignore_ascii_case(user))
+            })
+        };
+        let (queued_now, counted): (Vec<ShimWait>, Vec<(String, String)>) = {
+            let rounds = self.rounds.lock();
+            (
+                rounds.waiting.iter().cloned().collect(),
+                rounds.no_video_rounds.keys().cloned().collect(),
+            )
+        };
+        for wait in queued_now {
+            if !held(&wait.hold_key, &wait.user) {
+                self.leave_queue(&wait);
+            }
+        }
+        for place in counted {
+            if !held(&place.0, &place.1) {
+                self.rounds.lock().no_video_rounds.remove(&place);
+            }
+        }
+        let (held, queued) = {
+            let mut rounds = self.rounds.lock();
+            rounds.stream_seen = false;
+            (
+                rounds
+                    .waiting
+                    .iter()
+                    .filter_map(|w| w.video.clone())
+                    .collect::<HashSet<String>>(),
+                !rounds.waiting.is_empty(),
+            )
+        };
+        if !queued && self.wake.listed().is_empty() {
             return;
         }
+        let mut failure: Option<ProbeFailure> = None;
+        let mut proven_by: Option<String> = None;
+        for video in self.probe_videos(&held) {
+            match self.youtube.facts_fresh(&video).await {
+                Lookup::Found(_) => {
+                    proven_by = Some(video);
+                    break;
+                }
+                Lookup::Failed(failed) => {
+                    if let Some(now) = ProbeFailure::of(failed) {
+                        failure = Some(match failure {
+                            Some(ProbeFailure::Busy) => ProbeFailure::Busy,
+                            _ => now,
+                        });
+                    }
+                }
+                Lookup::None => {}
+            }
+        }
+        let Some(probe) = proven_by else {
+            debug!("The shim's round found no proof that it works; the held hearts wait");
+            if let Some(failure) = failure {
+                self.say_failure(failure);
+            }
+            return;
+        };
         let order: Vec<ShimWait> = {
             let mut rounds = self.rounds.lock();
             rounds.epoch += 1;
             rounds.waiting.iter().cloned().collect()
         };
+        // The probe proved YouTube answers: a busy imitation may run again, and the rows that said
+        // the shim did not answer say so no more.
+        self.youtube_answers();
+        self.say_rows(None);
+        let mut no_video_resumed = false;
         for wait in order {
             if !self.rounds.lock().waiting.contains(&wait) {
                 continue;
             }
-            match self.youtube.facts_fresh(&wait.video).await {
+            let Some(video) = wait.video.clone() else {
+                // A wait that knows no video resumes once the shim is proven, one at a time: the
+                // end of its run moves the next ([`Self::no_video_run_ended`]).
+                if !no_video_resumed {
+                    no_video_resumed = true;
+                    self.leave_queue(&wait);
+                    self.rounds.lock().no_video_running.insert(wait.hold_key.clone());
+                    self.set_tries(&wait, |tries| *tries = Default::default());
+                    info!("The shim works; {} waits on no video and resumes", wait.hold_key);
+                    self.resume(&wait.hold_key);
+                }
+                continue;
+            };
+            match self.youtube.facts_fresh(&video).await {
                 Lookup::Found(_) => {
                     self.leave_queue(&wait);
-                    self.rounds.lock().first_gone.remove(&wait.video);
+                    self.rounds.lock().first_gone.remove(&video);
                     self.set_tries(&wait, |tries| *tries = Default::default());
-                    info!("The shim answered for {}; {} resumes", wait.video, wait.hold_key);
+                    info!("The shim answered for {video}; {} resumes", wait.hold_key);
                     self.resume(&wait.hold_key);
                 }
                 Lookup::Failed(Failure::Busy) => {
-                    let busy = self.set_tries(&wait, |tries| tries.busy_rounds += 1);
+                    let busy = self.count_round(&wait);
                     {
                         let mut rounds = self.rounds.lock();
                         rounds.waiting.retain(|w| w != &wait);
@@ -1413,15 +2054,33 @@ impl HeardSamples {
                     break;
                 }
                 Lookup::Failed(Failure::Gone | Failure::Refused) => {
-                    if self.gone_answer(&wait.video) {
+                    if self.gone_answer(&video) {
                         self.leave_queue(&wait);
-                        info!("{} is gone; {} resumes without it", wait.video, wait.hold_key);
+                        info!("{video} is gone; {} resumes without it", wait.hold_key);
+                        self.hand_on_gone(&wait);
                         self.resume(&wait.hold_key);
                     } else {
                         self.set_tries(&wait, |tries| tries.gone_once = true);
                     }
                 }
-                Lookup::Failed(_) | Lookup::None => {
+                Lookup::Failed(Failure::Other) => {
+                    // This video fails while the shim works: it goes to the back and counts, and
+                    // the waits behind it are asked as before.
+                    {
+                        let mut rounds = self.rounds.lock();
+                        rounds.waiting.retain(|w| w != &wait);
+                        rounds.waiting.push_back(wait.clone());
+                    }
+                    if !self.prove_with(&probe).await {
+                        debug!("The shim stopped answering during a round; the rest wait");
+                        break;
+                    }
+                    if self.count_round(&wait) >= STUCK_ROUNDS {
+                        self.leave_queue(&wait);
+                        self.stuck(&wait);
+                    }
+                }
+                Lookup::Failed(Failure::Unreachable) | Lookup::None => {
                     debug!("The shim stopped answering during a round; the rest wait");
                     break;
                 }
@@ -1437,6 +2096,18 @@ impl HeardSamples {
         let resume = self.resume.lock().clone();
         if let Some(resume) = resume {
             resume(hold_key);
+        }
+    }
+
+    /// Tells whoever listens of a video the rounds found gone, with the song of the hold that
+    /// waited on it.
+    fn hand_on_gone(&self, wait: &ShimWait) {
+        let (Some(record), Some(video)) = (self.holds.get(&wait.hold_key), wait.video.as_deref()) else {
+            return;
+        };
+        let gone = self.gone.lock().clone();
+        if let Some(gone) = gone {
+            gone(&record.external_id, video);
         }
     }
 
@@ -1458,8 +2129,12 @@ impl HeardSamples {
         busy
     }
 
-    /// A heard video that stayed busy for [`STUCK_ROUNDS`] rounds with a working shim: its fetch
-    /// attempt ends and the person's heart waits for a new play, keeping any copy it holds.
+    /// A heard video that stayed busy (or failing) for [`STUCK_ROUNDS`] counted rounds with a
+    /// working shim: for a hold that waits on the shim, its fetch attempt ends and the person's
+    /// heart waits for a new play, keeping any copy it holds. A hold that waits for anything
+    /// else (the album recheck queues a held track under its own wait) keeps its record and its
+    /// files: its count is reset, it leaves the queue, and its row says the stuck line with its
+    /// own Keep anyway flag.
     fn stuck(&self, wait: &ShimWait) {
         let Some(record) = self.holds.get(&wait.hold_key) else {
             return;
@@ -1475,8 +2150,34 @@ impl HeardSamples {
         holder.shim_tries = Default::default();
         info!(
             "{} answered busy in {STUCK_ROUNDS} rounds; {} waits for a new play",
-            wait.video, wait.hold_key
+            wait.video.as_deref().unwrap_or("its video"),
+            wait.hold_key
         );
+        let line = if holder.heard.as_ref().is_some_and(|heard| heard.server_made) {
+            STUCK_LINE_BY_OCTO
+        } else {
+            STUCK_LINE
+        };
+        if record.waiting_for != Some(WaitingFor::Shim) {
+            self.holds.update(&wait.hold_key, |kept| {
+                if let Some(known) = kept
+                    .holders
+                    .iter_mut()
+                    .find(|h| h.user.trim().eq_ignore_ascii_case(&wait.user))
+                {
+                    known.shim_tries = Default::default();
+                }
+            });
+            let shown = HeldAcquisition {
+                line: Some(line.to_string()),
+                ..record
+            };
+            let row = self.row.lock().clone();
+            if let Some(row) = row {
+                row(&shown);
+            }
+            return;
+        }
         // A keep they asked for goes with them, so the new play keeps what it hears.
         let user = holder.user.trim().to_string();
         let asked = record
@@ -1496,14 +2197,14 @@ impl HeardSamples {
             holders: vec![holder],
             held_files,
             keep_requested: Vec::new(),
-            line: Some(STUCK_LINE.to_string()),
+            line: Some(line.to_string()),
             ..record
         });
         self.holds.release_holder(&wait.hold_key, &wait.user);
         let moved = self
             .holds
             .update(&moved.key(), |r| {
-                r.line = Some(STUCK_LINE.to_string());
+                r.line = Some(line.to_string());
                 if asked
                     && !r
                         .keep_requested

@@ -18,12 +18,23 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
+use super::last_fm_key::LastFmKey;
 use super::last_fm_radio_recommendation_service::LastFmRadioRecommendationService;
 use super::last_fm_radio_refresh_queue::{LastFmRadioRefreshJob, LastFmRadioRefreshQueue};
 use super::last_fm_radio_state_store::LastFmRadioStateStore;
 use super::last_fm_radio_warmup_service::LastFmRadioWarmupService;
 
 const STALE_SCAN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The Last.fm methods a station build asks.
+const STATION_METHODS: [&str; 6] = [
+    "track.getsimilar",
+    "artist.getsimilar",
+    "artist.gettoptracks",
+    "artist.gettoptags",
+    "track.gettoptags",
+    "tag.gettoptracks",
+];
 
 /// Why a refresh that made no station at all failed.
 const NOTHING_MADE: &str = "Provider returned no usable replacement stations";
@@ -60,6 +71,9 @@ pub struct LastFmRadioRefreshWorker {
     /// Settings changes, subscribed at construction.
     changes: watch::Receiver<Arc<AppSettings>>,
     clock: Clock,
+    /// What Last.fm takes: while it refuses the key, the stations a refresh carried over are not
+    /// tried again every 15 minutes, since every try keeps them as they are.
+    last_fm_key: Option<Arc<LastFmKey>>,
 }
 
 impl LastFmRadioRefreshWorker {
@@ -82,7 +96,27 @@ impl LastFmRadioRefreshWorker {
             watched: Mutex::new(watched),
             changes,
             clock: Clock::system(),
+            last_fm_key: None,
         }
+    }
+
+    /// Reads what Last.fm takes from the shared record.
+    pub fn with_last_fm_key(mut self, key: Arc<LastFmKey>) -> Self {
+        self.last_fm_key = Some(key);
+        self
+    }
+
+    /// Last.fm refuses the key set now for a method a station build asks (a refusal of another
+    /// method, say a cover lookup's, leaves the retries as they were).
+    fn last_fm_refused(&self) -> bool {
+        self.last_fm_key
+            .as_ref()
+            .is_some_and(|key| key.is_set() && STATION_METHODS.iter().any(|method| !key.usable(method)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_fm_key_for_tests(&self) -> Option<&Arc<LastFmKey>> {
+        self.last_fm_key.as_ref()
     }
 
     /// The worker on another clock, for tests.
@@ -206,7 +240,7 @@ impl LastFmRadioRefreshWorker {
             if should_schedule_periodic_refresh(&user, &settings.last_fm, now) {
                 self.queue.enqueue(&username, None);
                 queued += 1;
-            } else if should_retry_carried(&user, &settings.last_fm, now) {
+            } else if should_retry_carried(&user, &settings.last_fm, now) && !self.last_fm_refused() {
                 self.queue.enqueue_carried(&username);
                 queued += 1;
             }
@@ -290,9 +324,15 @@ impl LastFmRadioRefreshWorker {
         }
         // A build that made nothing because its lookups got no answer is a failure. The stations
         // it kept are saved all the same, so the ones switched off or no longer wanted go and
-        // the kept ones are tried again soon; one that was asked for nothing leaves none.
+        // the kept ones are tried again soon; one that was asked for nothing leaves none. While
+        // Last.fm refuses the key, keeping them is the answer, not a failure: they are saved as a
+        // refresh, and tried again once Last.fm takes the key.
         let made = built.stations.len() - built.carried.len();
-        if made == 0 && built.unanswered && !self.state.get_user(&job.username).stations.is_empty() {
+        if made == 0
+            && built.unanswered
+            && !self.last_fm_refused()
+            && !self.state.get_user(&job.username).stations.is_empty()
+        {
             self.state
                 .replace_carried(&job.username, &built.stations, &built.carried);
             anyhow::bail!(NOTHING_MADE);
@@ -314,7 +354,9 @@ impl LastFmRadioRefreshWorker {
     ) -> anyhow::Result<bool> {
         // Asked again here: a refresh since the job was queued may have settled them.
         let before = self.state.get_user(&job.username);
-        if !should_retry_carried(&before, &self.settings.current().last_fm, self.clock.now()) {
+        if !should_retry_carried(&before, &self.settings.current().last_fm, self.clock.now())
+            || self.last_fm_refused()
+        {
             return Ok(false);
         }
         // A failure this retry does not settle keeps showing after it.

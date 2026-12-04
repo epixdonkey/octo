@@ -15,6 +15,7 @@ use indexmap::IndexMap;
 use octo_core::common::dotnet::{self, eq_ignore_case, escape_data_string};
 use octo_core::common::{LayoutValues, PathHelper, SongIdentity};
 use octo_core::fingerprint::heart_gate::{HeardRecord, HeardRecording, HeardSource};
+use octo_core::fingerprint::verification::marks_octo_plays;
 use octo_core::json::{self, datetime};
 use octo_core::models::domain::Song;
 use octo_core::models::subsonic::ScanStatus;
@@ -110,6 +111,11 @@ pub struct KeptHeart {
     pub print: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seconds: Option<i32>,
+    /// The heard record is Octo's own imitation of a play, not a listen. Written only when true;
+    /// an older build that drops it keeps the mapping's mark ("as Octo plays it"), which says the
+    /// same.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub server_made: bool,
 }
 
 impl KeptHeart {
@@ -156,10 +162,21 @@ impl LocalSongMapping {
     /// never the same song as another file by its name alone.
     pub fn kept_unproven(&self) -> bool {
         self.heart.as_ref().is_some_and(|heart| heart.as_heard)
-            || self
-                .proof_mark
-                .as_deref()
-                .is_some_and(|mark| mark.starts_with("as heard") || mark.starts_with("kept by you"))
+            || self.proof_mark.as_deref().is_some_and(|mark| {
+                mark.starts_with("as heard") || mark.starts_with("kept by you") || marks_octo_plays(mark)
+            })
+    }
+
+    /// Settles whether the kept heart's record is Octo's own: the heart's own field says so, or the
+    /// mapping's mark does. The heart's heard record then says the same.
+    pub fn read_provenance(&mut self) {
+        let marked = self.proof_mark.as_deref().is_some_and(marks_octo_plays);
+        if let Some(heart) = self.heart.as_mut() {
+            heart.server_made |= marked;
+            if let Some(heard) = heart.heard.as_mut() {
+                heard.server_made = heart.server_made;
+            }
+        }
     }
 
     fn is_song(&self, provider: &str, external_id: &str) -> bool {
@@ -228,9 +245,15 @@ pub struct LocalLibraryService {
     settings: Arc<SettingsStore>,
     id_registry: Arc<ExternalIdRegistry>,
     nav_identity: NavidromeIdentityService,
-    /// The mappings, loaded once and then cached. The file is small and its reads and writes
-    /// are blocking `std::fs` held under this lock, so no two of them interleave.
-    mappings: Mutex<Option<DotnetDictionary<LocalSongMapping>>>,
+    /// The mappings and their by-song index, loaded once and then cached. The file is small and
+    /// its reads and writes are blocking `std::fs` held under this lock, so no two of them
+    /// interleave.
+    mappings: Mutex<Option<Mapped>>,
+    /// Told with the local paths a mapping write touched, after the mappings' lock is let go.
+    mapping_paths: std::sync::OnceLock<Arc<dyn Fn(&[String]) + Send + Sync>>,
+    /// Mapped files already found gone from the disk, so each is stamped and told once; a
+    /// mapping write that sets the path again forgets it. Taken with no other lock held.
+    missing_seen: Mutex<std::collections::HashSet<String>>,
     /// Debounce to avoid triggering too many scans
     last_scan_trigger: Mutex<Option<DateTime<Utc>>>,
     /// Octo's own triggers, held back while the library tidy moves files.
@@ -245,6 +268,108 @@ pub struct LocalLibraryService {
     /// How many times the mappings file was written (tests count them).
     #[cfg(test)]
     saves: std::sync::atomic::AtomicUsize,
+}
+
+/// The mappings and, by `provider:id`, the keys of each song's mappings, kept together.
+#[derive(Default)]
+struct Mapped {
+    all: DotnetDictionary<LocalSongMapping>,
+    by_song: HashMap<String, Vec<String>>,
+}
+
+impl Mapped {
+    fn of(all: DotnetDictionary<LocalSongMapping>) -> Self {
+        let mut mapped = Mapped {
+            all,
+            by_song: HashMap::new(),
+        };
+        mapped.reindex();
+        mapped
+    }
+
+    /// Builds the index again; answers the external ids whose mappings changed.
+    fn reindex(&mut self) -> Vec<String> {
+        let mut by_song: HashMap<String, Vec<String>> = HashMap::new();
+        for (key, mapping) in self.all.iter() {
+            by_song
+                .entry(format!("{}:{}", mapping.external_provider, mapping.external_id))
+                .or_default()
+                .push(key.clone());
+        }
+        let mut changed: Vec<String> = Vec::new();
+        for (song, keys) in by_song.iter() {
+            if self.by_song.get(song) != Some(keys) {
+                changed.push(song.clone());
+            }
+        }
+        for song in self.by_song.keys() {
+            if !by_song.contains_key(song) {
+                changed.push(song.clone());
+            }
+        }
+        self.by_song = by_song;
+        changed
+            .into_iter()
+            .filter_map(|song| song.split_once(':').map(|(_, id)| id.to_string()))
+            .collect()
+    }
+}
+
+/// The kept file a play of an outside song would take for one listener, as the mappings know it:
+/// its path, its length and size when known, its suffix, and its id in the library once scanned.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeptFile {
+    pub path: String,
+    /// The length the file's own print covers, as its heart kept it.
+    pub seconds: Option<i32>,
+    /// The file's extension, lower case.
+    pub suffix: String,
+    /// Its size in bytes, read only when the disk is looked at.
+    pub size: Option<u64>,
+    pub library_id: Option<String>,
+}
+
+impl KeptFile {
+    fn of(mapping: &LocalSongMapping, check_disk: bool) -> KeptFile {
+        KeptFile {
+            path: mapping.local_path.clone(),
+            seconds: mapping
+                .heart
+                .as_ref()
+                .and_then(|heart| heart.seconds)
+                .filter(|s| *s > 0),
+            suffix: Path::new(&mapping.local_path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase(),
+            size: check_disk
+                .then(|| std::fs::metadata(&mapping.local_path).ok().map(|meta| meta.len()))
+                .flatten(),
+            library_id: mapping.local_subsonic_id.clone(),
+        }
+    }
+}
+
+/// Of one song's versions, newest first, the one a listener's play takes: their own (a heart kept
+/// for them, or the very audio they heard), else one kept for nobody, else the newest.
+fn pick_version<'a>(
+    versions: &'a [LocalSongMapping],
+    user: Option<&str>,
+    heard: Option<&str>,
+) -> Option<&'a LocalSongMapping> {
+    let theirs = user.and_then(|user| {
+        versions.iter().find(|mapping| {
+            mapping.heart.as_ref().is_some_and(|heart| {
+                heart.is_for(user)
+                    || (heard.is_some()
+                        && heart.heard.as_ref().map(|h| heard_identity(&h.source)).as_deref() == heard)
+            })
+        })
+    });
+    theirs
+        .or_else(|| versions.iter().find(|mapping| mapping.heart.is_none()))
+        .or_else(|| versions.first())
 }
 
 /// One library's scans.
@@ -283,6 +408,8 @@ impl LocalLibraryService {
             id_registry,
             nav_identity,
             mappings: Mutex::new(None),
+            mapping_paths: std::sync::OnceLock::new(),
+            missing_seen: Mutex::new(std::collections::HashSet::new()),
             last_scan_trigger: Mutex::new(None),
             scan_hold: ScanHold::new(),
             admin,
@@ -345,15 +472,60 @@ impl LocalLibraryService {
         &self.download_directory
     }
 
+    /// How many gone files are remembered; past it the marks start over.
+    const MISSING_SEEN_MAX: usize = 4096;
+
+    /// Tells the mapping-paths hook the local paths a mapping write touched, which are no longer
+    /// marked gone. Called with no lock held.
+    fn tell_mapping_paths(&self, paths: &[String]) {
+        {
+            let mut seen = self.missing_seen.lock();
+            for path in paths {
+                seen.remove(path);
+            }
+        }
+        self.hook_paths(paths);
+    }
+
+    /// The song `external_id`'s mapped files `missing` were found gone: those not found gone
+    /// before stamp the song and are told to the hook, once each. Called with no lock held.
+    fn found_missing(&self, external_id: &str, missing: &[String]) {
+        let new: Vec<String> = {
+            let mut seen = self.missing_seen.lock();
+            if seen.len() > Self::MISSING_SEEN_MAX {
+                seen.clear();
+            }
+            missing
+                .iter()
+                .filter(|path| seen.insert((*path).clone()))
+                .cloned()
+                .collect()
+        };
+        if new.is_empty() {
+            return;
+        }
+        // A mapped file is gone from the disk: what rows serve of the song changed.
+        self.id_registry.stamp_ids(&[external_id.to_string()]);
+        self.hook_paths(&new);
+    }
+
+    /// Tells the mapping-paths hook, when there is one, these paths.
+    fn hook_paths(&self, paths: &[String]) {
+        let paths: Vec<String> = paths.iter().filter(|path| !path.is_empty()).cloned().collect();
+        if paths.is_empty() {
+            return;
+        }
+        if let Some(hook) = self.mapping_paths.get() {
+            hook(&paths);
+        }
+    }
+
     /// The mappings, loaded on first use and cached from then on. Called with the lock held.
     /// `Err` when the file could not be read (it is tried again next time); a file that does
     /// not parse is moved aside and the service starts empty.
-    fn loaded<'a>(
-        &self,
-        cached: &'a mut Option<DotnetDictionary<LocalSongMapping>>,
-    ) -> anyhow::Result<&'a mut DotnetDictionary<LocalSongMapping>> {
+    fn loaded<'a>(&self, cached: &'a mut Option<Mapped>) -> anyhow::Result<&'a mut Mapped> {
         if cached.is_none() {
-            *cached = Some(self.read_file()?);
+            *cached = Some(Mapped::of(self.read_file()?));
         }
         Ok(cached.as_mut().expect("loaded just above"))
     }
@@ -365,7 +537,8 @@ impl LocalLibraryService {
         };
         match serde_json::from_str::<Option<IndexMap<String, LocalSongMapping>>>(&text) {
             Ok(entries) => {
-                for (key, mapping) in entries.unwrap_or_default() {
+                for (key, mut mapping) in entries.unwrap_or_default() {
+                    mapping.read_provenance();
                     map.set(key, mapping);
                 }
             }
@@ -404,7 +577,7 @@ impl LocalLibraryService {
     fn read<T>(&self, answer: impl FnOnce(&DotnetDictionary<LocalSongMapping>) -> T) -> Option<T> {
         let mut cached = self.mappings.lock();
         match self.loaded(&mut cached) {
-            Ok(map) => Some(answer(map)),
+            Ok(mapped) => Some(answer(&mapped.all)),
             Err(e) => {
                 error!("Could not read {}: {e}", self.mapping_file_path.display());
                 None
@@ -499,7 +672,7 @@ fn corrupt_path(path: &Path, now: DateTime<Utc>) -> PathBuf {
 }
 
 /// The full path of `path`, or the path itself when it is empty.
-fn full_path_or_self(path: &str) -> String {
+pub(crate) fn full_path_or_self(path: &str) -> String {
     if path.is_empty() {
         return path.to_string();
     }
@@ -540,10 +713,16 @@ impl ILocalLibraryService for LocalLibraryService {
                 .collect()
         })?;
         versions.sort_by_key(|mapping| std::cmp::Reverse(mapping.downloaded_at));
+        let missing: Vec<String> = versions
+            .iter()
+            .map(|mapping| mapping.local_path.clone())
+            .filter(|path| !file_exists(path))
+            .collect();
         let versions: Vec<LocalSongMapping> = versions
             .into_iter()
-            .filter(|mapping| file_exists(&mapping.local_path))
+            .filter(|mapping| !missing.contains(&mapping.local_path))
             .collect();
+        self.found_missing(external_id, &missing);
         let Some(user) = user else {
             return versions.first().map(|mapping| mapping.local_path.clone());
         };
@@ -595,7 +774,8 @@ impl ILocalLibraryService for LocalLibraryService {
         let version = mapping.version();
         let at = full_path_or_self(local_path);
         let mut cached = self.mappings.lock();
-        let mappings = self.loaded(&mut cached)?;
+        let mapped = self.loaded(&mut cached)?;
+        let mappings = &mut mapped.all;
         // This version of the song, under any key it was saved by before, and whatever mapping
         // of the song pointed at the very file this one replaced, give way to the new mapping.
         // Other versions of the song stay beside it.
@@ -609,11 +789,24 @@ impl ILocalLibraryService for LocalLibraryService {
             })
             .map(|(known, _)| known.clone())
             .collect();
+        // The files whose mapping this write removes or sets.
+        let mut paths: Vec<String> = stale
+            .iter()
+            .filter_map(|known| mappings.get(known).map(|old| old.local_path.clone()))
+            .collect();
+        paths.push(mapping.local_path.clone());
         for known in &stale {
             mappings.remove(known);
         }
         mappings.set(key, mapping);
-        self.save(mappings)
+        let changed = mapped.reindex();
+        // Stamped whether or not the file could be written: the mappings in memory changed.
+        let saved = self.save(&mapped.all);
+        drop(cached);
+        self.id_registry.stamp_ids(&changed);
+        self.tell_mapping_paths(&paths);
+        saved?;
+        Ok(())
     }
 
     async fn get_local_id_for_external_song(
@@ -735,7 +928,8 @@ impl ILocalLibraryService for LocalLibraryService {
             return Ok(Vec::new());
         }
         let mut cached = self.mappings.lock();
-        let mappings = self.loaded(&mut cached)?;
+        let mapped = self.loaded(&mut cached)?;
+        let mappings = &mut mapped.all;
         // By the whole path, so "Artist/Album/Song.flac" and "Artist/./Album/Song.flac" are one
         // file.
         let wanted = full_path_or_self(local_path);
@@ -750,7 +944,17 @@ impl ILocalLibraryService for LocalLibraryService {
         for (key, _) in &stale {
             mappings.remove(key);
         }
-        self.save(mappings)?;
+        let changed = mapped.reindex();
+        // Stamped whether or not the file could be written: the mappings in memory changed.
+        let saved = self.save(&mapped.all);
+        drop(cached);
+        self.id_registry.stamp_ids(&changed);
+        let paths: Vec<String> = stale
+            .iter()
+            .map(|(_, mapping)| mapping.local_path.clone())
+            .collect();
+        self.tell_mapping_paths(&paths);
+        saved?;
         Ok(stale.into_iter().map(|(_, mapping)| mapping).collect())
     }
 
@@ -759,11 +963,17 @@ impl ILocalLibraryService for LocalLibraryService {
             return Ok(false);
         }
         let mut cached = self.mappings.lock();
-        let mappings = self.loaded(&mut cached)?;
-        if mappings.remove(key).is_none() {
+        let mapped = self.loaded(&mut cached)?;
+        let Some(removed) = mapped.all.remove(key) else {
             return Ok(false);
-        }
-        self.save(mappings)?;
+        };
+        let changed = mapped.reindex();
+        // Stamped whether or not the file could be written: the mappings in memory changed.
+        let saved = self.save(&mapped.all);
+        drop(cached);
+        self.id_registry.stamp_ids(&changed);
+        self.tell_mapping_paths(&[removed.local_path]);
+        saved?;
         Ok(true)
     }
 
@@ -772,7 +982,8 @@ impl ILocalLibraryService for LocalLibraryService {
             return Ok(());
         }
         let mut cached = self.mappings.lock();
-        let current = self.loaded(&mut cached)?;
+        let mapped = self.loaded(&mut cached)?;
+        let current = &mut mapped.all;
         let mut added = 0;
         for mapping in mappings {
             if mapping.external_provider.is_empty() || mapping.external_id.is_empty() {
@@ -794,7 +1005,14 @@ impl ILocalLibraryService for LocalLibraryService {
             added += 1;
         }
         if added > 0 {
-            self.save(current)?;
+            let changed = mapped.reindex();
+            // Stamped whether or not the file could be written: the mappings in memory changed.
+            let saved = self.save(&mapped.all);
+            drop(cached);
+            self.id_registry.stamp_ids(&changed);
+            // Every restored mapping points at the one restored file.
+            self.tell_mapping_paths(&[local_path.to_string()]);
+            saved?;
         }
         Ok(())
     }
@@ -821,18 +1039,38 @@ impl ILocalLibraryService for LocalLibraryService {
             return Ok(0);
         }
         let mut cached = self.mappings.lock();
-        let mappings = self.loaded(&mut cached)?;
+        let mapped = self.loaded(&mut cached)?;
+        let mappings = &mut mapped.all;
         let mut moved = 0;
-        for (old_path, new_path) in moves {
+        // Each moved mapping's old and new path; `moves` is read again once they are saved.
+        let mut paths: Vec<String> = Vec::new();
+        for (old_path, new_path) in &moves {
             for mapping in mappings.values_mut() {
                 if let Some(now) = PathHelper::moved_path(&mapping.local_path, old_path, new_path) {
-                    mapping.local_path = now;
+                    paths.push(std::mem::replace(&mut mapping.local_path, now.clone()));
+                    paths.push(now);
                     moved += 1;
                 }
             }
         }
         if moved > 0 {
-            self.save(mappings)?;
+            // A file that moved is the same song's file: its served file changed place.
+            let songs: Vec<String> = mapped
+                .all
+                .values()
+                .filter(|mapping| {
+                    moves
+                        .iter()
+                        .any(|(_, new_path)| mapping.local_path.starts_with(new_path.as_str()))
+                })
+                .map(|mapping| mapping.external_id.clone())
+                .collect();
+            mapped.reindex();
+            let saved = self.save(&mapped.all);
+            drop(cached);
+            self.id_registry.stamp_ids(&songs);
+            self.tell_mapping_paths(&paths);
+            saved?;
         }
         Ok(moved)
     }
@@ -935,6 +1173,61 @@ impl ILocalLibraryService for LocalLibraryService {
             debug!(error = %e, "Could not ask the Subsonic server who it is");
             None
         })
+    }
+
+    fn kept_version(
+        &self,
+        user: Option<&str>,
+        external_provider: &str,
+        external_id: &str,
+        check_disk: bool,
+    ) -> Option<KeptFile> {
+        let user = user.map(str::trim).filter(|user| !user.is_empty());
+        // What the listener heard is read before the mappings' lock is taken.
+        let heard = user
+            .and_then(|user| self.id_registry.heard_by(external_id, user))
+            .map(|record| heard_identity(&record.source));
+        let song = format!("{external_provider}:{external_id}");
+        let mut versions: Vec<LocalSongMapping> = {
+            let mut cached = self.mappings.lock();
+            match self.loaded(&mut cached) {
+                Ok(mapped) => mapped
+                    .by_song
+                    .get(&song)
+                    .map(|keys| {
+                        keys.iter()
+                            .filter_map(|key| mapped.all.get(key))
+                            .filter(|mapping| !mapping.local_path.is_empty())
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                Err(e) => {
+                    error!("Could not read {}: {e}", self.mapping_file_path.display());
+                    Vec::new()
+                }
+            }
+        };
+        versions.sort_by_key(|mapping| std::cmp::Reverse(mapping.downloaded_at));
+        if check_disk {
+            let missing: Vec<String> = versions
+                .iter()
+                .map(|mapping| mapping.local_path.clone())
+                .filter(|path| !file_exists(path))
+                .collect();
+            versions.retain(|mapping| !missing.contains(&mapping.local_path));
+            self.found_missing(external_id, &missing);
+        }
+        pick_version(&versions, user, heard.as_deref()).map(|mapping| KeptFile::of(mapping, check_disk))
+    }
+
+    fn on_mapping_paths(&self, hook: Arc<dyn Fn(&[String]) + Send + Sync>) {
+        let _ = self.mapping_paths.set(hook);
+    }
+
+    #[cfg(test)]
+    fn has_mapping_paths(&self) -> bool {
+        self.mapping_paths.get().is_some()
     }
 }
 

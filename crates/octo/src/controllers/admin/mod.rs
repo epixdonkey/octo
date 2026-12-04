@@ -12,6 +12,7 @@
 //! from its few open endpoints. The endpoints that read files also need a Navidrome admin's own
 //! sign-in, never the recovery code ([`plumbing::BrowseUser`]).
 
+pub mod acoustid;
 pub mod activity;
 pub mod ambient;
 pub mod animated_art;
@@ -37,6 +38,7 @@ pub mod raw_config;
 pub mod request_binding;
 pub mod secrets;
 pub mod settings;
+pub mod song_versions;
 pub mod soulseek_sharing;
 pub mod spotiflac;
 pub mod system;
@@ -86,6 +88,14 @@ pub fn admin_controller_routes() -> RouteSet {
             delete(lastfm::reset_last_fm_radio),
         )
         // Discovery, the library chain, the browse sign-in and the files.
+        // The AcoustID account.
+        .route(
+            "/api/admin/acoustid/link",
+            get(acoustid::get_link).post(acoustid::connect),
+        )
+        .route("/api/admin/acoustid/link/cancel", post(acoustid::cancel))
+        .route("/api/admin/acoustid/link/disconnect", post(acoustid::disconnect))
+        .route("/api/admin/acoustid/link/clear", post(acoustid::clear))
         .route("/api/admin/discover-servers", get(system::discover_servers))
         .route("/api/admin/library-status", get(system::library_status))
         .route("/api/admin/browse/auth", post(browse::browse_auth))
@@ -146,8 +156,8 @@ pub fn routes() -> RouteSet {
 
 /// The library and job routes: the library actions, questions and checks, Recently removed,
 /// Library health, the Better quality page, genre normalization, the cover upgrade, the
-/// explicit marking, the lyrics tools, the update card, the download log and Find songs, the
-/// Sharing card, and Sounds alike and radio outcomes.
+/// explicit marking, the lyrics tools, the update card, the download log and Find songs, Try
+/// another version, the Sharing card, and Sounds alike and radio outcomes.
 pub fn library_and_job_routes() -> RouteSet {
     RouteSet::new()
         .merge(library_actions::routes())
@@ -162,6 +172,7 @@ pub fn library_and_job_routes() -> RouteSet {
         .merge(lyrics_admin::routes())
         .merge(update::routes())
         .merge(downloads::routes())
+        .merge(song_versions::routes())
         .merge(soulseek_sharing::routes())
         .merge(radio_admin::routes())
         .merge(prefetch::routes())
@@ -187,6 +198,10 @@ mod admin_contract_tests;
 #[cfg(test)]
 #[path = "health_tags_tests.rs"]
 mod health_tags_tests;
+
+#[cfg(test)]
+#[path = "health_split_tests.rs"]
+mod health_split_tests;
 
 #[cfg(test)]
 #[path = "library_action_allow_download_tests.rs"]

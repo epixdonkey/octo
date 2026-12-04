@@ -90,6 +90,9 @@ function signInGate() {
   return gatePromise;
 }
 
+// The Navidrome user this browser is signed in as; null with the recovery code, which is nobody's.
+let signedInAs = null;
+
 // Asked once at load: already signed in, sign-in switched off, or the sign-in screen first.
 async function ensureSignedIn() {
   let body = {};
@@ -508,6 +511,7 @@ async function refreshStatus() {
     renderLidarrFollows(data.services?.lidarr?.follows);
     renderDownloadChecks(data.downloads);
     renderAcoustIdKeyHelp(data.acoustIdBuiltInKey);
+    renderAcoustIdLink(data.acoustIdLink);
 
     // Update sidebar badge with bad count, if any. An optional service nobody set up reports
     // ok, so it never counts here.
@@ -563,22 +567,32 @@ document.querySelectorAll('[data-status-action]').forEach(button => {
   button.addEventListener('click', () => openTab(button.dataset.statusAction));
 });
 
-// What a blank AcoustID key means on this server: Octo's own key when this build carries one
-// (the published images do), else AcoustID off until a key is added. Unknown (an older server)
-// leaves the page's own words.
+// What a blank AcoustID application key means on this server: Octo's own when this build carries
+// one (the published images do), else AcoustID off until one is added, with the disclosure that
+// holds the field open. Unknown (an older server) leaves the page's own words.
 const ACOUSTID_KEY_HELP = {
-  builtIn: 'Left blank, Octo uses its own key; your own key takes its place. Type off to turn AcoustID off; the length check and its memory of rejected files still work.',
-  none: 'This server has no key of Octo\'s own, so AcoustID is off until you add one: a free key of your own turns it on. Type off to keep it off; the length check and its memory of rejected files still work.',
+  builtIn: 'Left blank, Octo uses its own application key; yours takes its place. Type off to turn AcoustID off; the length check and its memory of rejected files still work.',
+  none: 'This server was built without Octo\'s own application key, so AcoustID is off until you add one here. Type off to keep it off; the length check and its memory of rejected files still work.',
 };
 function renderAcoustIdKeyHelp(builtIn) {
   const help = document.getElementById('acoustid-key-help');
   if (!help || typeof builtIn !== 'boolean') return;
   help.textContent = builtIn ? ACOUSTID_KEY_HELP.builtIn : ACOUSTID_KEY_HELP.none;
+  if (!builtIn) openOwnAppOnce();
+}
+// Opens the application key's disclosure once per page: closed by the person, it stays closed
+// through every status refresh.
+function openOwnAppOnce() {
+  const disclosure = document.getElementById('acoustid-own-app');
+  if (!disclosure || disclosure.dataset.openedOnce === 'true') return;
+  disclosure.open = true;
+  disclosure.dataset.openedOnce = 'true';
 }
 
 // The downloads card: what Octo's checks of downloads by their sound cannot do right now, one
 // line each, from the status read. A line that names a setting (imported downloads going
-// unchecked) carries a switch that saves it on, as the Verify downloads card's switch does.
+// unchecked) carries a switch that saves it on, as the Verify downloads card's switch does; the
+// AcoustID account's line carries Connect, or, while a link waits, the page to approve it on.
 function renderDownloadChecks(lines) {
   const wrap = document.getElementById('download-checks');
   const list = document.getElementById('download-checks-list');
@@ -587,14 +601,35 @@ function renderDownloadChecks(lines) {
   const markup = shown.map(line => `<div class="set-row${line.warning ? ' is-warning' : ''}" data-check="${escapeHtml(line.id || '')}">
       <div class="set-info"><div class="set-info-t">${icon(line.warning ? 'i-warning-circle' : 'i-info')}<span>${escapeHtml(line.text)}</span></div></div>
       ${line.turnOn ? `<label class="switch"><input type="checkbox" data-turn-on="${escapeHtml(line.turnOn)}" aria-label="${escapeHtml(line.text)}" /><span class="sw-track"></span><span class="sw-thumb"></span></label>` : ''}
+      ${line.connect ? '<button type="button" class="btn btn-primary btn-sm" data-acoustid="connect">Connect AcoustID</button>' : ''}
+      ${line.url && !line.connect ? `<a class="btn btn-ghost btn-sm" href="${escapeHtml(line.url)}" target="_blank" rel="noopener">Open AcoustID</a>` : ''}
     </div>`).join('');
-  // Only when something changed, so a refresh does not undo a switch being turned.
+  // Only when something changed, so a refresh does not undo a switch being turned, and never
+  // during a press: a button replaced between the press and the release loses its click.
   if (list.dataset.rendered !== markup) {
+    if (checksPressing) {
+      checksOwed = lines;
+      return;
+    }
     list.innerHTML = markup;
     list.dataset.rendered = markup;
   }
   wrap.hidden = shown.length === 0;
 }
+let checksPressing = false;
+let checksOwed = null;
+function checksPressEnded() {
+  if (!checksPressing) return;
+  checksPressing = false;
+  if (!checksOwed) return;
+  const owed = checksOwed;
+  checksOwed = null;
+  setTimeout(() => renderDownloadChecks(owed), 0);
+}
+document.getElementById('download-checks-list')?.addEventListener('pointerdown', () => { checksPressing = true; });
+for (const ended of ['pointerup', 'pointercancel']) document.addEventListener?.(ended, checksPressEnded);
+// A button let go outside the window is only seen when the pointer is back with none held.
+document.addEventListener?.('pointermove', event => { if (event.buttons === 0) checksPressEnded(); });
 
 // The switch on a line: saves its setting on, then reads the status again, which drops the line.
 async function turnOnDownloadCheck(input) {
@@ -634,6 +669,230 @@ ready.then(refreshStatus);
 // No point probing every service while nobody is looking; catch up when the tab returns.
 setInterval(() => { if (!document.hidden) refreshStatus(); }, 30_000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshStatus(); });
+
+// ────────────────────────────────────────────────────────────────
+// AcoustID account (Soulseek, Verify downloads)
+// ────────────────────────────────────────────────────────────────
+// The account row draws the server's view of the link, one state at a time, with its buttons.
+// Connect opens a tab inside the click (a tab opened later is blocked) and points it at AcoustID's
+// page once Octo has the code; while the link waits the row is read every 3 s, and once connected
+// the tab is closed. Every button sits inside the settings form, so each is type="button".
+const ACOUSTID_SAVE_FAILED = 'Octo could not save this connection, so it ends when Octo restarts. Check that Octo can write to its config folder.';
+const ACOUSTID_CONNECT_WORDS = {
+  before: 'From January 1, 2027, AcoustID needs your free AcoustID account to keep checking downloads by their sound. Connect it once.',
+  after: 'AcoustID needs your free AcoustID account to check downloads by their sound. Connect it once.',
+};
+// Every state carries a dot (so its words never move sideways between states): ok with a key in
+// use, warn for something to do soon, bad for a refusal, pending while AcoustID's word is awaited,
+// off for nothing in use.
+function acoustIdRowParts(view) {
+  const connect = label => ({ action: 'connect', label, kind: 'primary' });
+  const quiet = (action, label) => ({ action, label, kind: 'ghost' });
+  const again = [connect('Connect again'), quiet('clear', 'Clear')];
+  switch (view.state) {
+    case 'idle':
+      return { dot: view.deadlinePassed ? 'warn' : 'off', text: view.deadlinePassed ? ACOUSTID_CONNECT_WORDS.after : ACOUSTID_CONNECT_WORDS.before, actions: [connect('Connect AcoustID')] };
+    case 'pending':
+      return {
+        dot: 'pending',
+        text: 'Open AcoustID and approve Octo, or go to acoustid.org/link on any device and enter',
+        code: view.code,
+        until: view.expiresUtc,
+        actions: [{ action: 'open', label: 'Open AcoustID', kind: 'primary', href: view.url }, quiet('copy', 'Copy code'), quiet('cancel', 'Cancel')],
+      };
+    case 'checking':
+      // The code stays, a step quieter, so the row does not collapse while the person comes back.
+      return { dot: 'pending', text: 'Waiting for AcoustID to confirm.', code: view.code, used: true, actions: [quiet('cancel', 'Cancel')] };
+    case 'connected':
+      return { dot: view.saved === false ? 'warn' : 'ok', text: 'Connected to your AcoustID account', actions: [quiet('disconnect', 'Disconnect')] };
+    case 'notTaking':
+      return { dot: 'warn', text: 'Connected, but AcoustID is not taking this connection yet. Octo tries again in a few minutes.', actions: [quiet('disconnect', 'Disconnect')] };
+    case 'pasted':
+      return { dot: 'ok', text: 'Using the user key you pasted.', actions: [] };
+    case 'pastedRefused':
+      return { dot: 'bad', text: 'AcoustID does not accept the user key you pasted.', actions: [connect('Connect AcoustID')] };
+    case 'declined':
+      return { dot: 'off', text: 'You declined on acoustid.org.', actions: again };
+    case 'expired':
+      return { dot: 'off', text: view.wasApproved ? 'AcoustID ended the connection after a year without use.' : 'The code ran out before it was used.', actions: again };
+    case 'revoked':
+    case 'unknown':
+      return { dot: 'bad', text: 'AcoustID no longer accepts this connection.', actions: again };
+    case 'otherApp':
+      return { dot: 'warn', text: 'This connection was made through a different application key than Octo uses now.', actions: [connect('Connect again')] };
+    case 'off':
+      return { dot: 'off', text: 'AcoustID is off because its application key says off. Clear it under Use your own AcoustID application to turn AcoustID on.', actions: [] };
+    case 'noAppKey':
+      return { dot: 'bad', text: 'This server was built without Octo\'s AcoustID application key. Add one under Use your own AcoustID application, then connect your account.', actions: [] };
+    case 'appKeyRefused':
+      return { dot: 'bad', text: 'AcoustID refused every application key Octo has.', actions: [] };
+    default:
+      return null;
+  }
+}
+function acoustIdUntil(utc) {
+  const at = new Date(utc);
+  return Number.isNaN(at.getTime()) ? '' : at.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+}
+function acoustIdMarkup(view) {
+  const parts = acoustIdRowParts(view);
+  if (!parts) return '';
+  const until = parts.code && !parts.used ? acoustIdUntil(parts.until) : '';
+  const button = part => part.href
+    ? `<a class="btn btn-${part.kind}" href="${escapeHtml(part.href)}" target="_blank" rel="noopener" data-acoustid="${part.action}">${escapeHtml(part.label)}</a>`
+    : `<button type="button" class="btn btn-${part.kind}" data-acoustid="${part.action}">${escapeHtml(part.label)}</button>`;
+  return `<div class="acoustid-state" data-state="${escapeHtml(view.state)}">
+      <p class="acoustid-words">${parts.dot ? `<span class="status-dot ${parts.dot}" aria-hidden="true"></span>` : ''}<span>${escapeHtml(parts.text)}</span></p>
+      ${parts.code ? `<p class="acoustid-code${parts.used ? ' is-used' : ''}">${escapeHtml(parts.code)}</p>${until ? `<p class="acoustid-until">The code works until ${escapeHtml(until)}.</p>` : ''}` : ''}
+      ${view.saved === false ? `<p class="field-error field-warn">${escapeHtml(ACOUSTID_SAVE_FAILED)}</p>` : ''}
+    </div>
+    ${parts.actions.length ? `<div class="acoustid-actions">${parts.actions.map(button).join('')}</div>` : ''}`;
+}
+
+let acoustIdView = null;
+let acoustIdTab = null;
+let acoustIdTimer = null;
+let acoustIdPressing = false;
+let acoustIdOwed = null;
+const ACOUSTID_WAITING = new Set(['pending', 'checking']);
+const ACOUSTID_ENDED = new Set(['declined', 'expired', 'revoked', 'unknown']);
+
+function acoustIdCloseTab() {
+  try { acoustIdTab?.close(); } catch { /* not ours to close any more */ }
+  acoustIdTab = null;
+}
+
+// Draws the account row from the server's view (the status read or the link route), and reads the
+// link every 3 s while it waits. Never during a press on one of its buttons.
+function renderAcoustIdLink(view) {
+  const holder = document.getElementById('acoustid-link');
+  if (!holder || !view || typeof view.state !== 'string') return;
+  const before = acoustIdView?.state;
+  acoustIdView = view;
+  if (ACOUSTID_WAITING.has(before) && view.state === 'connected') {
+    acoustIdCloseTab();
+    toast('Connected to your AcoustID account.', 'ok');
+    refreshStatus();
+  } else if (ACOUSTID_WAITING.has(before) && ACOUSTID_ENDED.has(view.state)) {
+    acoustIdCloseTab();
+  }
+  acoustIdWatch(view);
+  const markup = acoustIdMarkup(view);
+  if (holder.dataset.rendered !== markup) {
+    if (acoustIdPressing) {
+      acoustIdOwed = view;
+      return;
+    }
+    holder.innerHTML = markup;
+    holder.dataset.rendered = markup;
+  }
+  const refused = document.getElementById('acoustid-pasted-refused');
+  const pasted = document.querySelector('[name="Soulseek.AcoustIdUserApiKey"]');
+  if (refused) refused.hidden = !view.pastedRefused;
+  if (pasted) {
+    if (view.pastedRefused) pasted.setAttribute('aria-invalid', 'true');
+    else pasted.removeAttribute('aria-invalid');
+  }
+  const paste = document.getElementById('acoustid-paste');
+  if (paste && view.pastedRefused && paste.dataset.openedForRefusal !== 'true') {
+    paste.open = true;
+    paste.dataset.openedForRefusal = 'true';
+  } else if (paste && !view.pastedRefused) {
+    delete paste.dataset.openedForRefusal;
+  }
+  if (view.ownAppKeySet || view.state === 'off' || view.state === 'noAppKey') openOwnAppOnce();
+}
+
+function acoustIdWatch(view) {
+  const waiting = ACOUSTID_WAITING.has(view?.state);
+  if (waiting && !acoustIdTimer) {
+    acoustIdTimer = setInterval(loadAcoustIdLink, 3_000);
+  } else if (!waiting && acoustIdTimer) {
+    clearInterval(acoustIdTimer);
+    acoustIdTimer = null;
+  }
+}
+
+async function loadAcoustIdLink() {
+  try {
+    const r = await api('/api/admin/acoustid/link', { cache: 'no-store' });
+    if (r.ok) renderAcoustIdLink(await r.json());
+  } catch { /* read again on the next tick */ }
+}
+
+function acoustIdPressEnded() {
+  if (!acoustIdPressing) return;
+  acoustIdPressing = false;
+  if (!acoustIdOwed) return;
+  const owed = acoustIdOwed;
+  acoustIdOwed = null;
+  setTimeout(() => renderAcoustIdLink(owed), 0);
+}
+
+// Connect, Cancel, Disconnect (after a confirm) and Clear, from the account row or a downloads
+// line; Copy code copies the waiting code. Open AcoustID is a plain link.
+async function acoustIdAction(action, button) {
+  if (action === 'open') return;
+  if (action === 'copy') {
+    const code = acoustIdView?.code;
+    if (!code) return;
+    try { await navigator.clipboard.writeText(code); toast('Code copied.', 'ok'); }
+    catch { await askDialog({ title: 'Copy this code', message: 'Enter it at acoustid.org/link.', confirm: 'Done', cancel: null, input: { value: code, readOnly: true } }); }
+    return;
+  }
+  const device = acoustIdView?.device;
+  if (action === 'disconnect'
+      && !(await askConfirm('Disconnect AcoustID?', 'From January 1, 2027 Octo cannot check downloads by their sound without it.', 'Disconnect', true))) return;
+  // The tab has to open inside the click or the browser blocks it; AcoustID's page goes into it
+  // once Octo has the code.
+  let tab = null;
+  if (action === 'connect') {
+    tab = window.open('', 'acoustid-link');
+    try {
+      tab?.document.write('<title>AcoustID</title><p style="font:15px system-ui;padding:32px;color:#555">Opening AcoustID…</p>');
+    } catch { /* already showing AcoustID */ }
+  }
+  if (button) button.disabled = true;
+  try {
+    const path = action === 'connect' ? '/api/admin/acoustid/link' : `/api/admin/acoustid/link/${action}`;
+    const body = action === 'connect' ? { returnUrl: `${location.origin}/admin/#soulseek` } : {};
+    const r = await api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const view = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(view.error || `HTTP ${r.status}`);
+    if (action === 'connect') {
+      if (view.state === 'pending' && view.url && tab && !tab.closed) {
+        // AcoustID's page gets no hold on this one.
+        try { tab.opener = null; } catch { /* ignore */ }
+        tab.location.href = view.url;
+        acoustIdTab = tab;
+      } else {
+        try { tab?.close(); } catch { /* ignore */ }
+        if (view.state === 'pending' && !tab) toast('Your browser kept the AcoustID tab from opening. Use Open AcoustID.', 'error');
+      }
+    } else if (action === 'cancel') {
+      acoustIdCloseTab();
+    } else if (action === 'disconnect' && view.state === 'idle') {
+      toast(device ? `Disconnected. Also remove "${device}" at acoustid.org/my-keys.` : 'Disconnected. Also remove Octo at acoustid.org/my-keys.', 'ok');
+    }
+    renderAcoustIdLink(view);
+    await refreshStatus();
+  } catch (e) {
+    try { tab?.close(); } catch { /* ignore */ }
+    toast(e?.message || 'AcoustID did not answer. Try again in a moment.', 'error');
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+for (const id of ['acoustid-link', 'download-checks-list']) {
+  document.getElementById(id)?.addEventListener('click', event => {
+    const target = event.target.closest?.('[data-acoustid]');
+    if (target) acoustIdAction(target.dataset.acoustid, target.tagName === 'BUTTON' ? target : null);
+  });
+}
+document.getElementById('acoustid-link')?.addEventListener('pointerdown', () => { acoustIdPressing = true; });
+for (const ended of ['pointerup', 'pointercancel']) document.addEventListener?.(ended, acoustIdPressEnded);
+document.addEventListener?.('pointermove', event => { if (event.buttons === 0) acoustIdPressEnded(); });
 
 // Lidarr's card: each follow Octo cannot settle (a download of Octo's left Lidarr's queue while its
 // client lists nothing else, so nothing proves it gone) has its line and the admin's Put Lidarr
@@ -743,6 +1002,7 @@ async function loadSettings() {
   updateRadioPublicationSettings();
   updateDownloadOnPlaySettings();
   renderHeartSourceOrder(currentSettings?.Subsonic?.HeartDownloadSources);
+  updateYouTubeFormat();
   renderLyricsSources(currentSettings?.Metadata?.LyricsSources ?? '');
   renderRadioDiscovery(currentSettings?.LastFm?.DiscoveryStations);
   renderRejectedPeerCount();
@@ -787,6 +1047,7 @@ async function loadSettings() {
   syncSegments(false);
   renderLayoutRows();
   showLayoutCapsProblem(currentSettings?._meta?.LayoutCapsProblem);
+  renderTrustedProxies();
   loadLayoutPreview(true);
   if (currentSettings?.Lidarr?.BaseUrl && currentSettings?.Lidarr?.ApiKey) {
     loadLidarrOptions();
@@ -887,8 +1148,10 @@ function revertForm(form) {
     if (field) { try { draw(field.value); } catch { /* keeps what is drawn */ } }
   });
   form.querySelectorAll('.field-error').forEach(el => { el.hidden = true; });
+  if (form.id === 'trusted-proxies-form') renderTrustedProxies();
   syncPlaybackSourceControl();
   updateStreamSettings();
+  updateYouTubeFormat();
   updateRadioPublicationSettings();
   updateDownloadOnPlaySettings();
   syncGenreUnknownRow();
@@ -988,7 +1251,7 @@ document.addEventListener('keydown', event => {
     else if (pane?.dataset.pane === 'raw' && rawDirty) form = rawForm;
   }
   const submit = form?.querySelector('button[type="submit"]');
-  if (form && submit && !submit.disabled) form.requestSubmit(submit);
+  if (form && submit && !submit.disabled && !submit.closest('[hidden]')) form.requestSubmit(submit);
 });
 
 // What a save said, in the card's own bar: a tick and the time, or what went wrong.
@@ -1128,6 +1391,7 @@ document.querySelectorAll('form[data-section]').forEach(form => {
       renderOctoAddresses();
       renderRestartPending();
       renderSetupChecklist();
+      if (form.id === 'trusted-proxies-form') renderTrustedProxies();
       // The scrobbling card reads the running settings, which catch up with the file a moment later.
       if (form.dataset.section?.startsWith('lastfm')) setTimeout(loadLastFmScrobbling, 700);
       if (form.dataset.section === 'animated-art') setTimeout(loadAnimatedArt, 700);
@@ -1170,7 +1434,7 @@ document.querySelectorAll('form[data-section]').forEach(form => {
 // sources visible so disabling one never destroys the user's chosen order.
 const heartSourceMeta = {
   Soulseek: { title: 'Soulseek', detail: 'Lossless FLAC from slskd peers', mark: 'b-slskd' },
-  YouTube: { title: 'YouTube', detail: 'Lossy MP3 from the yt-dlp shim', mark: 'b-youtube' },
+  YouTube: { title: 'YouTube', detail: 'Lossy, in the YouTube format below', mark: 'b-youtube' },
   Lidarr: { title: 'Lidarr', detail: 'Album automation through your Lidarr server', mark: 'b-lidarr' },
 };
 let heartSourceSteps = [];
@@ -1220,7 +1484,8 @@ function renderHeartSourceOrder(steps = heartSourceSteps) {
         <span class="source-copy">
           <span class="source-title">${icon(meta.mark)}${meta.title}</span>
           <span class="source-detail">${step.Source === 'Soulseek' && currentSettings?.Spotiflac?.Enabled
-            ? `${meta.detail}, with Mornye` : meta.detail}</span>
+            ? `${meta.detail}, with Mornye`
+            : step.Source === 'YouTube' ? youTubeSourceDetail() : meta.detail}</span>
         </span>
         <span class="source-heart-controls" role="group" aria-label="${meta.title} heart types">
           <span class="source-heart-choice">
@@ -1249,6 +1514,40 @@ function renderHeartSourceOrder(steps = heartSourceSteps) {
   }).join('');
   syncHeartSourceInput();
 }
+
+// The YouTube format each download from YouTube lands as: its line under the choice, and the
+// YouTube source's line in Heart download priority.
+const youTubeFormats = {
+  Opus: {
+    source: 'Opus, kept as YouTube sends it',
+    help: 'YouTube’s best audio, kept exactly as YouTube sends it.',
+  },
+  M4a: {
+    source: 'M4A, kept as YouTube sends it',
+    help: 'YouTube’s AAC audio, kept exactly as YouTube sends it.',
+  },
+  Mp3: {
+    source: 'MP3, encoded again from YouTube',
+    help: 'Encoded again from YouTube’s audio, so a little worse.',
+  },
+};
+
+function youTubeFormat() {
+  return youTubeFormats[document.getElementById('f-yt-format')?.value] ?? youTubeFormats.Opus;
+}
+
+function youTubeSourceDetail() {
+  return youTubeFormat().source;
+}
+
+function updateYouTubeFormat() {
+  const help = document.getElementById('yt-format-help');
+  if (help) help.textContent = youTubeFormat().help;
+  const detail = document.querySelector('.source-priority-row[data-source="YouTube"] .source-detail');
+  if (detail) detail.textContent = youTubeSourceDetail();
+}
+
+document.getElementById('f-yt-format')?.addEventListener('change', updateYouTubeFormat);
 
 function updateStreamSettings() {
   const waitForLossless = document.getElementById('f-wait-for-lossless-on-play')?.checked;
@@ -2179,6 +2478,59 @@ function showLayoutCapsProblem(line) {
   if (!holder) return;
   holder.hidden = !line;
   holder.textContent = line || '';
+}
+
+// The Trusted proxies field (stored as Family:TrustedProxies, unchanged) and what Octo says
+// beside it, from the settings answer's TrustedProxies: the value in use, the parts Octo cannot
+// read (it skips them, and they mark the field), whether the environment is where it is set (then
+// the field is read-only and the card has no Save), and the line for a proxy Octo met and does not
+// trust.
+function renderTrustedProxies() {
+  const info = currentSettings?._meta?.TrustedProxies;
+  const input = document.getElementById('f-trusted-proxies');
+  if (!input || !info) return;
+  input.value = info.Value ?? '';
+  const fromEnvironment = info.FromEnvironment === true;
+  input.disabled = fromEnvironment;
+  const environment = document.getElementById('trusted-proxies-environment');
+  if (environment) environment.hidden = !fromEnvironment;
+  const bar = input.closest('form')?.querySelector('.form-actions');
+  if (bar) bar.hidden = fromEnvironment;
+  const rejected = Array.isArray(info.Rejected) ? info.Rejected : [];
+  if (rejected.length) input.setAttribute('aria-invalid', 'true'); else input.removeAttribute('aria-invalid');
+  const problem = document.getElementById('trusted-proxies-rejected');
+  if (problem) {
+    problem.hidden = rejected.length === 0;
+    problem.textContent = rejected.length
+      ? `Octo cannot read ${rejected.map(part => `"${part}"`).join(', ')}, so it ignores ${rejected.length === 1 ? 'it' : 'them'}. Write an address or a network such as 172.18.0.0/16.`
+      : '';
+  }
+  const fix = document.getElementById('trusted-proxies-fix');
+  if (fix) {
+    fix.hidden = !info.Fix;
+    showProxyFix(fix, info.Fix || '');
+  }
+}
+
+// The line quotes the value to set; the value goes on a line of its own, where it can be read and
+// copied whole, with the words before and after it above and below.
+function showProxyFix(holder, line) {
+  const [, before, value, after] = /^(.*?)\s*"(.*)"\s*(.*)$/s.exec(line) ?? [];
+  if (!value) {
+    holder.textContent = line;
+    return;
+  }
+  // After a value that ends the line only its full stop is left.
+  const ends = !/\w/.test(after);
+  holder.replaceChildren(ends ? `${before}:` : before, noticeValue(value), ...(ends ? [] : [after]));
+}
+
+// A value a notice asks for, whole on a line of its own.
+function noticeValue(value) {
+  const code = document.createElement('code');
+  code.className = 'notice-value';
+  code.textContent = value;
+  return code;
 }
 
 async function loadLayoutPreview(saved = false) {
@@ -3338,12 +3690,18 @@ function noticeScore(entry) {
   return parts.length ? ` (${parts.join('; ')})` : '';
 }
 
+// A question's person as the Who column shows it: Hidden where the server holds back who asked
+// for a download.
+function noticeWho(entry) {
+  return entry.nameHidden ? 'Hidden' : String(entry.username || '');
+}
+
 document.getElementById('notices-refresh')?.addEventListener('click', () =>
   showSessionTable(document.getElementById('notices-list'), '/api/admin/notices',
     ['Track', 'Why', 'Who', 'Answer'], entry => `
             <span class="key">${esc(entry.artist)} - ${esc(entry.title)}</span>
             <span class="value">${esc(noticeKinds[entry.kind] || entry.kind)}: ${esc(entry.reason)}${esc(noticeScore(entry))}${entry.origin === 'LibrarySweep' ? ' (from the library)' : ''}</span>
-            <span class="value">${esc(entry.username)}</span>
+            <span class="value">${esc(noticeWho(entry))}</span>
             <span class="value">${esc(noticeStates[entry.state] || entry.state)}${entry.submitted ? ', sent to AcoustID' : ''}</span>`,
     body => {
       const scan = body.duplicateScan;
@@ -3707,12 +4065,39 @@ setInterval(() => { if (document.visibilityState === 'visible') loadRadioOutcome
 const upgradeOutcomes = { Applied: 'upgraded', Failed: 'no better copy found', Rehearsed: 'dry run',
   Skipped: 'skipped', Unresolved: 'file not found', Nothing: 'nothing left to try' };
 
+// A setting the words ask for, such as NAME=value: capitals, digits and underscores, an equals sign
+// and its value, without the punctuation that ends the sentence.
+const NAMED_SETTING = /(^|\s)([A-Z][A-Z0-9_]+=[^\s"']*[^\s"'.,;:!?)])/;
+
+// What stopped the upgrade. A setting it asks for goes on a line of its own under the words, which
+// say "this" in its place, so it can be read and copied whole.
+function showUpgradeReason(holder, words) {
+  const found = NAMED_SETTING.exec(words);
+  if (!found) {
+    holder.textContent = words;
+    return;
+  }
+  const [whole, space, setting] = found;
+  const before = words.slice(0, found.index) + space;
+  const after = words.slice(found.index + whole.length);
+  const line = `${before}${/(^|[.!?]\s+)$/.test(before) ? 'This' : 'this'}${after}`;
+  holder.replaceChildren(`${line.replace(/[.\s]+$/, '')}:`, noticeValue(setting));
+}
+
+// The weekly upgrade's routine words go on its status line; what stopped it is the warning under
+// its row.
 async function loadQualityUpgrade() {
   const output = document.getElementById('quality-upgrade-status');
   if (!output) return;
+  const stopped = words => {
+    const warning = document.getElementById('quality-upgrade-reason');
+    if (!warning) return;
+    showUpgradeReason(warning, words || '');
+    warning.hidden = !words;
+  };
   try {
     const response = await api('/api/admin/quality-upgrade');
-    if (!response.ok) { output.textContent = ''; return; }
+    if (!response.ok) { output.textContent = ''; stopped(''); return; }
     const data = await response.json();
     const when = value => new Date(value).toLocaleString();
     const parts = [];
@@ -3721,7 +4106,8 @@ async function loadQualityUpgrade() {
       + (data.lastOutcome ? ` (${upgradeOutcomes[data.lastOutcome] || data.lastOutcome}).` : '.'));
     if (data.nextDueUtc) parts.push(`Next one due ${when(data.nextDueUtc)}.`);
     output.textContent = parts.join(' ');
-  } catch { output.textContent = ''; }
+    stopped(data.reason);
+  } catch { output.textContent = ''; stopped(''); }
 }
 
 document.getElementById('lidarr-test-connection')?.addEventListener('click', async (event) => {
@@ -4629,6 +5015,15 @@ if (rawForm) {
 // ────────────────────────────────────────────────────────────────
 const configTable = document.getElementById('config-table');
 
+// A setting's name or value as HTML that breaks only between its parts: after a colon, dot,
+// underscore or slash that stands between two other characters (so never after a leading slash or
+// inside "://"), and between the words of a camelCase part too long to sit on a line of its own.
+function configBreaks(text) {
+  return escapeHtml(text)
+    .replace(/(?<=[^\s:._/])([:._/])(?=[^\s:._/])/g, '$1<wbr>')
+    .replace(/[A-Za-z0-9]{20,}/g, part => part.replace(/([a-z])(?=[A-Z])/g, '$1<wbr>'));
+}
+
 async function loadConfigSources() {
   if (!configTable) return;
   try {
@@ -4644,8 +5039,8 @@ async function loadConfigSources() {
       const valueClass = row.IsSecret ? 'value secret' : (row.Value === '' ? 'value empty' : 'value');
       const valueText = row.Value === '' ? '(unset)' : row.Value;
       div.innerHTML = `
-        <span class="key">${escapeHtml(row.Key)}</span>
-        <span class="${valueClass}">${escapeHtml(valueText)}</span>
+        <span class="key">${configBreaks(row.Key)}</span>
+        <span class="${valueClass}">${configBreaks(valueText)}</span>
       `;
       configTable.appendChild(div);
     }
@@ -5405,6 +5800,7 @@ async function browseAuthenticate(result) {
 // The footer says who this browser is signed in as. The sign-in is remembered across restarts
 // and lapses only after 90 days without a visit (an hour for the recovery code); Sign out ends it now.
 function showSignedIn(user, recovery = false) {
+  signedInAs = user && !recovery ? user : null;
   forgetFamilySupport(user || null);
   const line = document.getElementById('signed-in');
   if (!line) return;
@@ -5574,6 +5970,23 @@ const ACQ_LABELS = {
 };
 let acqTimer = null;
 let acqMoving = new Set();
+// Drawing the list replaces its buttons, and a button replaced between the press and the release
+// loses its click, so a list that comes in during a press is drawn once the press has ended (the
+// click it ends in comes first).
+let acqPressing = false;
+let acqDrawOwed = false;
+function acqPressEnded() {
+  if (!acqPressing) return;
+  acqPressing = false;
+  if (!acqDrawOwed) return;
+  acqDrawOwed = false;
+  setTimeout(loadAcquisitions, 0);
+}
+document.getElementById('acq-list')?.addEventListener('pointerdown', () => { acqPressing = true; });
+for (const ended of ['pointerup', 'pointercancel']) document.addEventListener?.(ended, acqPressEnded);
+// A button let go outside the window is only seen when the pointer is back with none held.
+document.addEventListener?.('pointermove', event => { if (event.buttons === 0) acqPressEnded(); });
+globalThis.addEventListener?.('blur', acqPressEnded);
 async function loadAcquisitions() {
   const wrap = document.getElementById('acq-wrap');
   const list = document.getElementById('acq-list');
@@ -5585,13 +5998,21 @@ async function loadAcquisitions() {
     // A done row whose kept copy still waits for Lidarr is still waiting, so it stays.
     if (r.ok) rows = ((await r.json()).acquisitions || []).filter(a => a.state !== 'done' || a.waitsAside);
   } catch { /* the log below still loads */ }
+  if (acqPressing) {
+    acqDrawOwed = true;
+    return;
+  }
 
   const moving = new Set(rows.filter(a => a.state !== 'failed').map(a => a.id));
   // Something that was moving and no longer is has most likely just landed in the log.
   const landed = [...acqMoving].some(id => !moving.has(id));
   acqMoving = moving;
+  // What each card's Remove question says of its row is read from here, by key.
+  acqRows.clear();
+  for (const a of rows) if (a.key) acqRows.set(a.key, a);
 
-  wrap.hidden = rows.length === 0;
+  list.hidden = rows.length === 0;
+  acqFitWrap();
   const focused = dlogFocusKey(list);
   list.innerHTML = rows.map(a => {
     const pct = typeof a.progress === 'number' ? Math.round(a.progress * 100) : null;
@@ -5655,12 +6076,12 @@ function fetchedRow(d) {
   // loads one from Deezer itself.
   const art = findArt(d.cover);
   const size = fmtSize(d.sizeBytes);
-  // Absent on entries written before attribution existed, and whenever the setting
-  // is off, so the row has to read the same with and without it.
+  // Absent on entries written before attribution existed and while Show who asked is off; a row
+  // whose name the server holds back says Hidden. The row reads the same either way.
   const askers = Array.isArray(d.requestedBy) ? d.requestedBy.filter(Boolean) : [];
   const who = askers.length
     ? `<span class="dl-asker">${escapeHtml(askers.join(', '))}</span>`
-    : '';
+    : d.nameHidden ? '<span class="dl-asker dl-asker-hidden">Hidden</span>' : '';
   const by = [d.artist, d.album].filter(Boolean).map(escapeHtml).join(' <span class="dl-dash">·</span> ');
   return `<div class="dl-item">
     ${art}
@@ -6132,15 +6553,50 @@ document.getElementById('acq-list')?.addEventListener('click', event => {
 // ── A held download: Keep anyway ────────────────────────────────────────────
 // A held card offers Keep anyway (Keep these anyway on an album holding two or more tracks). It
 // acts for one person: its menu lists who may, read when it opens (only to a Navidrome admin's own
-// sign-in), each with the label the server gives (their name while Record who asked is on, else
+// sign-in), each with the label the server gives (their name while Show who asked is on, else
 // "Listener 1" and so on) and an opaque token that names them back. A person picked runs the
 // action the apps' keepAcquisitionAnyway runs, for that token. What the menu shows is kept here,
 // so the list's redraw every few seconds leaves an open menu as it was.
 const ACQ_MENUS = {
-  keep: { people: 'keepers', path: '/api/admin/acquisitions/keep', caption: 'Whose copy to keep', none: 'Nothing is waiting to be kept' },
+  keep: { people: 'keepers', path: '/api/admin/acquisitions/keep', caption: 'Whose copy to keep', none: 'Nothing is waiting to be kept', doing: 'Keeping', done: 'Kept' },
+  remove: { people: 'removers', path: '/api/admin/acquisitions/remove', caption: 'Whose download to remove', none: 'Nothing to remove', doing: 'Removing', done: 'Removed' },
 };
-const acqMenu = { open: new Set(), people: new Map(), error: new Map(), busy: new Set() };
+// The rows of the list on screen, by key, so a card's Remove question can name what it removes.
+const acqRows = new Map();
+// Per menu: which are open, the refusal each shows and the label of the person it acts for right
+// now; per row: the people read for its menus, and whether they are being read.
+const acqMenu = { open: new Set(), people: new Map(), reading: new Set(), error: new Map(), busy: new Map() };
 const acqMenuId = (kind, key) => `${kind}|${key}`;
+
+// A menu's person in a sentence: "you" when they are the admin signed in, else their label.
+const acqIsViewer = label => Boolean(label && signedInAs) && label.toLowerCase() === signedInAs.toLowerCase();
+const acqFor = label => (acqIsViewer(label) ? 'you' : label || 'this person');
+// What a row is called: an album's row by its album.
+const acqName = row => (row.kind === 'album' ? row.album || row.title : row.title || row.album) || '';
+
+// The line above the In progress list saying what a Keep or a Remove did. It goes after a while, or
+// with the next act. Its words stay in place out of sight, so a line longer than the heading's own
+// leaves its room behind and nothing under it moves.
+let acqSaidTimer = null;
+function acqSay(words) {
+  const said = document.getElementById('acq-said');
+  if (!said) return;
+  clearTimeout(acqSaidTimer);
+  if (words) said.querySelector('span').textContent = words;
+  said.classList.toggle('on', Boolean(words));
+  acqFitWrap();
+  if (words) acqSaidTimer = setTimeout(() => acqSay(''), 8000);
+}
+
+// The In progress part shows while it has a row, or the line to say.
+function acqFitWrap() {
+  const wrap = document.getElementById('acq-wrap');
+  const list = document.getElementById('acq-list');
+  const said = document.getElementById('acq-said');
+  if (!wrap || !list) return;
+  wrap.hidden = list.hidden && !said?.classList.contains('on');
+  if (wrap.hidden && said) said.querySelector('span').textContent = '';
+}
 
 function acqKeepLabel(a) {
   return a.heldTracks >= 2 ? 'Keep these anyway' : 'Keep anyway';
@@ -6151,15 +6607,37 @@ function acqKeepLabel(a) {
 function acqOffersKeep(a) {
   return Boolean(a.key && a.keepAnyway);
 }
+// Whether a row draws its Remove menu: someone's heart on it can be taken back.
+function acqOffersRemove(a) {
+  return Boolean(a.key && a.removable);
+}
 function acqHeldMenus(a) {
-  return acqOffersKeep(a) ? acqMenuMarkup(a.key, 'keep', acqKeepLabel(a)) : '';
+  return [
+    acqOffersKeep(a) ? acqMenuMarkup(a.key, 'keep', acqKeepLabel(a)) : '',
+    acqOffersRemove(a) ? acqMenuMarkup(a.key, 'remove', 'Remove') : '',
+  ].join('');
+}
+
+// The words of the Remove question for a row and the person it is for, by what it is: a song's row,
+// a hearted album held before any track was fetched (both say Octo stops getting it), and an album
+// row with tracks still waiting (they are deleted; songs already in the library stay).
+function acqRemoveWords(a, label) {
+  const row = a || {};
+  const held = Number(row.heldTracks) || 0;
+  if (row.kind === 'album' && held > 0) {
+    const stay = `songs already in ${acqIsViewer(label) ? 'your' : 'their'} library stay.`;
+    return held > 1
+      ? `The ${held} tracks of ${acqName(row)} that wait are deleted; ${stay}`
+      : `The track of ${acqName(row)} that waits is deleted; ${stay}`;
+  }
+  return `Octo stops getting ${acqName(row)} for ${acqFor(label)}.`;
 }
 
 function acqMenuMarkup(key, kind, label) {
   const id = acqMenuId(kind, key);
   const open = acqMenu.open.has(id);
   return `<details class="acq-menu" data-acq-menu="${kind}" data-acq-key="${escapeHtml(key)}"${open ? ' open' : ''}>
-    <summary class="btn btn-ghost btn-sm" data-focus-id="${escapeHtml(id)}"><span>${escapeHtml(label)}</span>${icon('i-caret-down')}</summary>
+    <summary class="btn btn-ghost btn-sm${kind === 'remove' ? ' btn-danger' : ''}" data-focus-id="${escapeHtml(id)}"><span>${escapeHtml(label)}</span>${icon('i-caret-down')}</summary>
     <div class="acq-menu-body" data-acq-menu-body="${kind}" data-acq-key="${escapeHtml(key)}">${open ? acqMenuBody(key, kind) : ''}</div>
   </details>`;
 }
@@ -6174,11 +6652,15 @@ function acqMenuBody(key, kind) {
     .filter(holder => holder && holder.token);
   const error = acqMenu.error.get(id);
   const busy = acqMenu.busy.has(id);
+  // While one runs, the caption's line says so, so nothing under it moves.
+  const caption = busy
+    ? `<div class="acq-menu-caption acq-busy" role="status">${icon('i-circle-notch')}<span>${escapeHtml(`${menu.doing} for ${acqFor(acqMenu.busy.get(id))}…`)}</span></div>`
+    : `<div class="acq-menu-caption">${escapeHtml(menu.caption)}</div>`;
   const list = holders.length
-    ? `<div class="acq-menu-caption">${escapeHtml(menu.caption)}</div>
-      <div class="acq-menu-people">${holders.map(holder => `<button type="button" class="btn btn-ghost btn-sm" data-acq-act="${kind}" data-acq-key="${escapeHtml(key)}" data-acq-token="${escapeHtml(holder.token)}" data-focus-id="${escapeHtml(`${id}|${holder.token}`)}"${busy ? ' disabled' : ''}>${escapeHtml(holder.label || '')}</button>`).join('')}</div>`
+    ? `${caption}
+      <div class="acq-menu-people">${holders.map(holder => `<button type="button" class="btn btn-ghost btn-sm" data-acq-act="${kind}" data-acq-key="${escapeHtml(key)}" data-acq-token="${escapeHtml(holder.token)}" data-acq-label="${escapeHtml(holder.label || '')}" data-focus-id="${escapeHtml(`${id}|${holder.token}`)}"${busy ? ' disabled' : ''}>${escapeHtml(holder.label || '')}</button>`).join('')}</div>`
     : stateBlock('empty', menu.none);
-  return `${list}${error ? `<div class="acq-error" role="alert">${escapeHtml(error)}</div>` : ''}`;
+  return `${list}${error ? `<div class="acq-error acq-refused" role="alert">${icon('i-x-circle-fill')}<span>${escapeHtml(error)}</span></div>` : ''}`;
 }
 
 // Every open body of the row's menus drawn again from what is kept.
@@ -6189,9 +6671,10 @@ function acqMenuFill(key) {
   });
 }
 
-// Who may keep the row, read fresh.
+// Who the row's menus can act for, read fresh.
 async function acqMenuLoad(key, holder) {
   acqMenu.people.delete(key);
+  acqMenu.reading.add(key);
   acqMenuFill(key);
   let people;
   try {
@@ -6200,12 +6683,13 @@ async function acqMenuLoad(key, holder) {
   } catch (error) {
     people = { error: `Could not read who is waiting: ${error.message}` };
   }
+  acqMenu.reading.delete(key);
   acqMenu.people.set(key, people);
   acqMenuFill(key);
 }
 
 // A menu opened or closed by hand. A redraw of an open menu opens it again too, which reads
-// nothing new.
+// nothing new while its people are known or on their way.
 function acqMenuToggled(details) {
   const kind = details.dataset.acqMenu;
   const key = details.dataset.acqKey;
@@ -6215,33 +6699,53 @@ function acqMenuToggled(details) {
     acqMenu.error.delete(id);
     return;
   }
-  if (acqMenu.open.has(id)) return;
+  if (acqMenu.open.has(id) && (acqMenu.people.has(key) || acqMenu.reading.has(key))) return;
   acqMenu.open.add(id);
   acqMenuLoad(key, details.querySelector('[data-acq-menu-body]') || details);
 }
 
-// A person picked: their copy is kept. The card is drawn again either way: a done row offers it
-// no more, and a refusal shows its words in the menu.
+// A person picked: their copy is kept, or their download removed. The card is drawn again either
+// way: a done row offers it no more, and a refusal shows its words in the menu. The row's other
+// menu, still open, reads who is left.
 async function acqMenuAct(button) {
   const kind = button.dataset.acqAct;
   const key = button.dataset.acqKey;
   const token = button.dataset.acqToken;
+  const label = button.dataset.acqLabel || '';
   const id = acqMenuId(kind, key);
-  if (!ACQ_MENUS[kind] || acqMenu.busy.has(id)) return;
-  acqMenu.busy.add(id);
+  const menu = ACQ_MENUS[kind];
+  if (!menu || acqMenu.busy.has(id)) return;
+  const row = acqRows.get(key) || {};
+  // Remove takes a heart back, so it asks first, naming the person it acts for.
+  if (kind === 'remove') {
+    const title = acqIsViewer(label) ? 'Remove your download?' : `Remove this download for ${acqFor(label)}?`;
+    if (!(await askConfirm(title, acqRemoveWords(row, label), 'Remove', true))) return;
+  }
+  const holder = button.closest('[data-acq-menu-body]') || button;
+  acqMenu.busy.set(id, label);
   acqMenu.error.delete(id);
   acqMenuFill(key);
+  acqSay('');
+  let done = false;
   try {
-    const response = await parityFetch(ACQ_MENUS[kind].path, parityJson({ key, token }), button.closest('[data-acq-menu-body]') || button);
+    const response = await parityFetch(menu.path, parityJson({ key, token }), holder);
     if (!response.ok) throw new Error(await parityError(response));
+    done = true;
     acqMenu.open.delete(id);
     acqMenu.people.delete(key);
   } catch (error) {
-    acqMenu.error.set(id, error.message);
+    // The menu still lists the person, so the refusal says whom nothing is left for.
+    acqMenu.error.set(id, error.message === menu.none ? `Octo has nothing left to ${kind} for ${acqFor(label)}.` : error.message);
   } finally {
     acqMenu.busy.delete(id);
   }
+  const reading = done && Object.keys(ACQ_MENUS).some(other => acqMenu.open.has(acqMenuId(other, key)))
+    ? acqMenuLoad(key, holder)
+    : null;
+  if (done) acqSay(`${menu.done} ${acqName(row) || 'the download'} for ${acqFor(label)}.`);
   await loadAcquisitions();
+  if (done) document.getElementById('acq-said')?.scrollIntoView({ block: 'nearest' });
+  await reading;
 }
 
 document.getElementById('acq-list')?.addEventListener('toggle', event => {
@@ -6365,24 +6869,32 @@ async function findSearch(query, reveal = false) {
       .catch(error => ({ error: error.message })),
   ]);
   if (token !== finder.token) return;
-  const row = (song, cover, where) => `<div class="dl-item find-hit">
+  const row = (song, cover, where) => {
+    const outside = where !== 'In your library';
+    const hint = `data-find-title="${escapeHtml(song.title || '')}" data-find-artist="${escapeHtml(song.artist || '')}" data-find-cover="${escapeHtml(outside ? (cover || '') : '')}"`;
+    // A song found online plays from a YouTube video, so it can be given another one.
+    const versions = outside
+      ? `<button type="button" class="btn btn-ghost btn-sm" data-versions-id="${escapeHtml(song.id)}" ${hint}>${icon('i-stack')}<span>${VERSION_WORDS.menuRow}</span></button>`
+      : '';
+    return `<div class="dl-item find-hit">
       ${findArt(cover)}
       <div class="dl-main">
         <div class="dl-title">${escapeHtml(song.title || '?')}</div>
         <div class="dl-by">${[song.artist, song.album].filter(Boolean).map(escapeHtml).join(' <span class="dl-dash">·</span> ')}</div>
         <div class="dl-sub">${escapeHtml([where, parityLength(song.duration)].filter(Boolean).join(' · '))}</div>
       </div>
-      <div class="dl-side">
-        <button type="button" class="btn btn-ghost btn-sm" data-find-id="${escapeHtml(song.id)}" data-find-title="${escapeHtml(song.title || '')}" data-find-artist="${escapeHtml(song.artist || '')}" data-find-cover="${escapeHtml(where === 'In your library' ? '' : (cover || ''))}">${icon('i-magnifying-glass')}<span>Find copies</span></button>
+      <div class="dl-side find-hit-actions">
+        <button type="button" class="btn btn-ghost btn-sm" data-find-id="${escapeHtml(song.id)}" ${hint}>${icon('i-magnifying-glass')}<span>Find copies</span></button>
+        ${versions}
       </div>
     </div>`;
+  };
   const group = (title, body) => `<div class="find-group"><h4 class="find-group-title">${escapeHtml(title)}</h4>${body}</div>`;
   const libraryBody = library.error ? stateBlock('error', library.error)
     : library.songs.length ? library.songs.map(song => row(song, `/api/admin/find/cover?id=${encodeURIComponent(song.id)}`, 'In your library')).join('')
       : stateBlock('empty', 'No song in your library matches.');
   const outsideBody = outside.error ? stateBlock('error', outside.error)
-    : outside.available === false ? stateBlock('empty', 'Songs outside your library are found with Last.fm, which needs its API key under Last.fm radio.')
-      : (outside.songs || []).length ? outside.songs.map(song => row(song, song.coverUrl, 'Not in your library')).join('')
+    : (outside.songs || []).length ? outside.songs.map(song => row(song, song.coverUrl, 'Not in your library')).join('')
         : stateBlock('empty', 'Nothing outside your library matches.');
   holder.innerHTML = group('In your library', libraryBody) + group('Not in your library', outsideBody);
 }
@@ -6395,6 +6907,8 @@ findEl('find-form')?.addEventListener('submit', event => {
 async function findSongs(id, hint = {}) {
   const look = findEl('find-look');
   if (!look) return;
+  // One song at a time below the search: a look closes Choose the version.
+  closeVersions();
   clearTimeout(finder.timer);
   const token = ++finder.token;
   finder.look = null;
@@ -6635,6 +7149,337 @@ findEl('find-look')?.addEventListener('click', async event => {
   } finally {
     pick.disabled = false;
   }
+});
+
+// ── Try another version ──────────────────────────────────────────────────────
+// The apps' Try another version, for a song found online: the YouTube videos the server offers,
+// the one playing marked, a pick that plays for everyone from each play's next start, and the
+// way back to Octo's pick. The words and the rules are the apps' own (StreamVersionWords and
+// StreamVersionsSheetState there), so the dashboard says and does what the phones do.
+// tests/song_versions.test.mjs runs this part outside the page.
+const VERSION_WORDS = {
+  menuRow: 'Try another version',
+  title: 'Choose the version',
+  done: 'Done',
+  playingNow: 'Playing now',
+  otherVersions: 'Other versions',
+  yourPick: 'Your pick',
+  pickedBySomeone: 'Picked by someone on this server',
+  pickFromBefore: 'A pick from before',
+  octosPick: "Octo's pick",
+  nextStart: 'Plays from your next start',
+  kindRelease: 'Official audio',
+  kindMusicVideo: 'Music video',
+  kindVideo: 'Video',
+  looking: 'Looking on YouTube',
+  couldNotReach: 'Could not reach YouTube just now.',
+  serverUnreachable: 'Could not reach your server just now.',
+  tryAgain: 'Try again',
+  nothing: 'No other versions found.',
+  missedYouTubeMusic: 'YouTube Music could not answer this time, so this list may be short.',
+  missedYouTube: 'YouTube could not answer this time, so this list may be short.',
+  checking: 'Checking',
+  playsFromDownload: "This server adds every song it plays to the library, so a song's version can't be chosen here.",
+  playsFromFile: "This song plays from a file in your library, so its version can't be chosen here.",
+  busy: 'This song is being added to your library right now. You can choose its version once that finishes.',
+  note: 'The version you choose plays for everyone on this server, on every device.',
+  goBack: "Go back to Octo's pick",
+  pickUnreachable: 'Could not reach your server. Try again.',
+};
+// The video a pick names to go back to Octo's own pick.
+const VERSION_AUTO = 'auto';
+const VERSIONS_CLOSED = { kind: 'closed' };
+
+const versionPickedBy = name => `Picked by ${name}`;
+// The panel's muted second line: the song and its artist.
+const versionSongLine = (title, artist) => (String(artist ?? '').trim() ? `${title} by ${artist}` : title);
+const versionLength = seconds => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+const versionKind = kind => ({ release: VERSION_WORDS.kindRelease, musicVideo: VERSION_WORDS.kindMusicVideo, video: VERSION_WORDS.kindVideo }[kind] ?? null);
+
+// A row's line under its title: channel, length and kind, each only when known.
+function versionRowDetail(channel, seconds, kind) {
+  return [
+    String(channel ?? '').trim() || null,
+    typeof seconds === 'number' && seconds >= 0 ? versionLength(seconds) : null,
+    versionKind(kind),
+  ].filter(Boolean).join(' · ');
+}
+
+// Who picked the video playing, and, when the signed-in admin last heard another, that this one
+// plays from their next start.
+function versionPlayingNote(playing, heardVideoId) {
+  const by = String(playing.pickedBy ?? '').trim();
+  const who = playing.picked === 'person'
+    ? (playing.mine ? VERSION_WORDS.yourPick : by ? versionPickedBy(by) : VERSION_WORDS.pickedBySomeone)
+    : playing.picked === 'earlier' ? VERSION_WORDS.pickFromBefore : VERSION_WORDS.octosPick;
+  return heardVideoId != null && heardVideoId !== playing.videoId ? `${who} · ${VERSION_WORDS.nextStart}` : who;
+}
+
+// The line above the list when it holds no choices or may be short; null when the list is whole.
+function versionNotice(answer) {
+  const missed = answer.missed || [];
+  if (answer.playsFrom === 'download') return VERSION_WORDS.playsFromDownload;
+  if (answer.playsFrom === 'file') return VERSION_WORDS.playsFromFile;
+  if (answer.busy) return VERSION_WORDS.busy;
+  if (missed.includes('youtubeMusic')) return VERSION_WORDS.missedYouTubeMusic;
+  if (missed.includes('youtube')) return VERSION_WORDS.missedYouTube;
+  return null;
+}
+
+// What a shown answer offers: picks while the song streams and no download of the admin's runs,
+// the video playing while it streams, and the way back while a person's pick (or one from
+// before) stands.
+const versionPicksOpen = state => state.answer.playsFrom === 'stream' && !state.answer.busy;
+const versionPlaying = state => (state.answer.playsFrom === 'stream' ? state.answer.playing || null : null);
+const versionRows = state => (versionPicksOpen(state) ? state.answer.version || [] : []);
+const versionCanUndo = state => state.answer.playsFrom === 'stream'
+  && (state.answer.playing?.picked === 'person' || state.answer.playing?.picked === 'earlier');
+
+// A listing that found no video at all because neither source answered could not reach YouTube.
+function versionsListed(song, answer) {
+  const missed = answer.missed || [];
+  if (answer.playsFrom === 'stream' && !(answer.version || []).length
+    && missed.includes('youtubeMusic') && missed.includes('youtube')) {
+    return { kind: 'couldNotReach', song, server: false };
+  }
+  return { kind: 'shown', song, answer, checking: null, refused: null, refusal: null };
+}
+
+// The panel after `event`. An event that does not apply hands back the same state, so a refused
+// pick is told from one that started. `checking` is the video a pick waits on (VERSION_AUTO while
+// going back); `refused` is the one the server turned down, its words in `refusal`.
+function versionsOn(state, event) {
+  switch (event.type) {
+    case 'open': return { kind: 'looking', song: event.song };
+    case 'close': return VERSIONS_CLOSED;
+    case 'listed':
+      return state.kind === 'looking' && event.answer?.id === state.song.id ? versionsListed(state.song, event.answer) : state;
+    case 'listFailed':
+      if (state.kind !== 'looking') return state;
+      return event.message == null
+        ? { kind: 'couldNotReach', song: state.song, server: true }
+        : { kind: 'unavailable', song: state.song, message: event.message };
+    case 'retry':
+      return state.kind === 'couldNotReach' ? { kind: 'looking', song: state.song } : state;
+    case 'pick':
+      return state.kind === 'shown' && !state.checking && versionRows(state).some(row => row.videoId === event.video)
+        ? { ...state, checking: event.video, refused: null, refusal: null } : state;
+    case 'undo':
+      return state.kind === 'shown' && !state.checking && versionCanUndo(state)
+        ? { ...state, checking: VERSION_AUTO, refused: null, refusal: null } : state;
+    case 'picked':
+      return state.kind === 'shown' && state.checking && event.answer?.id === state.song.id
+        ? { kind: 'shown', song: state.song, answer: event.answer, checking: null, refused: null, refusal: null } : state;
+    case 'pickFailed':
+      return state.kind === 'shown' && state.checking
+        ? { ...state, checking: null, refused: state.checking, refusal: event.message } : state;
+    default: return state;
+  }
+}
+
+// The panel as drawn from its state: its line (looking, could not reach, the server's words, or
+// the notice above the list), the video playing and who picked it, the others or the line saying
+// there are none, the row being checked and the one refused, and whether the footer and the way
+// back show.
+function versionsView(state) {
+  switch (state.kind) {
+    case 'looking': return { line: VERSION_WORDS.looking, busy: true, versions: [] };
+    case 'couldNotReach':
+      return { line: state.server ? VERSION_WORDS.serverUnreachable : VERSION_WORDS.couldNotReach, error: true, retry: true, versions: [] };
+    case 'unavailable': return { line: state.message, error: true, versions: [] };
+    case 'shown': {
+      const playing = versionPlaying(state);
+      const open = versionPicksOpen(state);
+      return {
+        line: versionNotice(state.answer),
+        listed: open,
+        playing,
+        playingNote: playing ? versionPlayingNote(playing, state.answer.heardVideoId ?? null) : null,
+        versions: versionRows(state),
+        empty: open && !(state.answer.version || []).length ? VERSION_WORDS.nothing : null,
+        checking: state.checking,
+        refused: state.refused,
+        refusal: state.refusal,
+        undo: versionCanUndo(state),
+        footer: state.answer.playsFrom === 'stream',
+      };
+    }
+    default: return { versions: [] };
+  }
+}
+
+// A line in place of rows: a spinner while it waits, else a mark (an error's in the error words).
+function versionLineHtml(text, { busy = false, error = false } = {}) {
+  const glyph = busy ? icon('i-circle-notch', 'ver-spin') : icon(error ? 'i-warning-circle' : 'i-info');
+  return `<div class="ver-line${error ? ' error' : ''}" role="${error ? 'alert' : 'status'}">${glyph}<span>${esc(text)}</span></div>`;
+}
+
+// The panel: the title with the song and Done; the version playing (accent fill and a check,
+// never a button) and the others, each a button; the footer's note and, while a person's pick
+// stands, the way back to Octo's pick. A row waiting on another pick is dimmed and does nothing.
+function versionsHtml(state) {
+  if (state.kind === 'closed') return '';
+  const view = versionsView(state);
+  const song = state.song;
+  const waiting = view.checking != null;
+  const head = `<div class="ver-head">
+      ${findArt(song.cover)}
+      <div class="dl-main">
+        <div class="ver-title-row">
+          <h4 class="ver-title" id="ver-title">${esc(VERSION_WORDS.title)}</h4>
+          <button type="button" class="btn btn-ghost btn-sm ver-done" id="ver-done" data-ver-focus="done">${esc(VERSION_WORDS.done)}</button>
+        </div>
+        <div class="ver-song">${esc(versionSongLine(song.title || '', song.artist || ''))}</div>
+      </div>
+    </div>`;
+  const parts = [];
+  if (view.playing) {
+    const p = view.playing;
+    const detail = versionRowDetail(p.channel, p.duration, p.kind);
+    parts.push(`<div class="ver-group">
+        <h5 class="ver-section">${esc(VERSION_WORDS.playingNow)}</h5>
+        <div class="ver-list"><div class="ver-row ver-playing" aria-current="true">
+          <span class="ver-main">
+            <span class="ver-row-title">${esc(p.title || p.videoId)}</span>
+            ${detail ? `<span class="ver-row-detail">${esc(detail)}</span>` : ''}
+            <span class="ver-row-note">${esc(view.playingNote || '')}</span>
+          </span>
+          <span class="ver-mark" aria-hidden="true">${icon('i-check')}</span>
+        </div></div>
+      </div>`);
+  }
+  if (!view.listed && view.line) parts.push(versionLineHtml(view.line, view));
+  if (view.retry) parts.push(`<div class="ver-retry"><button type="button" class="btn btn-sm" id="ver-retry" data-ver-focus="retry">${icon('i-arrow-clockwise')}<span>${esc(VERSION_WORDS.tryAgain)}</span></button></div>`);
+  if (view.listed) {
+    const rows = view.versions.map(row => {
+      const checking = view.checking === row.videoId;
+      const detail = checking ? VERSION_WORDS.checking : versionRowDetail(row.channel, row.duration, row.kind);
+      const refusal = view.refused === row.videoId && view.refusal
+        ? `<div class="ver-refusal" role="alert">${icon('i-warning-circle')}<span>${esc(view.refusal)}</span></div>` : '';
+      return `<button type="button" class="ver-row ver-pick${checking ? ' checking' : ''}${waiting && !checking ? ' waiting' : ''}"
+          data-ver-pick="${esc(row.videoId)}" data-ver-focus="pick:${esc(row.videoId)}"${waiting ? ' aria-disabled="true"' : ''}${checking ? ' aria-busy="true"' : ''}>
+          <span class="ver-main">
+            <span class="ver-row-title">${esc(row.title || row.videoId)}</span>
+            ${detail ? `<span class="ver-row-detail">${esc(detail)}</span>` : ''}
+          </span>
+          <span class="ver-mark" aria-hidden="true">${checking ? icon('i-circle-notch', 'ver-spin') : ''}</span>
+        </button>${refusal}`;
+    }).join('');
+    parts.push(`<div class="ver-group">
+        <h5 class="ver-section">${esc(VERSION_WORDS.otherVersions)}</h5>
+        ${view.line ? versionLineHtml(view.line) : ''}
+        ${view.empty ? versionLineHtml(view.empty) : ''}
+        ${rows ? `<div class="ver-list">${rows}</div>` : ''}
+      </div>`);
+  }
+  let foot = '';
+  if (view.footer) {
+    const undoing = view.checking === VERSION_AUTO;
+    const undo = view.undo
+      ? `<button type="button" class="btn btn-sm ver-undo" id="ver-undo" data-ver-focus="undo"${waiting ? ' aria-disabled="true"' : ''}${undoing ? ' aria-busy="true"' : ''}>${undoing ? icon('i-circle-notch', 'ver-spin') : icon('i-arrow-counter-clockwise')}<span>${esc(VERSION_WORDS.goBack)}</span></button>` : '';
+    const refusal = view.refused === VERSION_AUTO && view.refusal
+      ? `<div class="ver-refusal" role="alert">${icon('i-warning-circle')}<span>${esc(view.refusal)}</span></div>` : '';
+    foot = `<div class="ver-foot"><p class="ver-note">${esc(VERSION_WORDS.note)}</p>${undo}${refusal}</div>`;
+  }
+  return `${head}<div class="ver-body">${parts.join('')}</div>${foot}`;
+}
+
+// Choose the version on the page: one panel under the search, for one song at a time.
+const versions = { state: VERSIONS_CLOSED, token: 0 };
+
+// Draws the panel, keeping the keyboard on the control it was on, or on Done when that control
+// went (a picked row moves up to Playing now).
+function renderVersions() {
+  const holder = findEl('find-versions');
+  if (!holder) return;
+  const focused = holder.contains(document.activeElement) ? document.activeElement.closest('[data-ver-focus]')?.dataset.verFocus : null;
+  holder.hidden = versions.state.kind === 'closed';
+  holder.innerHTML = versionsHtml(versions.state);
+  if (focused) {
+    const again = [...holder.querySelectorAll('[data-ver-focus]')].find(el => el.dataset.verFocus === focused);
+    (again || findEl('ver-done'))?.focus({ preventScroll: true });
+  }
+}
+
+// Takes `event`; false when it does not apply, so nothing is sent for it.
+function setVersions(event) {
+  const next = versionsOn(versions.state, event);
+  if (next === versions.state) return false;
+  versions.state = next;
+  renderVersions();
+  return true;
+}
+
+function closeVersions() {
+  versions.token++;
+  setVersions({ type: 'close' });
+}
+
+// The server's words for a refusal, null when there are none (it could not be reached).
+async function versionRefusal(response) {
+  const body = await response.json().catch(() => null);
+  return typeof body?.error === 'string' && body.error.trim() ? body.error : null;
+}
+
+async function openVersions(id, hint = {}) {
+  // One song at a time below the search: Choose the version closes a look.
+  clearTimeout(finder.timer);
+  finder.token++;
+  finder.look = null;
+  const look = findEl('find-look');
+  if (look) { look.hidden = true; look.innerHTML = ''; }
+  versions.token++;
+  setVersions({ type: 'open', song: { id: String(id).trim(), title: hint.title || '', artist: hint.artist || '', cover: hint.cover || '' } });
+  const holder = findEl('find-versions');
+  holder?.scrollIntoView({ block: 'nearest', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+  findEl('ver-done')?.focus({ preventScroll: true });
+  await listVersions();
+}
+
+async function listVersions() {
+  const token = versions.token;
+  const id = versions.state.song?.id;
+  if (!id) return;
+  let event;
+  try {
+    const response = await parityFetch(`/api/admin/versions?id=${encodeURIComponent(id)}`, {}, findEl('find-versions'));
+    event = response.ok ? { type: 'listed', answer: await response.json() } : { type: 'listFailed', message: await versionRefusal(response) };
+  } catch {
+    event = { type: 'listFailed', message: null };
+  }
+  if (token === versions.token) setVersions(event);
+}
+
+// A pick (`video`) or the way back (null), sent once the panel takes it.
+async function chooseVersion(video) {
+  if (!setVersions(video == null ? { type: 'undo' } : { type: 'pick', video })) return;
+  const token = versions.token;
+  const id = versions.state.song.id;
+  let event;
+  try {
+    const response = await parityFetch('/api/admin/versions', parityJson({ id, video: video ?? VERSION_AUTO }), findEl('find-versions'));
+    event = response.ok
+      ? { type: 'picked', answer: await response.json() }
+      : { type: 'pickFailed', message: (await versionRefusal(response)) || VERSION_WORDS.pickUnreachable };
+  } catch {
+    event = { type: 'pickFailed', message: VERSION_WORDS.pickUnreachable };
+  }
+  if (token === versions.token) setVersions(event);
+}
+
+document.addEventListener('click', event => {
+  const button = event.target.closest('[data-versions-id]');
+  if (!button) return;
+  event.preventDefault();
+  openVersions(button.dataset.versionsId, { title: button.dataset.findTitle, artist: button.dataset.findArtist, cover: button.dataset.findCover });
+});
+
+findEl('find-versions')?.addEventListener('click', event => {
+  if (event.target.closest('#ver-done')) { closeVersions(); return; }
+  if (event.target.closest('#ver-retry')) { if (setVersions({ type: 'retry' })) listVersions(); return; }
+  if (event.target.closest('#ver-undo')) { chooseVersion(null); return; }
+  const pick = event.target.closest('[data-ver-pick]');
+  if (pick) chooseVersion(pick.dataset.verPick);
 });
 
 // ── Recently removed ─────────────────────────────────────────────────────────
@@ -7259,6 +8104,29 @@ function heartSourceReachable() {
     : { ok: false, detail: `${enabled.join(', ')} ${enabled.length === 1 ? 'is' : 'are'} switched on but not answering.` };
 }
 
+// The setup list's AcoustID account row, from the status read's account view: done with a key in
+// use, waiting while a link waits, optional while AcoustID is off by its setting, else needing
+// attention. No row from an older server that sends no view.
+function acoustIdSetupRow(status, pending) {
+  const row = { title: 'AcoustID account', required: false, tab: 'soulseek' };
+  if (!status) return [{ ...row, ...pending }];
+  const view = status.acoustIdLink;
+  if (!view || typeof view.state !== 'string') return [];
+  const done = {
+    connected: 'Connected to your AcoustID account.',
+    pasted: 'Using the user key you pasted.',
+  };
+  if (done[view.state]) return [{ ...row, state: 'ok', detail: done[view.state] }];
+  if (ACOUSTID_WAITING.has(view.state)) return [{ ...row, state: 'pending', detail: 'Waiting for you to approve Octo on acoustid.org.' }];
+  if (view.state === 'off') return [{ ...row, state: 'optional', detail: 'AcoustID is off.' }];
+  const detail = view.state === 'idle' && !view.needsKey
+    ? (view.deadlinePassed
+      ? 'AcoustID needs your account to check downloads by their sound.'
+      : 'Connect it before January 1, 2027, so Octo keeps checking downloads by their sound.')
+    : (view.needsKey ? 'AcoustID is off until you connect your AcoustID account.' : acoustIdRowParts(view)?.text || 'Needs attention.');
+  return [{ ...row, state: 'bad', detail }];
+}
+
 function renderSetupChecklist() {
   const holder = document.getElementById('setup-checklist');
   const summary = document.getElementById('setup-summary');
@@ -7286,10 +8154,12 @@ function renderSetupChecklist() {
       title: 'A heart source that answers', required: true, tab: 'downloads',
       ...(heart ? { state: heart.ok ? 'ok' : 'bad', detail: heart.detail } : pending),
     },
+    ...acoustIdSetupRow(lastStatus, pending),
     {
       title: 'Song discovery and radio', required: false, tab: 'lastfm',
       ...(services ? (services.lastfm?.configured === false
         ? { state: 'optional', detail: 'Optional. A Last.fm key adds songs you do not own to search, and radio.' }
+        : services.lastfm?.warning ? { state: 'optional', detail: services.lastfm.detail }
         : services.lastfm?.ok ? { state: 'ok', detail: 'Last.fm answers.' }
           : { state: 'bad', detail: services.lastfm?.detail || 'Last.fm is not answering.' }) : pending),
     },
@@ -8534,9 +9404,10 @@ function updateRunActive(info = updateInfo) {
   return !!info && (info.pending || (!!info.run && UPDATE_RUNNING.includes(info.run.state)));
 }
 
-// Update now needs a helper on the host, and not one from 2026.10.05 or earlier.
+// Update now needs a helper on the host, and not one from 2026.10.05 or earlier. Octo run from
+// a release's Linux files is never updated by one.
 function updateHelperReady(info = updateInfo) {
-  return !!info?.helper?.installed && !info.helper.outdated;
+  return !!info?.helper?.installed && !info.helper.outdated && info.install !== 'native';
 }
 
 // Opens About with the update card in view and the keyboard on it, from any page,
@@ -8557,6 +9428,56 @@ function showUpdateCard() {
 document.getElementById('update-card')?.addEventListener('animationend', event => {
   if (event.target === event.currentTarget) event.currentTarget.classList.remove('is-pointed');
 });
+
+// A long path breaks once, at the slash nearest its middle, so neither part is a stub.
+function pathParts(word) {
+  const cuts = [...word.matchAll(/[^/]\/(?=[^/])/g)].map(m => m.index + 2);
+  if (!cuts.length) return [word];
+  const mid = word.length / 2;
+  const at = cuts.reduce((best, cut) => (Math.abs(cut - mid) < Math.abs(best - mid) ? cut : best));
+  return [word.slice(0, at), word.slice(at)];
+}
+
+// Code words break only at a space, or after a slash inside a long path; a short command stays whole.
+function codeBreaks(text) {
+  const html = escapeHtml(text);
+  if (html.length <= 24) return `<span class="nobr">${html}</span>`;
+  return html.split(' ').map(word => (word.length > 24 ? pathParts(word) : [word])
+    .map(part => `<span class="nobr">${part}</span>`).join('<wbr>')).join(' ');
+}
+
+// The update card's words for Octo run from a release's Linux files: where it runs and the steps
+// (download this CPU's files, check SHA256SUMS, replace the files, add the memory drop-in, restart
+// the units), as escaped HTML, the same steps as one command, and what stays.
+function nativeUpdateSteps(native, latest) {
+  const tag = escapeHtml(latest?.tag || 'the new release');
+  const code = text => `<code>${codeBreaks(text)}</code>`;
+  if (!native.command) {
+    return {
+      where: `This Octo runs without Docker, from ${code(native.dir)}. Releases carry no build for its CPU (${escapeHtml(native.cpu)}), so update it the way you built it.`,
+      items: [],
+      command: null,
+      fine: '',
+    };
+  }
+  const [octoFile, shimFile, sums] = native.files;
+  const cpu = { amd64: 'x86-64', arm64: 'ARM64' }[native.arch] || native.arch;
+  const release = latest?.url
+    ? `<a href="${escapeHtml(latest.url)}" target="_blank" rel="noopener">the release</a>`
+    : 'the release';
+  return {
+    where: `This Octo runs without Docker, from ${code(native.dir)}. To update it to ${tag}, as root on this server:`,
+    items: [
+      `From ${release}, download ${code(octoFile)} (Octo for this ${escapeHtml(cpu)} server), ${code(shimFile)} and ${code(sums)}.`,
+      `Check them: ${code(`sha256sum -c --ignore-missing ${sums}`)}.`,
+      `Replace ${code(native.dir)} with the new Octo folder (the old one stays as ${code(`${native.dir}.previous`)}), and the shim's Python files and ${code('requirements.txt')} in ${code(native.shimDir)}, then install its requirements again.`,
+      `Add Octo's memory setting, so memory it frees goes back to the system: the small systemd file ${code('/etc/systemd/system/octo.service.d/memory.conf')}, then ${code('systemctl daemon-reload')}.`,
+      `Restart both: ${code('systemctl restart octo-yt-dlp-shim octo')}.`,
+    ],
+    command: native.command,
+    fine: `${native.keeps ? `Settings and everything Octo keeps in ${code(native.keeps)} stay as they are. ` : ''}The commands use the README's shim folder, ${code(native.shimDir)}; change it in them if yours is elsewhere.`,
+  };
+}
 
 function renderUpdate() {
   const info = updateInfo;
@@ -8587,12 +9508,14 @@ function renderUpdate() {
   // A helper from 2026.10.05 or earlier would restart the same Octo and call it an update, so it
   // gets reinstalled first. An update reinstalls it as its last step; this shows when that failed.
   const helperOld = !!helper && !!info.helper?.outdated;
+  // Octo run from a release's Linux files has no helper: its owner replaces the files.
+  const native = info.install === 'native' ? info.native : null;
   byId('update-now').hidden = !(info.updateAvailable && updateHelperReady(info) && !active);
   const old = byId('update-helper-old');
-  old.hidden = !helperOld || active;
+  old.hidden = !helperOld || active || !!native;
   if (!old.hidden) {
     byId('update-helper-old-where').textContent = info.helper?.dir ? `in ${info.helper.dir}` : 'in your Octo folder';
-    byId('update-reinstall-command').textContent = info.reinstallCommand || 'scripts/updater/install-updater.sh';
+    byId('update-reinstall-command').innerHTML = codeBreaks(info.reinstallCommand || 'scripts/updater/install-updater.sh');
   }
   byId('update-notes').hidden = !latest;
   byId('update-check').hidden = !info.enabled;
@@ -8629,8 +9552,30 @@ function renderUpdate() {
   // The command, when there is no helper or it did not answer.
   const manual = byId('update-manual');
   const unanswered = !!info.unanswered && info.unanswered === updateRequestId;
-  manual.hidden = !(info.updateAvailable && !active && (!helper || unanswered || helperOld));
-  if (!manual.hidden) {
+  manual.hidden = !(info.updateAvailable && !active && (native || !helper || unanswered || helperOld));
+  const command = byId('update-command');
+  if (!manual.hidden && native) {
+    const steps = nativeUpdateSteps(native, latest);
+    byId('update-manual-where').innerHTML = steps.where;
+    const list = byId('update-native-steps');
+    list.innerHTML = steps.items.map(item => `<li>${item}</li>`).join('');
+    list.hidden = !steps.items.length;
+    byId('update-native-all').hidden = !steps.command;
+    byId('update-command-row').hidden = !steps.command;
+    command.textContent = steps.command || '';
+    command.classList.add('is-script');
+    requestAnimationFrame(() => updateCommandFade(command));
+    byId('update-image-line').hidden = true;
+    byId('update-helper-hint').hidden = true;
+    const fine = byId('update-native-fine');
+    fine.innerHTML = steps.fine;
+    fine.hidden = !steps.fine;
+  } else if (!manual.hidden) {
+    byId('update-native-steps').hidden = true;
+    byId('update-native-all').hidden = true;
+    byId('update-native-fine').hidden = true;
+    byId('update-command-row').hidden = false;
+    command.classList.remove('is-script');
     const where = info.helper?.dir ? `in ${info.helper.dir}` : 'in your Octo folder';
     const image = info.helper?.mode === 'image';
     byId('update-manual-where').textContent = unanswered
@@ -8638,9 +9583,9 @@ function renderUpdate() {
       : helperOld ? `Or update by hand: run this ${where}:`
         : image ? `To update, set OCTO_IMAGE_TAG=latest in .env if it is not set, then run this ${where}:`
           : `To update, run this ${where}:`;
-    byId('update-command').textContent = image ? info.imageCommand : info.command;
+    command.innerHTML = codeBreaks(image ? info.imageCommand : info.command);
     byId('update-image-line').hidden = image;
-    byId('update-image-command').textContent = info.imageCommand;
+    byId('update-image-command').innerHTML = codeBreaks(info.imageCommand);
     byId('update-helper-hint').hidden = !!helper;
   }
 
@@ -9548,18 +10493,16 @@ function renderImportDetail() {
     </div>`;
 }
 
-// While songs wait or are fetched and the server checks them with Octo's own AcoustID key (at the
-// pace work nobody waits on goes), the card says a free key of the person's own checks them
-// faster, with where to get one. The words are the server's.
+// While songs wait or are fetched and the server checks them with Octo's own AcoustID application
+// key (at the pace work nobody waits on goes), the card says at what pace. The words are the
+// server's.
 function renderImportKeyLine(key, t) {
   const line = impEl('imp-acoustid-key');
   if (!line) return;
   const moving = (t?.queued ?? 0) > 0 || (t?.downloading ?? 0) > 0;
   const shown = Boolean(moving && key?.text);
   line.hidden = !shown;
-  line.innerHTML = shown
-    ? `${escapeHtml(key.text)}.${key.link ? ` <a href="${escapeHtml(key.link)}" target="_blank" rel="noopener">Get a free key</a>` : ''}`
-    : '';
+  line.innerHTML = shown ? `${escapeHtml(key.text)}.` : '';
 }
 
 function renderTrickle() {
@@ -9884,17 +10827,30 @@ function healthFixes(check) {
   return { all, lookUp, busy };
 }
 
-// Why a check's fix is not offered when the server could otherwise fix things from here.
+// Who can fix a check, and why a fix is not offered here: the server's words, one line each.
 function healthWhyNot(check, fixes) {
   const can = healthReport.can || {};
-  if (can.why || fixes.all) return '';
-  if (check.check === 'duplicates' && !can.remove) return 'Removing a copy needs the Delete action, which is off. Turn it on under Library actions to fix these here.';
-  if (check.check === 'noLength' && !can.upgrade) return 'Finding a higher quality copy needs the Better quality action and Soulseek or Lidarr. Turn it on under Library actions.';
-  if (check.check === 'noCover' && !can.addCover) return 'This server cannot look covers up.';
+  if (fixes.all) return '';
+  // The server says who can fix it, unless the banner above the findings already does.
+  if (check.whoCanFix) return check.whoCanFix;
+  if (can.why) return '';
   if (['noYear', 'noGenre', 'noAlbumArtist'].includes(check.check) && can.edit && !check.fixAllLabel)
     return 'No song here has an album that agrees on it, so they can only be looked up.';
   if (check.check === 'tags' && can.edit && check.noneSure) return check.noneSure;
   return '';
+}
+
+// The words under a check's title: what the fix does (or the advice, where there is no hand
+// line), who can fix it, and what to do by hand.
+function healthWords(check, fixable, whyNot) {
+  const lead = fixable ? check.fixMeaning : (check.handLine ? '' : check.advice);
+  const open = whyNot.includes('Library actions')
+    ? ' <button type="button" class="link-button" data-open-tab="libraryactions">Open Library actions</button>' : '';
+  return [
+    lead ? `<div class="set-info-d">${esc(lead)}</div>` : '',
+    whyNot ? `<div class="set-info-d hw-who">${esc(whyNot)}${open}</div>` : '',
+    check.handLine && !fixable ? `<div class="set-info-d${lead || whyNot ? ' hw-hand' : ''}">${esc(check.handLine)}</div>` : '',
+  ].join('');
 }
 
 function healthSection(check) {
@@ -9916,8 +10872,7 @@ function healthSection(check) {
         <div class="set-row">
           <div class="set-info">
             <div class="set-info-t">${fixable ? 'Fix them' : 'What to do'}</div>
-            <div class="set-info-d">${esc(fixable ? check.fixMeaning : check.advice)}</div>
-            ${whyNot ? `<div class="set-info-d">${esc(whyNot)}${whyNot.includes('Library actions') ? ' <button type="button" class="link-button" data-open-tab="libraryactions">Open Library actions</button>' : ''}</div>` : ''}
+            ${healthWords(check, fixable, whyNot)}
             ${fixable ? '<div class="set-info-more">Every fix below shows what it changes first. The buttons on each item fix that one alone.</div>' : ''}
             ${fixes.lookUp ? '<div class="set-info-more">A lookup takes a few seconds a song and runs on the server, so you can leave this page. What it finds waits here for you to look over; nothing is written until you say.</div>' : ''}
           </div>
@@ -9926,6 +10881,7 @@ function healthSection(check) {
         ${check.check === 'tags' ? healthTagCheckRow() : ''}
         ${healthKeepRatedRow(check)}
         <div class="set-row stack health-preview" id="health-preview-${check.check}" hidden></div>
+        ${fixable && check.handLine ? `<div class="set-row health-hand-row"><div class="set-info-d hw-hand">${esc(check.handLine)}</div></div>` : ''}
       </div>
       ${healthItems(check)}
     </div>`;
@@ -9985,17 +10941,17 @@ function healthItems(check) {
         const first = healthSong(part.songs[0]);
         const titles = part.songs.map(id => healthSong(id).title).join(', ');
         return `<div class="health-part">
-          <div class="dl-by">${index === 0 ? 'Joined onto: ' : ''}${esc(healthPlural(part.songs.length, 'song'))}, album artist ${esc(first.albumArtist || 'none')}${first.year ? `, ${first.year}` : ''}</div>
+          <div class="dl-by">${index === 0 && !album.crossLibrary ? 'Joined onto: ' : ''}${esc(healthPlural(part.songs.length, 'song'))}, album artist ${esc(first.albumArtist || 'none')}${first.year ? `, ${first.year}` : ''}</div>
           <div class="dl-sub">${esc(titles)}</div>
         </div>`;
       }).join('');
-      const join = can.joinAlbums ? `<div class="health-actions"><button class="btn btn-sm" type="button" data-health-join="${esc(album.key)}"${off}>Join this album</button></div>` : '';
+      const join = healthJoinButton(album, can, off);
       return `
         <div class="health-group">
           <div class="acq-head"><div class="dl-title">${esc(album.heading)}</div></div>
           <div class="dl-sub">${esc(album.summary)}</div>
           <div class="health-copies">${parts}</div>
-          <div class="dl-sub">${esc(album.join.words)}</div>
+          ${album.crossLibrary ? '' : `<div class="dl-sub">${esc(album.join.words)}</div>`}
           ${join}
         </div>`;
     }).join('');
@@ -10261,8 +11217,10 @@ function healthTagCheckRow() {
   if (!t) return '';
   return `<div class="set-row">
     <div class="set-info"><div class="set-info-t">Tag check</div><div class="set-info-d">${esc(tagCheckWords(t, true))}</div></div>
-    <button class="btn btn-ghost" type="button" data-tag-check="toggle" data-paused="${t.paused ? 'true' : 'false'}"${t.perHour === 0 ? ' disabled' : ''}><span>${t.paused ? 'Start' : 'Pause'}</span></button>
-    <button class="btn btn-ghost" type="button" data-tag-check="reset">${icon('i-arrow-counter-clockwise')}<span>Start over</span></button>
+    <div class="set-ctrl health-tag-ctrl">
+      <button class="btn btn-ghost" type="button" data-tag-check="toggle" data-paused="${t.paused ? 'true' : 'false'}"${t.perHour === 0 ? ' disabled' : ''}><span>${t.paused ? 'Start' : 'Pause'}</span></button>
+      <button class="btn btn-ghost" type="button" data-tag-check="reset">${icon('i-arrow-counter-clockwise')}<span>Start over</span></button>
+    </div>
   </div>`;
 }
 
@@ -10310,9 +11268,17 @@ function healthPreviewHolder(check) {
   return document.getElementById(`health-preview-${check}`);
 }
 
+// Opens or closes a check's preview holder. The card's by-hand line is advice for the card at rest,
+// so it is out of the way while a preview is open and comes back when the preview closes.
+function setHealthPreviewOpen(holder, open) {
+  holder.hidden = !open;
+  const hand = holder.parentElement?.querySelector('.health-hand-row');
+  if (hand) hand.hidden = open;
+}
+
 function closeHealthPreview(check) {
   const holder = healthPreviewHolder(check);
-  if (holder) { holder.hidden = true; holder.innerHTML = ''; }
+  if (holder) { setHealthPreviewOpen(holder, false); holder.innerHTML = ''; }
   delete healthPreviews[check];
 }
 
@@ -10320,7 +11286,7 @@ async function openHealthPreview(check, request) {
   const holder = healthPreviewHolder(check);
   if (!holder) return;
   if (check === 'duplicates' && request.keepRated === undefined) request = { ...request, keepRated: healthKeepRated() };
-  holder.hidden = false;
+  setHealthPreviewOpen(holder, true);
   holder.innerHTML = stateBlock('loading', 'Working out what this would change…');
   holder.scrollIntoView({ block: 'nearest', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
   const { ok, data } = await healthCall('/api/admin/health/preview', { check, ...request });
@@ -10344,12 +11310,40 @@ function healthLines(lines, limit = 120) {
   return shown + (lines.length > limit ? `<p class="set-info-d">And ${(lines.length - limit).toLocaleString()} more.</p>` : '');
 }
 
+// The split albums' join plans. The server's line about a library server that groups albums by
+// folder goes under the words of the one album a Join previews, a step quieter, and once above
+// the list of a Fix all.
+function healthAlbumPlans(albums, request) {
+  const one = !!(request && request.keys && request.keys.length);
+  const plans = healthLines(albums.map(album => `<div class="health-plan">
+      <div class="set-info-t">${esc(album.heading)}</div>
+      <div class="set-info-d">${esc([...album.reasons, album.words].join(' '))}</div>
+      ${one && album.sheetLine ? `<div class="set-info-d hw-hand">${esc(album.sheetLine)}</div>` : ''}
+      ${album.diff.map(part => `<div class="config-table health-diff" style="--cols: 2">
+        <div class="config-row config-row-head"><span>${esc(healthPlural(part.songs, 'song'))} moving</span><span>Now</span><span>After</span></div>
+        ${part.fields.map(field => `<div class="config-row${field.now !== field.after ? ' changes' : ''}"><span class="key">${esc(field.label)}</span><span class="value${field.now ? '' : ' empty'}">${esc(field.now ?? 'none')}</span><span class="value${field.after ? '' : ' empty'}">${esc(field.after ?? 'none')}</span></div>`).join('')}
+      </div>`).join('')}
+    </div>`));
+  const line = one ? null : albums.map(album => album.sheetLine).find(Boolean);
+  return (line ? `<div class="set-info-d hw-hand">${esc(line)}</div>` : '') + plans;
+}
+
+// A split album's Join button: none for an album whose songs are in different libraries, which
+// no join can make one.
+function healthJoinButton(album, can, off) {
+  if (!can.joinAlbums || album.crossLibrary) return '';
+  return `<div class="health-actions"><button class="btn btn-sm" type="button" data-health-join="${esc(album.key)}"${off}>Join this album</button></div>`;
+}
+
 function renderHealthPreview(check) {
   const holder = healthPreviewHolder(check);
   const preview = healthPreviews[check];
   if (!holder || !preview) return;
+  // A redraw rebuilds the card with the holder closed; a preview that was open stays open.
+  setHealthPreviewOpen(holder, true);
   const data = preview.data;
   let detail = '';
+  let choices = '';
   if (data.sets) {
     const one = data.sets.length === 1;
     const skipped = data.skippedLine ? `<div class="set-info-d"><strong>${esc(data.skippedLine)}</strong></div>` : '';
@@ -10357,17 +11351,11 @@ function renderHealthPreview(check) {
       <div class="set-info-t">${esc(set.heading)}</div>
       <div class="set-info-d">${esc(one ? set.why : set.line)}${set.note ? ` ${esc(set.note)}` : ''}</div>
       ${healthStaysAndGoes(set)}
-      ${one && !set.skipped ? healthDuplicateDetail(set, preview.request) : ''}
+      ${one && !set.skipped ? healthDuplicateDetail(set) : ''}
     </div>`));
+    if (one && !data.sets[0].skipped) choices = healthDuplicateChoices(data.sets[0], preview.request);
   } else if (data.albums) {
-    detail = healthLines(data.albums.map(album => `<div class="health-plan">
-      <div class="set-info-t">${esc(album.heading)}</div>
-      <div class="set-info-d">${esc([...album.reasons, album.words].join(' '))}</div>
-      ${album.diff.map(part => `<div class="config-table health-diff" style="--cols: 2">
-        <div class="config-row config-row-head"><span>${esc(healthPlural(part.songs, 'song'))} moving</span><span>Now</span><span>After</span></div>
-        ${part.fields.map(field => `<div class="config-row${field.now !== field.after ? ' changes' : ''}"><span class="key">${esc(field.label)}</span><span class="value${field.now ? '' : ' empty'}">${esc(field.now ?? 'none')}</span><span class="value${field.after ? '' : ' empty'}">${esc(field.after ?? 'none')}</span></div>`).join('')}
-      </div>`).join('')}
-    </div>`));
+    detail = healthAlbumPlans(data.albums, preview.request);
   } else if (data.lines) {
     detail = `<div class="health-plan">${healthLines(data.lines.map(line => `<div class="set-info-d"><strong>${esc(line.title)}</strong>: ${esc(line.words)}</div>`))}</div>`;
   }
@@ -10376,11 +11364,14 @@ function renderHealthPreview(check) {
   holder.innerHTML = `
     <div class="set-info">
       <div class="set-info-t">${esc(data.title)}</div>
-      <div class="set-info-d">${esc(data.meaning || '')}</div>
+      ${data.meaning ? `<div class="set-info-d">${esc(data.meaning)}</div>` : ''}
     </div>
     ${why}
-    <div class="health-plans">${detail}</div>
+    ${detail ? `<div class="health-plans">${detail}</div>` : ''}
+    ${choices}
     ${healthPreviewButtons(check, data.canFix === false ? null : data.go, steps > 0 || !!data.upgrade)}`;
+  const plans = holder.querySelector?.('.health-plans');
+  if (plans) updateHealthPlansFade(plans);
 }
 
 // Every copy of one set by name, in what stays and what goes to the trash, with who starred or
@@ -10392,9 +11383,8 @@ function healthStaysAndGoes(set) {
   return list('Stays', set.kept) + (set.removed.length ? list('Goes to the trash', set.removed) : '');
 }
 
-// One set of copies: every tag of every copy side by side, what the kept copy ends with, the
-// blanks it can take from the others, and a pick where the copies disagree.
-function healthDuplicateDetail(set, request) {
+// One set of copies: every tag of every copy side by side, and what the kept copy ends with.
+function healthDuplicateDetail(set) {
   const diff = set.diff;
   if (!diff) return '';
   const cols = diff.copies.length + 1;
@@ -10404,6 +11394,17 @@ function healthDuplicateDetail(set, request) {
     ${row.values.map(value => `<span class="value${value ? '' : ' empty'}">${esc(value ?? 'none')}</span>`).join('')}
     <span class="value${row.after ? '' : ' empty'}">${esc(row.after ?? 'none')}</span>
   </div>`).join('');
+  return `<div class="config-table health-diff" style="--cols: ${cols}">
+      <div class="config-row config-row-head"><span>Tag</span>${head}<span>After</span></div>
+      ${rows}
+    </div>`;
+}
+
+// The choices a set's preview carries: the blanks the kept copy can take from the others, and a
+// pick where the copies disagree. They sit in the preview's footer, above its buttons, so a
+// long list of tags never scrolls them out of sight.
+function healthDuplicateChoices(set, request) {
+  if (!set.diff) return '';
   const picked = request.fills ?? set.fills.map(fill => fill.tag);
   const fills = set.fills.length ? `<div class="health-picks">
     <div class="set-info-t">Fill in from the other copies</div>
@@ -10416,10 +11417,14 @@ function healthDuplicateDetail(set, request) {
       ${[...new Set(choice.values.map(v => v.value))].map(value => `<button class="btn btn-ghost btn-sm" type="button" data-health-choose="${esc(choice.tag)}" data-key="${esc(set.key)}" data-value="${esc(value)}" aria-pressed="${choice.picked === value}">${esc(value)}</button>`).join('')}
     </div>`).join('')}
   </div>` : '';
-  return `<div class="config-table health-diff" style="--cols: ${cols}">
-      <div class="config-row config-row-head"><span>Tag</span>${head}<span>After</span></div>
-      ${rows}
-    </div>${fills}${differs}`;
+  return fills || differs ? `<div class="health-choices">${fills}${differs}</div>` : '';
+}
+
+// A long list of plans scrolls inside its box; a soft fade at the edge with more to see says so.
+function updateHealthPlansFade(plans) {
+  const away = plans.scrollHeight - plans.clientHeight - plans.scrollTop;
+  plans.classList.toggle('fade-bottom', away > 1);
+  plans.classList.toggle('fade-top', plans.scrollTop > 1);
 }
 
 async function runHealthPreview(check) {
@@ -10561,7 +11566,7 @@ function renderHealthLookups(run) {
     : !changes ? 'The tags already say what was found. Nothing to change.'
       : `Found tags for ${healthPlural(found.length, 'song')}${run.state === 'stopped' ? `, stopped after ${healthPlural(run.done, 'song')} of ${run.total.toLocaleString()}` : ''}. Sure matches and blanks are picked; look over the rest.`;
   const many = found.filter(lookup => lookup.changes.length).length > 1;
-  holder.hidden = false;
+  setHealthPreviewOpen(holder, true);
   healthPreviews[holder.id.replace('health-preview-', '')] = { lookupRun: run };
   holder.innerHTML = `
     <div class="set-info">
@@ -10577,7 +11582,27 @@ function renderHealthLookups(run) {
       <button class="btn btn-ghost" type="button" data-health-cancel="${holder.id.replace('health-preview-', '')}" data-run="${esc(run.id)}">Close</button>
       ${changes ? `<button class="btn btn-primary" type="button" data-health-write="${esc(run.check || '')}">${icon('i-check')}<span>Write the picked changes</span></button>` : ''}
     </div>`;
+  const plans = holder.querySelector?.('.health-plans');
+  if (plans) updateHealthPlansFade(plans);
 }
+
+// A plan list's fades follow where it is scrolled; a scroll does not bubble, so it is caught on
+// the way down, and a resize can add or remove the overflow.
+document.getElementById('health-body')?.addEventListener('scroll', event => {
+  if (event.target.classList?.contains('health-plans')) updateHealthPlansFade(event.target);
+}, true);
+window.addEventListener('resize', () => document.querySelectorAll('.health-plans').forEach(updateHealthPlansFade));
+
+// A command wider than its box scrolls sideways; a soft fade marks the side with more to see.
+function updateCommandFade(code) {
+  code.classList.toggle('fade-end', code.scrollWidth - code.clientWidth - code.scrollLeft > 1);
+  code.classList.toggle('fade-start', code.scrollLeft > 1);
+}
+const updateCommandCode = document.getElementById('update-command');
+updateCommandCode?.addEventListener('scroll', () => updateCommandFade(updateCommandCode), { passive: true });
+window.addEventListener('resize', () => {
+  if (updateCommandCode?.classList.contains('is-script')) updateCommandFade(updateCommandCode);
+});
 
 function healthWriteLookups(check, holder) {
   const byId = new Map();
@@ -10660,7 +11685,7 @@ document.querySelector('section[data-pane="health"]')?.addEventListener('click',
     const request = { ...preview.request, keys: [d.key] };
     if (d.healthChoose) request.choose = { ...(request.choose || {}), [d.healthChoose]: d.value };
     if (d.healthFillTag !== undefined) {
-      request.fills = [...target.closest('.health-plan').querySelectorAll('[data-health-fill-tag]:checked')].map(box => box.dataset.healthFillTag);
+      request.fills = [...target.closest('.health-choices').querySelectorAll('[data-health-fill-tag]:checked')].map(box => box.dataset.healthFillTag);
     }
     openHealthPreview('duplicates', request);
   }

@@ -18,6 +18,29 @@ use tokio_util::sync::CancellationToken;
 
 use super::super::waiting_line;
 use super::*;
+
+/// Each line a replay won't change keeps its hold's own words: could not tell and another song or
+/// take go only on rows that offer Keep anyway and begin as their hold's line does; the heart nobody
+/// played keeps the apps' waiting ending, so an app that waits on it reads it as waiting still.
+#[test]
+fn every_final_line_keeps_its_holds_words() {
+    for (kept, shown) in [
+        (COULD_NOT_TELL, COULD_NOT_TELL_FINAL),
+        (ANOTHER_SONG_OR_TAKE, ANOTHER_SONG_OR_TAKE_FINAL),
+        (NEVER_PLAYED, NEVER_PLAYED_OCTO_FINAL),
+    ] {
+        assert_eq!(final_words(kept), Some(shown), "{kept}");
+    }
+    assert!(COULD_NOT_TELL_FINAL.starts_with(COULD_NOT_TELL));
+    assert!(ANOTHER_SONG_OR_TAKE_FINAL.starts_with(ANOTHER_SONG_OR_TAKE));
+    assert!(
+        NEVER_PLAYED_OCTO_FINAL
+            .to_lowercase()
+            .ends_with(&NEVER_PLAYED.to_lowercase()),
+        "the apps' waiting ending"
+    );
+    assert_eq!(final_words(waiting_line(WaitingFor::AcoustIdOff)), None);
+}
 use crate::services::common::acquisition_tracker::acquisition_event_kinds;
 use crate::services::common::album_gates::tracks_wait_line;
 use crate::services::common::soulseek_hold_store::{HeldAlbumTrack, SoulseekHoldStore};
@@ -120,6 +143,8 @@ fn heard(user: &str) -> HeardRecord {
             itag: Some(140),
         },
         sample_id: None,
+        seconds: None,
+        server_made: false,
     }
 }
 
@@ -328,6 +353,11 @@ async fn keep_these_anyway_lands_every_held_track_for_the_hearting_user() {
         assert_eq!(gates.len(), 1);
         assert_eq!(gates[0].user, "brandon");
         assert_eq!(gates[0].heard, None, "nothing heard is read");
+        assert_eq!(
+            gates[0].expected_seconds,
+            octo_core::fingerprint::heart_gate::ExpectedSeconds::None,
+            "a keep vouches for no length"
+        );
         assert_eq!(gates[0].r, Some(recording_of(&request.external_id)));
     }
     assert_eq!(
@@ -375,6 +405,11 @@ async fn on_a_song_with_two_holders_keep_anyway_keeps_only_the_callers_heard_aud
     assert_eq!(gates.len(), 1);
     assert_eq!(gates[0].user, "brandon");
     assert_eq!(gates[0].reading, HeardReading::OnlyHeardOrMaster);
+    assert_eq!(
+        gates[0].expected_seconds,
+        octo_core::fingerprint::heart_gate::ExpectedSeconds::None,
+        "a keep vouches for no length"
+    );
     assert_eq!(
         gates[0].heard.as_ref().map(|heard| heard.source.clone()),
         Some(heard("brandon").source)
@@ -826,5 +861,69 @@ async fn keep_these_anyway_keeps_a_shared_held_track_for_the_caller_alone() {
     assert_eq!(second.requested_by(), ["brandon"]);
     assert_eq!(second.gates()[0].user, "brandon");
     assert_eq!(second.place().held_files, [file]);
+    stop.cancel();
+}
+
+/// A family member whose own library is full keeps a held song's heard audio, and a held album
+/// track's file, in their own library.
+#[tokio::test]
+async fn a_full_members_keep_lands_in_their_own_library() {
+    use crate::services::common::test_fakes::FakeMetadata;
+    use crate::services::family::test_support::{World, member};
+    use crate::services::family::{LibraryWriteGate, PersonalLibrary};
+    use octo_core::family::abilities::Preset;
+
+    let world = World::new(None);
+    let mut max = member("max", Preset::Member, 7);
+    max.edits.insert("StorageLimitGb".into(), serde_json::json!(1));
+    world.family.upsert_member(max);
+    world
+        .index
+        .note_placed(7, &format!("{}/max/A/B/c.flac", world.members()), 2_000_000_000);
+    let rig = memory_rig();
+    let personal = Arc::new(PersonalLibrary::new(
+        world.settings.clone(),
+        world.family.clone(),
+        world.index.clone(),
+        world.pool.clone(),
+    ));
+    rig.coordinator.use_family(super::super::FamilyHooks {
+        gate: Arc::new(LibraryWriteGate::new(
+            world.settings.clone(),
+            world.family.clone(),
+            personal,
+        )),
+        pool: world.pool.clone(),
+        metadata: Arc::new(FakeMetadata::default()),
+    });
+    let dir = tempfile::tempdir().expect("a temp dir");
+    rig.holds
+        .hold(song_hold("help", WaitingFor::AcoustIdOff, &["max"]));
+    rig.holds
+        .hold(album_track("night", &held_file(&dir, "night"), &["max"]));
+    let (taken, stop) = work(&rig, lands);
+
+    assert_eq!(
+        rig.coordinator.keep_anyway("soulseek:help", "max"),
+        KeepAnyway::Keeping
+    );
+    assert_eq!(
+        rig.coordinator.keep_anyway("soulseek:help-album", "max"),
+        KeepAnyway::Keeping
+    );
+    until(|| taken.lock().len() == 2).await;
+
+    let mut places: Vec<(String, Option<Vec<String>>)> = taken
+        .lock()
+        .iter()
+        .map(|request| (request.external_id.clone(), request.pool_destination()))
+        .collect();
+    places.sort();
+    let max = Some(vec!["max".to_string()]);
+    assert_eq!(
+        places,
+        [("help".to_string(), max.clone()), ("night".to_string(), max)],
+        "the heard audio and the held file"
+    );
     stop.cancel();
 }

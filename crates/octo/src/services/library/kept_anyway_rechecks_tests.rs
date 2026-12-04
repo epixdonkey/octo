@@ -97,6 +97,7 @@ async fn kept_anyway(answer: &str) -> Rig {
             as_heard: false,
             print: Some("AQADtEqk".into()),
             seconds: Some(154),
+            server_made: false,
         }),
         ..Default::default()
     });
@@ -162,6 +163,8 @@ async fn a_kept_anyway_file_its_person_has_played_is_searched_against_that_play(
             itag: Some(140),
         },
         sample_id: None,
+        seconds: None,
+        server_made: false,
     };
     rig.registry
         .remember_heard(&rig.song, "brandon", played.clone(), None);
@@ -173,4 +176,16 @@ async fn a_kept_anyway_file_its_person_has_played_is_searched_against_that_play(
         panic!("a gate");
     };
     assert_eq!(gate.heard.map(|heard| heard.source), Some(played.source));
+}
+
+/// A file kept by its person with nothing proven vouches for no length: the gate that replaces it
+/// leaves its expectation for the download to work out from the catalog.
+#[tokio::test]
+async fn a_kept_by_you_files_gate_leaves_its_expectation_to_the_download() {
+    use octo_core::fingerprint::heart_gate::ExpectedSeconds;
+    let rig = kept_anyway(UNKNOWN).await;
+    let KeptFor::Gate(gate) = rig.rechecks.gate_for(&rig.path, "brandon").await else {
+        panic!("a gate");
+    };
+    assert_eq!(gate.expected_seconds, ExpectedSeconds::NotComputed);
 }

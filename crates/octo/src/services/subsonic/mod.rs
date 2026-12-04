@@ -4,6 +4,7 @@
 
 pub mod credential_check;
 pub(crate) mod expiring_cache;
+pub mod list_changed;
 pub mod navidrome_admin_role;
 pub mod navidrome_identity_service;
 pub mod navidrome_version;
@@ -18,7 +19,9 @@ pub mod subsonic_response_builder;
 pub mod sync_catalog_service;
 
 pub use credential_check::{CredentialCheck, CredentialVerdict};
-pub use navidrome_identity_service::{NavidromeIdentityService, NavidromeLibrary};
+pub use navidrome_identity_service::{
+    LibraryPid, LibraryReadFailure, NavidromeIdentityService, NavidromeLibrary, WalkMemory,
+};
 pub use recent_scrobbles::RecentScrobbles;
 pub use request_identity::RequestIdentity;
 pub use search_budget::SearchBudget;

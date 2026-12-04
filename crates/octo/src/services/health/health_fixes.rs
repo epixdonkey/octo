@@ -14,6 +14,7 @@ use super::library_health::{
     AlbumDifference, BestReason, DuplicateSet, HealthTag, IHealthFields, SplitAlbum, tags_of,
 };
 use crate::services::library::SongLookup;
+use crate::services::library::album_rule::{Merge, MergeReason};
 use crate::services::library::library_tag_edits::song_tag_fields as fields_of;
 
 /// One tag a fix would write: what the song says now and what it gets.
@@ -270,6 +271,13 @@ impl PartialEq for FixStep {
 pub struct FixAnswer {
     pub state: String,
     pub detail: Option<String>,
+    /// The step wrote nothing because nothing needed changing.
+    pub unchanged: bool,
+    /// For a join: whether the song now shows on the lead's album ("yes", "no" or "unknown").
+    /// None from a server that does not say.
+    pub merges: Option<String>,
+    /// For a join that still shows apart, why ("folder", "folderOnly", "releaseIds", "libraries").
+    pub merge_reason: Option<String>,
 }
 
 impl FixAnswer {
@@ -277,6 +285,56 @@ impl FixAnswer {
         FixAnswer {
             state: state.to_string(),
             detail: detail.map(str::to_string),
+            unchanged: false,
+            merges: None,
+            merge_reason: None,
+        }
+    }
+
+    /// This answer for a join, saying whether the song now shows on the lead's album.
+    pub fn merging(mut self, merges: &str, reason: Option<&str>) -> Self {
+        self.merges = Some(merges.to_string());
+        self.merge_reason = reason.map(str::to_string);
+        self
+    }
+
+    /// This answer for a step that wrote nothing because nothing needed changing.
+    pub fn without_changes(mut self) -> Self {
+        self.unchanged = true;
+        self
+    }
+
+    /// Whether a join left the song apart from the lead's album, or could not say it did not.
+    pub fn still_apart(&self) -> bool {
+        matches!(self.merges.as_deref(), Some("no" | "unknown"))
+    }
+}
+
+/// How one join step ended, for the words that follow a run of joins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinResult {
+    /// The song the step's song was joined onto.
+    pub lead: String,
+    /// None from a server that does not say.
+    pub merges: Option<Merge>,
+    pub reason: Option<MergeReason>,
+    /// The step wrote nothing: the song already had the album's tags.
+    pub unchanged: bool,
+    /// The step wrote the album's tags.
+    pub applied: bool,
+    /// The step could not be done: it says nothing of whether its album still shows apart.
+    pub failed: bool,
+}
+
+impl JoinResult {
+    pub fn of(step: &FixStep, answer: &FixAnswer) -> JoinResult {
+        JoinResult {
+            lead: step.param("like").unwrap_or("").to_string(),
+            merges: answer.merges.as_deref().map(Merge::from_name),
+            reason: answer.merge_reason.as_deref().and_then(MergeReason::from_name),
+            unchanged: answer.unchanged || is_nothing_to_do(answer.detail.as_deref()),
+            applied: answer.state == "applied",
+            failed: false,
         }
     }
 }
@@ -295,6 +353,11 @@ pub struct FixOutcome {
     pub stopped: bool,
     /// Things worth knowing about what was done, like playlists that could not be changed.
     pub notes: Vec<String>,
+    /// How each join step ended, in order.
+    pub joins: Vec<JoinResult>,
+    /// Join steps that were skipped for a reason that leaves the album apart, like another
+    /// library: not a failure, and not a no-op.
+    pub apart: Vec<FixStep>,
 }
 
 impl FixOutcome {
@@ -309,6 +372,36 @@ impl FixOutcome {
     /// What puts every done step back, the last first.
     pub fn undo_steps(&self) -> Vec<FixStep> {
         self.done.iter().rev().filter_map(FixStep::undo_step).collect()
+    }
+
+    /// Whether every join that wrote the album's tags also merged, or the server did not say.
+    fn joins_merged(&self) -> bool {
+        self.joins
+            .iter()
+            .filter(|join| join.applied)
+            .all(|join| matches!(join.merges, None | Some(Merge::Yes)))
+    }
+
+    /// For each reason an album still shows apart, how many albums (distinct leads) there are.
+    /// A step that wrote nothing says nothing of an album it cannot tell about.
+    pub fn apart_counts(&self) -> Vec<(words::ApartKind, usize)> {
+        let mut leads: HashMap<words::ApartKind, HashSet<&str>> = HashMap::new();
+        for join in self.joins.iter().filter(|join| !join.failed) {
+            let Some(merges) = join.merges else {
+                continue;
+            };
+            let Some(kind) = words::ApartKind::of(merges, join.reason) else {
+                continue;
+            };
+            if kind == words::ApartKind::Unknown && !join.applied {
+                continue;
+            }
+            leads.entry(kind).or_default().insert(&join.lead);
+        }
+        leads
+            .into_iter()
+            .map(|(kind, leads)| (kind, leads.len()))
+            .collect()
     }
 
     /// One line: what was done, and what was not.
@@ -343,10 +436,7 @@ impl FixOutcome {
             ));
         }
         if joins > 0 {
-            parts.push(format!(
-                "moved {} onto their album",
-                count_text(joins, "song", "songs")
-            ));
+            parts.push(words::join_head(joins, self.joins_merged()));
         }
         if covers > 0 {
             parts.push(format!("added {}", count_text(covers, "cover", "covers")));
@@ -366,9 +456,15 @@ impl FixOutcome {
                 count_text(backs, "song", "songs")
             ));
         }
+        let matched = self
+            .joins
+            .iter()
+            .any(|join| join.unchanged && !join.failed && join.merges == Some(Merge::No));
         let head = if parts.is_empty() {
             if self.unchanged.is_empty() {
                 "Nothing was done.".to_string()
+            } else if matched {
+                words::ALBUM_TAGS_MATCHED.to_string()
             } else {
                 "Nothing needed changing.".to_string()
             }
@@ -391,7 +487,90 @@ impl FixOutcome {
             ),
         };
         let notes: String = self.notes.iter().map(|note| format!(" {note}")).collect();
-        format!("{head}{stop}{miss}{notes}")
+        let apart: String = words::after_lines(&self.apart_counts())
+            .iter()
+            .map(|line| format!(" {line}"))
+            .collect();
+        format!("{head}{stop}{miss}{notes}{apart}")
+    }
+}
+
+/// The answers of a run, sorted as they come: what was done, what needed nothing, what failed,
+/// the joins skipped for a reason that leaves their album apart, and how each join ended.
+#[derive(Debug, Clone, Default)]
+pub struct RunSorted {
+    pub done: Vec<FixStep>,
+    pub unchanged: Vec<FixStep>,
+    pub failed: Vec<(FixStep, String)>,
+    pub rehearsed: bool,
+    /// Copies kept because someone starred or rated them since the preview, or their marks could
+    /// not be read.
+    pub kept_rated: usize,
+    pub joins: Vec<JoinResult>,
+    pub apart: Vec<FixStep>,
+    /// Songs a join gave the album's tags and that still show apart.
+    pub still_apart: HashSet<String>,
+}
+
+impl RunSorted {
+    /// Files one step by its answer.
+    pub fn sort(&mut self, step: FixStep, answer: &FixAnswer) {
+        let kept = matches!(
+            answer.detail.as_deref(),
+            Some(super::keep_marks::RATED_SINCE | super::keep_marks::MARKS_UNREAD)
+        );
+        if step.action == actions::JOIN_ALBUM {
+            self.joins.push(JoinResult::of(&step, answer));
+            if answer.state == "applied" && answer.still_apart() {
+                self.still_apart.insert(step.id.clone());
+            }
+        }
+        match answer.state.as_str() {
+            "applied" => self.done.push(step),
+            "rehearsed" => self.rehearsed = true,
+            "skipped" if kept => {
+                self.kept_rated += 1;
+                self.unchanged.push(step);
+            }
+            // The server says it wrote nothing; the words are the fallback for one that does not.
+            "skipped" if answer.unchanged || is_nothing_to_do(answer.detail.as_deref()) => {
+                self.unchanged.push(step);
+            }
+            // Songs in different libraries are apart, not failed; any other skipped join failed.
+            "skipped"
+                if answer.merges.as_deref() == Some("no")
+                    && answer.merge_reason.as_deref() == Some("libraries") =>
+            {
+                self.apart.push(step)
+            }
+            state => {
+                let why = answer
+                    .detail
+                    .clone()
+                    .filter(|words| !words.is_empty())
+                    .unwrap_or_else(|| format!("the server said {state}"));
+                if step.action == actions::JOIN_ALBUM
+                    && let Some(join) = self.joins.last_mut()
+                {
+                    join.failed = true;
+                }
+                self.failed.push((step, why));
+            }
+        }
+    }
+
+    /// The run's outcome, with the notes about what was done.
+    pub fn outcome(self, stopped: bool, notes: Vec<String>) -> FixOutcome {
+        FixOutcome {
+            done: self.done,
+            unchanged: self.unchanged,
+            failed: self.failed,
+            rehearsed: self.rehearsed,
+            stopped,
+            notes,
+            joins: self.joins,
+            apart: self.apart,
+        }
     }
 }
 

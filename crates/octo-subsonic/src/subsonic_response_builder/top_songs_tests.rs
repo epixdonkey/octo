@@ -3,6 +3,7 @@ use std::sync::Arc;
 use octo_core::models::domain::Song;
 use octo_core::settings::SubsonicSettings;
 use octo_core::soulseek::SoulseekRouting;
+use octo_core::soulseek::row_facts::{FactsWanted, RowFacts, ServeShape};
 use serde_json::{Value, json};
 
 use super::*;
@@ -13,6 +14,22 @@ struct TestIds;
 impl IdRegistry for TestIds {
     fn register(&self, routing: SoulseekRouting) -> String {
         format!("{:?}:{}", routing.kind, routing.artist.unwrap_or_default())
+    }
+
+    fn row_facts(&self, _song_id: &str) -> RowFacts {
+        RowFacts::default()
+    }
+
+    fn facts_wanted(&self, _song_id: &str, _wanted: FactsWanted) {}
+
+    fn outside_listed(&self, _song_id: &str) {}
+
+    fn serve_shape(&self) -> ServeShape {
+        ServeShape::Full
+    }
+
+    fn album_shape(&self) -> ServeShape {
+        ServeShape::Full
     }
 }
 
@@ -27,6 +44,7 @@ fn outside(title: &str) -> Song {
         artist: "Drake".into(),
         album: "HABIBTI (FOMO)".into(),
         duration: Some(218),
+        catalog_seconds: Some(218),
         is_local: false,
         external_provider: Some("soulseek".into()),
         external_id: Some(format!("ext-{title}")),

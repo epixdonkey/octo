@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use octo_core::fingerprint::heart_gate::{AcquisitionOrigin, HeardReading, HeardRecording, HeartGate};
+use octo_core::fingerprint::heart_gate::{
+    AcquisitionOrigin, ExpectedSeconds, HeardReading, HeardRecording, HeartGate,
+};
 use octo_core::fingerprint::{AcoustIdLookup, AcoustIdRecording, AcoustIdResult};
 use octo_core::models::domain::{Album, Song};
 use octo_core::settings::{AppSettings, DownloadSource, SettingsStore, SoulseekSettings, SubsonicSettings};
@@ -79,8 +81,18 @@ fn candidate_allowed_rejected_candidate_is_never_offered_again() {
     let registry = RejectedPeerRegistry::in_memory();
     registry.deny(Some("peer1"), Some("a.flac"), "wrong recording", "A - B");
 
-    assert!(!candidate_allowed(&hit("peer1", "a.flac"), Some(&registry), true));
-    assert!(candidate_allowed(&hit("peer1", "b.flac"), Some(&registry), true));
+    assert!(!candidate_allowed(
+        &hit("peer1", "a.flac"),
+        Some(&registry),
+        true,
+        None
+    ));
+    assert!(candidate_allowed(
+        &hit("peer1", "b.flac"),
+        Some(&registry),
+        true,
+        None
+    ));
 }
 
 /// Turning the setting off is the fastest recovery from a wrong denial, so it has to work
@@ -90,12 +102,170 @@ fn candidate_allowed_verification_off_the_list_is_inert() {
     let registry = RejectedPeerRegistry::in_memory();
     registry.deny(Some("peer1"), Some("a.flac"), "wrong recording", "A - B");
 
-    assert!(candidate_allowed(&hit("peer1", "a.flac"), Some(&registry), false));
+    assert!(candidate_allowed(
+        &hit("peer1", "a.flac"),
+        Some(&registry),
+        false,
+        None
+    ));
 }
 
 #[test]
 fn candidate_allowed_no_registry_filters_nothing() {
-    assert!(candidate_allowed(&hit("peer1", "a.flac"), None, true));
+    assert!(candidate_allowed(&hit("peer1", "a.flac"), None, true, None));
+}
+
+/// The refusal scope of the walk's "Started", which its checks remember refused files for.
+fn started_scope(walk: &Walk) -> SongScope {
+    let song = &walk.songs[3];
+    SongScope::of(
+        "soulseek",
+        song.external_id.as_deref().expect("an id"),
+        &song.artist,
+        &song.title,
+        Some(&song.album),
+        song.duration,
+    )
+}
+
+/// An album folder's file refused for its own track's song never counts toward its folder: a
+/// clean folder of nine beats a folder of all ten with two refused. A refusal for one song leaves
+/// the file free for another track, and nothing is refused while refusals are not remembered.
+#[test]
+fn album_picker_reads_each_tracks_scope() {
+    const WORDS: [&str; 10] = [
+        "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel", "India", "Juliet",
+    ];
+    let tracks: Vec<Song> = WORDS
+        .iter()
+        .enumerate()
+        .map(|(i, title)| Song {
+            external_provider: Some("soulseek".into()),
+            external_id: Some(format!("id-{}", i + 1)),
+            artist: "Drake".into(),
+            title: title.to_string(),
+            album: "Nothing Was the Same".into(),
+            duration: Some(200),
+            track: Some(i as i32 + 1),
+            ..Default::default()
+        })
+        .collect();
+    let wanted: Vec<AlbumTrack> = tracks
+        .iter()
+        .map(|song| {
+            AlbumTrack::new(
+                song.external_id.clone().unwrap_or_default(),
+                song.title.clone(),
+                song.duration,
+                song.track,
+            )
+        })
+        .collect();
+    let folder = |user: &str, count: usize| -> Vec<SoulseekFileHit> {
+        tracks
+            .iter()
+            .take(count)
+            .map(|song| SoulseekFileHit {
+                username: user.into(),
+                filename: remote(&format!(r"{user}\NWTS"), song),
+                extension: "flac".into(),
+                size: 40_000_000,
+                length: song.duration,
+                ..Default::default()
+            })
+            .collect()
+    };
+    let mut hits = folder("full", 10);
+    hits.extend(folder("clean", 9));
+    let scopes = track_scopes(&tracks);
+    let registry = RejectedPeerRegistry::in_memory();
+    for song in &tracks[..2] {
+        registry.deny_for_song(
+            &scopes[song.external_id.as_deref().expect("an id")],
+            Some("full"),
+            Some(&remote(r"full\NWTS", song)),
+            "is 'Drake - Hold On'",
+            "Drake - Started",
+        );
+    }
+    let pick = |remembers: bool| {
+        choose_album_folder(&hits, &wanted, &tracks, &registry, remembers, |_| true).expect("a choice")
+    };
+    let choice = pick(true);
+    assert_eq!(choice.username, "clean");
+    assert_eq!(choice.files.len(), 9);
+    assert_eq!(pick(false).username, "full");
+
+    let bravo_file = &hits[1];
+    assert!(!file_allowed(&scopes, &registry, true, &wanted[1], bravo_file));
+    assert!(file_allowed(&scopes, &registry, true, &wanted[0], bravo_file));
+    assert!(file_allowed(&scopes, &registry, false, &wanted[1], bravo_file));
+}
+
+/// Find songs reads a file's refusal for the song it shows: an outside song's by its id, another
+/// song's never, and a plain library song's by its names and length.
+#[test]
+fn find_songs_reads_the_scope() {
+    use crate::services::common::song_finder::FindTarget;
+    let registry = RejectedPeerRegistry::in_memory();
+    let settings = SoulseekSettings::default();
+    let hit = SoulseekFileHit {
+        username: "peer".into(),
+        filename: r"Music\Drake\04 - Started.flac".into(),
+        extension: "flac".into(),
+        size: 40_000_000,
+        length: Some(180),
+        ..Default::default()
+    };
+    let outside = FindTarget {
+        external_id: Some("id-started".into()),
+        ..FindTarget::new(
+            "Drake",
+            "Started",
+            Some("Nothing Was the Same"),
+            Some(180),
+            "cover",
+        )
+    };
+    registry.deny_for_song(
+        &outside.song_scope(),
+        Some("peer"),
+        Some(&hit.filename),
+        "is 'Drake - Hold On'",
+        "Drake - Started",
+    );
+    let refused = Some("Octo downloaded this file before and it was the wrong recording".to_string());
+    let judged = |scope: &SongScope| {
+        soulseek_candidates::judge(
+            &hit,
+            Judged {
+                title: "Started",
+                album: Some("Nothing Was the Same"),
+                duration: Some(180),
+                settings: &settings,
+                rejected: Some(&registry),
+                remembers_rejections: true,
+                artist: Some("Drake"),
+                scope: Some(scope),
+            },
+        )
+        .0
+    };
+    assert_eq!(judged(&outside.song_scope()), refused);
+    let other = FindTarget {
+        external_id: Some("id-other".into()),
+        ..FindTarget::new("Drake", "Started", None, Some(180), "cover")
+    };
+    assert_ne!(judged(&other.song_scope()), refused);
+    let library = FindTarget::new(
+        "Drake",
+        "Started",
+        Some("Nothing Was the Same"),
+        Some(180),
+        "cover",
+    );
+    assert!(library.song_scope().track.is_empty());
+    assert_eq!(judged(&library.song_scope()), refused);
 }
 
 #[test]
@@ -546,6 +716,9 @@ struct SlskdState {
     dead_videos: HashSet<String>,
     /// Videos /stream refuses while a fresh /facts finds the shim busy.
     busy_videos: HashSet<String>,
+    /// What a fresh /stream sends at each format (`itag=`): the bytes and their content type.
+    /// None of them answers as a shim older than fresh streams does.
+    fresh_streams: HashMap<u32, (Vec<u8>, &'static str)>,
 }
 
 /// slskd as far as one walk needs: logged in, searches answered from a script, and every batch
@@ -723,6 +896,39 @@ impl Respond for FakeSlskd {
         if path == "/stream" && (dead || busy) {
             return json_answer(&json!({"error": "video_unavailable"}), 410);
         }
+        let fresh_itag = request
+            .url
+            .query_pairs()
+            .any(|(k, v)| k == "fresh" && v == "1")
+            .then(|| {
+                request
+                    .url
+                    .query_pairs()
+                    .find(|(k, _)| k == "itag")
+                    .and_then(|(_, v)| v.parse::<u32>().ok())
+            })
+            .flatten();
+        if path == "/stream"
+            && let Some(itag) = fresh_itag
+        {
+            let served = {
+                let mut state = self.state.lock();
+                let served = state.fresh_streams.get(&itag).cloned();
+                if served.is_some() {
+                    state.last_download = asked_video.clone();
+                }
+                served
+            };
+            if let Some((bytes, content_type)) = served {
+                return ResponseTemplate::new(200)
+                    .insert_header("x-octo-fresh", "1")
+                    .set_body_raw(bytes, content_type);
+            }
+            if !self.state.lock().fresh_streams.is_empty() {
+                return json_answer(&json!({"error": "itag_unavailable", "fresh": true}), 404)
+                    .insert_header("x-octo-fresh", "1");
+            }
+        }
         if path == "/facts" && dead {
             return json_answer(&json!({"error": "video_unavailable", "fresh": true}), 410);
         }
@@ -853,7 +1059,7 @@ impl Respond for FakeSlskd {
 struct AskedReviews(Mutex<Vec<VerificationResult>>);
 
 impl crate::services::common::ReviewQueue for AskedReviews {
-    fn add_review(&self, _: &str, _: &str, _: &Song, verdict: &VerificationResult) -> bool {
+    fn add_review(&self, _: &str, _: &str, _: &Song, verdict: &VerificationResult, _: bool) -> bool {
         self.0.lock().push(verdict.clone());
         true
     }
@@ -861,6 +1067,8 @@ impl crate::services::common::ReviewQueue for AskedReviews {
 
 struct Walk {
     service: Arc<BaseDownloadService>,
+    /// The Soulseek backend under the service, for the picker a test hands it.
+    backend: Arc<SoulseekDownloadService>,
     registry: Arc<ExternalIdRegistry>,
     slskd: FakeSlskd,
     songs: Vec<Song>,
@@ -954,12 +1162,15 @@ async fn build_all(
         .iter()
         .enumerate()
         .map(|(i, (title, seconds))| {
+            // Minted from the catalog's row of the track, which names its length.
             let id = registry.register(SoulseekRouting {
                 kind: RoutingKind::Song,
                 artist: Some("Drake".into()),
                 title: Some(title.to_string()),
                 album: Some("Nothing Was the Same".into()),
                 duration: Some(*seconds),
+                catalog_seconds: Some(*seconds),
+                catalog_seconds_from: Some(octo_core::soulseek::catalog_length::CatalogSource::Deezer),
                 track: Some(i as i32 + 1),
                 ..Default::default()
             });
@@ -1069,6 +1280,7 @@ async fn build_all(
     let services = DownloadServices {
         concurrency: Some(Arc::new(DownloadConcurrency::new(Arc::clone(&settings)))),
         review_queue: Some(reviews.clone()),
+        id_registry: Some(registry.clone()),
         ..Default::default()
     };
     let acoust_id = url::Url::parse(&format!("{}/", server.uri())).expect("parses");
@@ -1098,9 +1310,10 @@ async fn build_all(
         spotiflac: None,
         preview_copies,
     };
-    let (service, _) = SoulseekDownloadService::build(core, services, parts);
+    let (service, backend) = SoulseekDownloadService::build(core, services, parts);
     Walk {
         service,
+        backend,
         registry,
         slskd,
         songs,
@@ -1376,6 +1589,95 @@ async fn a_cancelled_waiter_answers_false_and_the_walk_goes_on() {
     assert!(walked);
     assert_eq!(walk.slskd.searches(), names(&["Drake Nothing Was the Same"]));
     assert_eq!(placed_flacs(&root), 4);
+}
+
+/// A walk stopped while it looks for the album starts none of its songs and answers false; the same
+/// walk asked for meanwhile does not take that answer and walks the album itself.
+#[tokio::test]
+async fn a_stopped_walk_starts_no_song_and_the_walk_behind_it_walks_the_album() {
+    let root = Root::new("octo-albumwalk-");
+    let stop = CancellationToken::new();
+    let stopper = stop.clone();
+    let walk = build(&root, true, move |songs| {
+        Arc::new(move |text: &str| {
+            if text != "Drake Nothing Was the Same" {
+                return Vec::new();
+            }
+            stopper.cancel();
+            let files: Vec<(String, i32)> = songs
+                .iter()
+                .map(|s| (remote(r"Music\Drake\NWTS", s), duration_of(s)))
+                .collect();
+            vec![response("albumpeer", &files)]
+        })
+    })
+    .await;
+    for song in &walk.songs {
+        walk.slskd
+            .length(&remote(r"Music\Drake\NWTS", song), duration_of(song));
+    }
+
+    let (stopped, behind) = tokio::join!(
+        walk.service.download_album_with_source(
+            "soulseek",
+            &walk.album_id,
+            DownloadSource::Soulseek,
+            false,
+            &stop,
+            None
+        ),
+        walk_album(&walk)
+    );
+
+    assert!(!stopped.expect("the walk runs"), "it left songs out");
+    assert!(behind, "the walk behind it brought the album");
+    assert_eq!(placed_flacs(&root), 4);
+}
+
+/// A walk stopped while it fetches songs fetches those to their end and starts no other.
+#[tokio::test]
+async fn a_stopped_walk_lands_the_songs_it_was_fetching_and_starts_no_other() {
+    let root = Root::new("octo-albumwalk-");
+    let stop = CancellationToken::new();
+    let stopper = stop.clone();
+    let walk = build(&root, true, move |songs| {
+        Arc::new(move |text: &str| {
+            if !text.contains("Intro") {
+                return Vec::new();
+            }
+            // The first song's search is answered, and the walk is stopped.
+            stopper.cancel();
+            let song = &songs[0];
+            vec![response(
+                "songpeer",
+                &[(remote("Singles", song), duration_of(song))],
+            )]
+        })
+    })
+    .await;
+    walk.slskd
+        .length(&remote("Singles", &walk.songs[0]), duration_of(&walk.songs[0]));
+
+    let all = walk
+        .service
+        .download_album_with_source(
+            "soulseek",
+            &walk.album_id,
+            DownloadSource::Soulseek,
+            false,
+            &stop,
+            None,
+        )
+        .await
+        .expect("the walk runs");
+
+    assert!(!all, "it left songs out");
+    let searches = walk.slskd.searches();
+    assert!(
+        !searches.iter().any(|s| s.contains("Started")),
+        "the last song never had its turn: {searches:?}"
+    );
+    assert_eq!(placed_flacs(&root), 1, "the song it was fetching landed");
 }
 
 /// A Soulseek walk asked for while a YouTube walk of the same album runs does not take the YouTube
@@ -1742,6 +2044,50 @@ async fn a_peer_that_delivers_the_wrong_length_is_passed_over_for_the_next() {
     );
 }
 
+/// A song minted from a 465 s radio edit whose catalog track runs 526 s is checked against 526:
+/// the 465 s file is never kept, the 526 s one is.
+#[tokio::test]
+async fn a_download_is_checked_against_the_catalogs_length_never_the_mint_length() {
+    use octo_core::soulseek::catalog_length::CatalogSource;
+    let root = Root::new("octo-expected-");
+    let walk = build(&root, false, |_| {
+        Arc::new(|text: &str| {
+            if text.contains("Started") {
+                vec![
+                    response("shortpeer", &[(r"A\Drake\04 - Started.flac".to_string(), 465)]),
+                    response("rightpeer", &[(r"B\Drake\04 - Started.flac".to_string(), 526)]),
+                ]
+            } else {
+                Vec::new()
+            }
+        })
+    })
+    .await;
+    let id = walk.songs[3].external_id.clone().expect("an id");
+    {
+        // Minted from the radio edit; the catalog's row of the track says 526.
+        let shared = walk.registry.peek_song(&id).expect("registered");
+        let mut routing = shared.lock();
+        routing.duration = Some(465);
+        routing.catalog_seconds = Some(526);
+        routing.catalog_seconds_from = Some(CatalogSource::Deezer);
+    }
+    walk.slskd.length(r"A\Drake\04 - Started.flac", 465);
+    walk.slskd.length(r"B\Drake\04 - Started.flac", 526);
+    for file in [r"A\Drake\04 - Started.flac", r"B\Drake\04 - Started.flac"] {
+        walk.slskd.state.lock().with_audio.insert(file.to_string());
+    }
+
+    let path = acquire(&walk, &id, None)
+        .await
+        .expect("the file of the catalog's length is kept");
+
+    let users: Vec<String> = walk.slskd.batches().into_iter().map(|(u, ..)| u).collect();
+    assert_eq!(users.last().map(String::as_str), Some("rightpeer"), "{users:?}");
+    assert!(std::path::Path::new(&path).is_file(), "{path}");
+    assert_eq!(placed_flacs(&root), 1);
+}
+
 // ---- The preview check ------------------------------------------------------------------
 
 /// 180 s of audio ffmpeg makes from a lavfi source, encoded as `format`; None where ffmpeg or
@@ -1849,10 +2195,11 @@ async fn a_file_that_does_not_sound_like_the_preview_is_passed_over_for_the_next
     assert_eq!(users, names(&["wrongpeer", "rightpeer"]));
     assert!(std::path::Path::new(&path).is_file(), "{path}");
     assert_eq!(placed_flacs(&root), 1);
-    assert!(
-        walk.rejected
-            .is_denied(Some("wrongpeer"), Some(r"A\Drake\04 - Started.flac"))
-    );
+    assert!(walk.rejected.is_denied_for_song(
+        Some(&started_scope(&walk)),
+        Some("wrongpeer"),
+        Some(r"A\Drake\04 - Started.flac")
+    ));
     assert!(
         !walk
             .rejected
@@ -1949,10 +2296,11 @@ async fn a_lone_link_is_confirmed_by_a_preview_that_agrees_and_refused_by_one_th
     let users: Vec<String> = walk.slskd.batches().into_iter().map(|(u, ..)| u).collect();
     assert_eq!(users, names(&["wrongpeer", "rightpeer"]));
     assert!(std::path::Path::new(&path).is_file(), "{path}");
-    assert!(
-        walk.rejected
-            .is_denied(Some("wrongpeer"), Some(r"A\Drake\04 - Started.flac"))
-    );
+    assert!(walk.rejected.is_denied_for_song(
+        Some(&started_scope(&walk)),
+        Some("wrongpeer"),
+        Some(r"A\Drake\04 - Started.flac")
+    ));
     assert!(
         !walk
             .rejected
@@ -1987,6 +2335,60 @@ async fn a_lone_link_without_a_preview_is_kept_and_asked_about() {
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert_eq!(asked[0].reason, InconclusiveReason::LoneLink);
     assert_eq!(asked[0].candidate_recording_id.as_deref(), Some("rec-started"));
+}
+
+/// AcoustID naming the song only in another script, "ドレイク - 始まった", at `seconds`, by 12
+/// people's submissions.
+fn native_lookup(seconds: i32) -> Value {
+    json!({"status": "ok", "results": [{
+        "id": "result", "score": 0.97,
+        "recordings": [{
+            "id": "rec-native", "title": "始まった", "artists": [{"name": "ドレイク"}],
+            "duration": seconds, "sources": 12,
+        }],
+    }]})
+}
+
+/// A file AcoustID names only in another script is held to the song's YouTube stream: the noise,
+/// which sounds nothing like the believed row, is refused for this song (its peer remembered for
+/// the song, never for every song), and the song's own file lands unproven.
+#[tokio::test]
+async fn a_file_named_in_another_script_that_does_not_sound_like_the_stream_is_refused_for_the_song() {
+    let root = Root::new("octo-preview-");
+    let Some((walk, preview)) = verified_walk(&root).await else {
+        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
+        return;
+    };
+    {
+        let mut state = walk.slskd.state.lock();
+        state.preview = Some(preview);
+        state.lookup_by_video.insert(String::new(), native_lookup(180));
+    }
+
+    let path = acquire(&walk, walk.songs[3].external_id.as_deref().expect("an id"), None)
+        .await
+        .expect("the second peer's file is kept");
+
+    let users: Vec<String> = walk.slskd.batches().into_iter().map(|(u, ..)| u).collect();
+    assert_eq!(users, names(&["wrongpeer", "rightpeer"]));
+    assert!(std::path::Path::new(&path).is_file(), "{path}");
+    let scope = started_scope(&walk);
+    assert!(walk.rejected.is_denied_for_song(
+        Some(&scope),
+        Some("wrongpeer"),
+        Some(r"A\Drake\04 - Started.flac")
+    ));
+    assert!(
+        !walk
+            .rejected
+            .is_denied_for_song(None, Some("wrongpeer"), Some(r"A\Drake\04 - Started.flac")),
+        "not for every song"
+    );
+    assert!(!walk.rejected.is_denied_for_song(
+        Some(&scope),
+        Some("rightpeer"),
+        Some(r"B\Drake\04 - Started.flac")
+    ));
 }
 
 /// A Lidarr fetcher that hands over whatever audio it was given.
@@ -2285,6 +2687,97 @@ async fn soulseek_then_you_tube_falls_back_to_the_mp3_when_soulseek_has_nothing(
     );
 }
 
+/// Three seconds of tone as YouTube serves a video: Opus in WebM (251) and AAC in MP4 (140).
+fn you_tube_streams(dir: &std::path::Path) -> HashMap<u32, (Vec<u8>, &'static str)> {
+    let make = |name: &str, codec: &[&str]| {
+        let out = dir.join(name);
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"])
+            .arg("sine=frequency=440:duration=3")
+            .args(codec)
+            .arg(&out)
+            .status()
+            .expect("ffmpeg runs: YouTube downloads need it");
+        assert!(made.success(), "{name}");
+        std::fs::read(out).expect("made")
+    };
+    HashMap::from([
+        (
+            251,
+            (
+                make("251.webm", &["-c:a", "libopus", "-b:a", "128k", "-f", "webm"]),
+                "audio/webm",
+            ),
+        ),
+        (
+            140,
+            (
+                make("140.mp4", &["-c:a", "aac", "-b:a", "128k", "-f", "mp4"]),
+                "audio/mp4",
+            ),
+        ),
+    ])
+}
+
+/// Every audio packet of a file, as ffmpeg reads them without decoding.
+fn audio_packets(file: &std::path::Path) -> Vec<u8> {
+    let out = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(file)
+        .args(["-map", "0:a:0", "-c", "copy", "-f", "data", "-"])
+        .output()
+        .expect("ffmpeg runs");
+    assert!(out.status.success(), "{}", file.display());
+    out.stdout
+}
+
+/// #154: a YouTube download that is no heart's or play's (here the fallback of a heart with
+/// Soulseek empty and no gate, as an import or a request runs) lands YouTube's own Opus, its
+/// packets the video's, by default; M4A when the server says so; and never asks the shim to
+/// encode anything.
+#[tokio::test]
+async fn a_you_tube_download_keeps_youtubes_own_audio_in_the_servers_format() {
+    let root = Root::new("octo-attempts-");
+    let walk = build_with(&root, false, DownloadSource::SoulseekThenYouTube, |_| {
+        Arc::new(|_: &str| Vec::new())
+    })
+    .await;
+    let made = tempfile::tempdir().expect("a temp dir");
+    let streams = you_tube_streams(made.path());
+    let packets_of = |itag: u32| {
+        let file = made.path().join(format!("{itag}.served"));
+        std::fs::write(&file, &streams[&itag].0).expect("written");
+        audio_packets(&file)
+    };
+    walk.slskd.state.lock().fresh_streams = streams.clone();
+
+    let opus = acquire(&walk, walk.songs[3].external_id.as_deref().expect("an id"), None)
+        .await
+        .expect("the YouTube copy lands");
+    assert!(
+        opus.ends_with(".opus") && std::path::Path::new(&opus).is_file(),
+        "{opus}"
+    );
+    assert_eq!(audio_packets(std::path::Path::new(&opus)), packets_of(251));
+
+    let mut settings = (*walk.settings.current()).clone();
+    settings.subsonic.you_tube_download_format = octo_core::settings::YouTubeDownloadFormat::M4a;
+    walk.settings.set(settings);
+    let m4a = acquire(&walk, walk.songs[1].external_id.as_deref().expect("an id"), None)
+        .await
+        .expect("the YouTube copy lands");
+    assert!(
+        m4a.ends_with(".m4a") && std::path::Path::new(&m4a).is_file(),
+        "{m4a}"
+    );
+    assert_eq!(audio_packets(std::path::Path::new(&m4a)), packets_of(140));
+
+    assert!(
+        walk.slskd.state.lock().you_tube_downloads.is_empty(),
+        "the shim's own /download is never asked while it streams fresh"
+    );
+}
+
 #[tokio::test]
 async fn a_song_without_a_routing_is_an_invalid_operation() {
     let root = Root::new("octo-attempts-");
@@ -2388,7 +2881,9 @@ async fn a_play_takes_youtube_musics_video_for_the_song_before_the_yt_dlp_search
 
     let routing = walk.registry.lookup(&id).expect("known").snapshot();
     assert_eq!(routing.you_tube_id.as_deref(), Some("ytm-atv"));
-    assert!(routing.shown_duration.is_some());
+    // The picked video's length is kept as its own, never as the song's shown or mint length.
+    assert!(routing.stream_seconds.is_some());
+    assert_eq!(routing.duration, length);
     let asked: Vec<String> = walk
         ._server
         .received_requests()
@@ -2420,11 +2915,16 @@ struct SteadyPreview;
 
 #[async_trait::async_trait]
 impl crate::services::prefetch::PreviewSource for SteadyPreview {
-    async fn open_whole(&self, _video_id: &str) -> Option<crate::services::prefetch::WholePreview> {
+    async fn open_whole(
+        &self,
+        _video_id: &str,
+    ) -> Result<crate::services::prefetch::WholePreview, crate::services::you_tube::you_tube_resolver::Failure>
+    {
         let body: Vec<std::io::Result<bytes::Bytes>> = vec![Ok(bytes::Bytes::from(vec![7u8; 1000]))];
-        Some(crate::services::prefetch::WholePreview {
+        Ok(crate::services::prefetch::WholePreview {
             content_type: "audio/mp4".to_string(),
             total: 1000,
+            length: Default::default(),
             body: Box::pin(futures::stream::iter(body)),
         })
     }
@@ -2451,7 +2951,7 @@ async fn waiting_walk(root: &Root) -> (Walk, String, Arc<PreviewCopies>) {
     .await;
     let id = walk.songs[0].external_id.clone().expect("an id");
     walk.registry.set_you_tube_id(&id, OLD_VIDEO);
-    assert!(walk.registry.set_pending_video(&id, OLD_VIDEO, NEW_VIDEO));
+    assert!(walk.registry.set_pending_video(&id, OLD_VIDEO, NEW_VIDEO, None));
     copies.start(OLD_VIDEO, None);
     for _ in 0..500 {
         if copies.is_ready(OLD_VIDEO) {
@@ -2500,7 +3000,10 @@ async fn a_play_picking_up_past_the_first_byte_streams_the_old_video_and_leaves_
 
     let routing = walk.registry.lookup(&id).expect("known").snapshot();
     assert_eq!(routing.you_tube_id.as_deref(), Some(OLD_VIDEO));
-    assert_eq!(routing.pending_video.as_deref(), Some(NEW_VIDEO));
+    assert_eq!(
+        routing.pending.as_ref().map(|p| p.video.as_str()),
+        Some(NEW_VIDEO)
+    );
     assert_eq!(streamed(&walk).await, [OLD_VIDEO]);
 }
 
@@ -2518,7 +3021,7 @@ async fn a_play_from_the_first_byte_streams_the_new_video_and_drops_the_old_copy
     let routing = walk.registry.lookup(&id).expect("known").snapshot();
     assert_eq!(routing.you_tube_id.as_deref(), Some(NEW_VIDEO));
     assert_eq!(routing.video_pick, SoulseekRouting::VIDEO_PICK);
-    assert_eq!(routing.pending_video, None);
+    assert_eq!(routing.pending.as_ref().map(|p| p.video.as_str()), None);
     assert_eq!(streamed(&walk).await, [NEW_VIDEO]);
     assert!(!copies.is_ready(OLD_VIDEO), "the old video's copy went");
 }
@@ -2965,6 +3468,62 @@ async fn three_videos_that_are_other_recordings_fail_the_download() {
     assert_eq!(walk.slskd.state.lock().you_tube_downloads.len(), 3);
 }
 
+/// A YouTube video AcoustID names only in another script, at a length its recording cannot be
+/// believed at, is not kept and nothing is remembered against it: the next video lands.
+#[tokio::test]
+async fn a_video_named_in_another_script_at_another_length_is_dropped_for_the_next() {
+    let root = Root::new("octo-attempts-");
+    let Some(walk) = recording_walk(&root, &["native", "good"]).await else {
+        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
+        return;
+    };
+    {
+        let mut state = walk.slskd.state.lock();
+        state.lookup_by_video.insert("native".into(), native_lookup(300));
+        state
+            .lookup_by_video
+            .insert("good".into(), heard_lookup("Drake", "Started"));
+    }
+    let id = walk.songs[3].external_id.clone().expect("an id");
+
+    acquire(&walk, &id, None).await.expect("the second video lands");
+
+    let routing = walk.registry.lookup(&id).expect("known").snapshot();
+    assert_eq!(routing.you_tube_id.as_deref(), Some("good"));
+    assert!(routing.refused_videos.is_empty(), "{:?}", routing.refused_videos);
+    assert_eq!(walk.slskd.state.lock().you_tube_downloads.len(), 2);
+}
+
+/// A YouTube video AcoustID names only in another script, at the song's length, lands unproven
+/// and is asked about.
+#[tokio::test]
+async fn a_video_named_in_another_script_that_fits_lands_unproven() {
+    let root = Root::new("octo-attempts-");
+    let Some(walk) = recording_walk(&root, &["native"]).await else {
+        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
+        return;
+    };
+    walk.slskd
+        .state
+        .lock()
+        .lookup_by_video
+        .insert("native".into(), native_lookup(180));
+    review_on(&walk);
+    let id = walk.songs[3].external_id.clone().expect("an id");
+
+    acquire(&walk, &id, None).await.expect("the video lands");
+
+    let routing = walk.registry.lookup(&id).expect("known").snapshot();
+    assert_eq!(routing.you_tube_id.as_deref(), Some("native"));
+    let asked = walk.reviews.0.lock().clone();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].reason, InconclusiveReason::OtherScript);
+    assert_eq!(
+        asked[0].proof,
+        octo_core::fingerprint::verification::RecordingProof::SongNotProven
+    );
+}
+
 #[tokio::test]
 async fn a_pinned_video_that_is_refused_is_never_downloaded_twice() {
     let root = Root::new("octo-attempts-");
@@ -3081,9 +3640,10 @@ fn started_gate() -> HeartGate {
             ..Default::default()
         }),
         heard: None,
-        heard_seconds: Some(180),
+        heard_seconds: None,
+        expected_seconds: ExpectedSeconds::Some(180),
+        legacy_heard_seconds: None,
         reading: HeardReading::NotHeard,
-        stand_in: None,
     }
 }
 
@@ -3207,8 +3767,9 @@ fn import_gate(ids: &[&str]) -> HeartGate {
         }),
         heard: None,
         heard_seconds: None,
+        expected_seconds: ExpectedSeconds::NotComputed,
+        legacy_heard_seconds: None,
         reading: HeardReading::NotHeard,
-        stand_in: None,
     }
 }
 
@@ -3506,3 +4067,219 @@ mod gate;
 
 #[path = "soulseek_stream_choice_tests.rs"]
 mod stream_choice;
+
+// ---- Takes: the YouTube download pick and a play start of a marked pin -------------------------
+
+/// A YouTube download of a song pinned to a marked video takes the song's row first (it lands
+/// over the marked pin). Fails today: the marked pin is downloaded first.
+#[tokio::test]
+async fn a_you_tube_download_takes_the_songs_row_over_a_marked_pin() {
+    let root = Root::new("octo-takes-");
+    let walk = build_with(&root, false, DownloadSource::YouTube, |_| {
+        Arc::new(|_: &str| Vec::new())
+    })
+    .await;
+    let song = walk.songs[0].clone();
+    let id = song.external_id.clone().expect("an id");
+    let length = walk.registry.lookup(&id).expect("known").snapshot().duration;
+    walk.registry.lookup(&id).expect("known").lock().isrc = Some("USCM51400001".into());
+    assert!(walk.registry.set_you_tube_id(&id, "marked-take"));
+    assert!(
+        walk.registry
+            .mark_take(&id, "marked-take", &["rec-started".to_string()])
+    );
+    walk.slskd.state.lock().ytm_tracks = Some(json!([{
+        "videoId": "ytm-atv", "title": song.title, "artists": [song.artist],
+        "durationSeconds": length.unwrap_or(200), "videoType": "MUSIC_VIDEO_TYPE_ATV",
+    }]));
+
+    acquire(&walk, &id, None).await.expect("the YouTube copy lands");
+
+    let downloads = walk.slskd.state.lock().you_tube_downloads.clone();
+    assert!(
+        downloads.first().is_some_and(|first| first.contains("ytm-atv")),
+        "{downloads:?}"
+    );
+    assert_eq!(
+        walk.registry
+            .lookup(&id)
+            .expect("known")
+            .snapshot()
+            .you_tube_id
+            .as_deref(),
+        Some("ytm-atv")
+    );
+}
+
+/// Before any pick, a video a gate heard goes first, a marked pin never, an unmarked pin as
+/// today; skipped and denied videos are never it.
+#[test]
+fn a_heard_video_goes_first_and_a_marked_pin_waits_for_the_pick() {
+    let takes = TakeMarks {
+        isrc: Some("USCM51400001".into()),
+        videos: vec!["heard-take".into(), "pinned-take".into()],
+        ..Default::default()
+    };
+    let never = |_: &str| false;
+    let heard = vec!["heard-take".to_string()];
+    assert_eq!(
+        first_with_takes(&heard, Some("pinned-take"), &takes, &[], never).as_deref(),
+        Some("heard-take"),
+        "what was heard is kept, marked or not"
+    );
+    assert_eq!(
+        first_with_takes(&heard, Some("pinned-take"), &takes, &heard, never),
+        None
+    );
+    assert_eq!(
+        first_with_takes(&[], Some("pinned-take"), &takes, &[], never),
+        None
+    );
+    assert_eq!(
+        first_with_takes(&[], Some("free-pin"), &takes, &[], never).as_deref(),
+        Some("free-pin")
+    );
+    assert_eq!(
+        first_with_takes(&["denied".to_string()], None, &takes, &[], |video| video
+            == "denied"),
+        None
+    );
+}
+
+/// A play start of a marked pin queues the recheck. Fails today: nothing is queued.
+#[tokio::test]
+async fn a_play_start_of_a_marked_pin_asks_the_recheck_to_look_again() {
+    let root = Root::new("octo-stream-");
+    let walk = build(&root, false, |_| Arc::new(|_: &str| Vec::new())).await;
+    let id = walk.songs[0].external_id.clone().expect("an id");
+    walk.registry.lookup(&id).expect("known").lock().isrc = Some("USCM51400001".into());
+    assert!(walk.registry.set_you_tube_id(&id, "vid123"));
+    assert!(
+        walk.registry
+            .mark_take(&id, "vid123", &["rec-started".to_string()])
+    );
+    walk.registry.take_rechecks();
+    let play = StreamPlay {
+        key: "x_phone".into(),
+        token: Some("e1.0".into()),
+        address: Some("10.0.0.2".into()),
+        method: "GET".into(),
+        ..Default::default()
+    };
+
+    let _ = walk
+        .service
+        .get_direct_stream(
+            "soulseek",
+            &id,
+            Some("bytes=0-"),
+            Some(&play),
+            &CancellationToken::new(),
+        )
+        .await;
+
+    assert_eq!(walk.registry.take_rechecks(), vec![id.clone()]);
+}
+
+/// A YouTube download that tried a marked pin (YouTube Music's row of the song is that marked
+/// video) and could not save it takes the search's next video and keeps the marked pin: a pin this
+/// download left is replaced only by the song's row or the take's proven video. Fails today: the
+/// download's `Replace` pick pins the search's video over the pin it left.
+#[tokio::test]
+async fn a_you_tube_download_that_left_a_marked_pin_keeps_it_and_takes_the_next_video() {
+    let root = Root::new("octo-takes-");
+    let walk = build_with(&root, false, DownloadSource::YouTube, |_| {
+        Arc::new(|_: &str| Vec::new())
+    })
+    .await;
+    let song = walk.songs[3].clone();
+    let id = song.external_id.clone().expect("an id");
+    let length = walk.registry.lookup(&id).expect("known").snapshot().duration;
+    walk.registry.lookup(&id).expect("known").lock().isrc = Some("USCM51400001".into());
+    assert!(walk.registry.set_you_tube_id(&id, "marked-take"));
+    assert!(
+        walk.registry
+            .mark_take(&id, "marked-take", &["rec-started".to_string()])
+    );
+    {
+        let mut state = walk.slskd.state.lock();
+        state.ytm_tracks = Some(json!([{
+            "videoId": "marked-take", "title": song.title, "artists": [song.artist],
+            "durationSeconds": length.unwrap_or(180), "videoType": "MUSIC_VIDEO_TYPE_ATV",
+        }]));
+        state.search_videos = vec!["marked-take".into(), "search-hit".into()];
+        state.failing_downloads.insert("marked-take".into());
+    }
+
+    acquire(&walk, &id, None).await.expect("the search's video lands");
+
+    assert_eq!(walk.slskd.state.lock().last_download, "search-hit");
+    assert_eq!(
+        walk.registry
+            .lookup(&id)
+            .expect("known")
+            .snapshot()
+            .you_tube_id
+            .as_deref(),
+        Some("marked-take"),
+        "the marked pin the download left stays"
+    );
+}
+
+/// The download's preview check never takes a video the song's takes mark as its reference:
+/// the song's search is told to skip it. Fails without the marks: the marked pin is the reference
+/// and nothing is skipped.
+#[tokio::test]
+async fn the_download_preview_check_leaves_out_the_videos_a_take_marks() {
+    let root = Root::new("octo-takes-");
+    let walk = build_full(&root, false, DownloadSource::Soulseek, true, true, |_| {
+        Arc::new(|_: &str| Vec::new())
+    })
+    .await;
+    let id = walk.songs[3].external_id.clone().expect("an id");
+    walk.registry.lookup(&id).expect("known").lock().isrc = Some("USCM51400001".into());
+    assert!(walk.registry.set_you_tube_id(&id, "marked-take"));
+    assert!(
+        walk.registry
+            .mark_take(&id, "marked-take", &["rec-started".to_string()])
+    );
+    walk.slskd.state.lock().search_videos = vec!["marked-take".into()];
+    let routing = walk.registry.lookup(&id).expect("known").snapshot();
+    let never_heard = VerificationResult {
+        verdict: VerificationVerdict::Inconclusive,
+        reason: InconclusiveReason::NoEntry,
+        ..Default::default()
+    };
+
+    let says = walk
+        .backend
+        .refused_by_preview_on(
+            &walk.service,
+            &routing,
+            "takes-track",
+            "/nonexistent/started.flac",
+            never_heard,
+            true,
+            false,
+            &AskedIdentity::default(),
+        )
+        .await;
+
+    assert!(
+        matches!(says, PreviewSays::Keep(_)),
+        "nothing to compare is no refusal"
+    );
+    let searched: Vec<String> = walk
+        ._server
+        .received_requests()
+        .await
+        .expect("recording")
+        .iter()
+        .filter(|r| r.url.path() == "/search")
+        .map(|r| r.url.query().unwrap_or("").to_string())
+        .collect();
+    assert!(
+        searched.iter().any(|q| q.contains("skip=marked-take")),
+        "{searched:?}"
+    );
+}

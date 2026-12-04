@@ -29,7 +29,7 @@
 //! no record is forgotten and no member download is placed there until it is back.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
@@ -404,9 +404,21 @@ pub trait MemberCopies: Send + Sync {
     /// in another member's library, or in a shared library they cannot see. None for everyone
     /// else, whose favorite goes on `library_id` itself.
     async fn own_copy_of(&self, who: &str, key: &str, library_id: &str) -> Option<String>;
+    /// Whether the pool already holds a copy of that song for `who`: a record of one with their
+    /// ref, never the place a copy would go. False when no copy was made or is recorded.
+    async fn has_own_copy(&self, who: &str, key: &str, library_id: &str) -> bool {
+        self.own_copy_of(who, key, library_id).await.is_some()
+    }
     /// The library song id of `who`'s copy at `link`, once the library index finds it in their
     /// own library. None when it never shows.
     async fn own_song_at(&self, who: &str, link: &str) -> Option<String>;
+    /// Whether `who` sees the library song `library_id`: the owner sees every library but a
+    /// member's own, and a member sees their own and the shared libraries they are given. A song
+    /// whose library is not known is seen.
+    async fn sees(&self, who: &str, library_id: &str) -> bool {
+        let _ = (who, library_id);
+        true
+    }
 }
 
 /// A member's star or playlist entry to carry over to the song's new id once the index finds
@@ -418,6 +430,19 @@ struct Remap {
     starred: bool,
     new_path: String,
     scope: String,
+}
+
+/// How many moves into the shared library the pool keeps for settles still to come; the oldest
+/// goes first.
+const MOVES_KEPT: usize = 256;
+
+/// A pool file a move into the shared library took for the owner: where it was, the song's
+/// outside ids, and where it is now.
+#[derive(Debug, Clone)]
+struct Moved {
+    from: String,
+    outside_ids: Vec<String>,
+    to: String,
 }
 
 /// A member's star on a song, read before its file moves.
@@ -601,6 +626,12 @@ pub struct FamilyPool {
     /// Pool files sweeps found missing, with when they were first found missing; a file goes
     /// only when a sweep at least [`SWEEP_SPACING`] later finds it missing still.
     misses: Mutex<HashMap<String, Miss>>,
+    /// Pool files [`Self::for_owner`] moved into the shared library, newest last, so a settle of
+    /// the old path that comes after finds the file. Kept in memory only: the download a settle
+    /// answers for runs in this process, so after a restart no settle of an old path comes. Each
+    /// goes when a settle uses it or a new file is recorded at its old path, and only the newest
+    /// [`MOVES_KEPT`] are kept.
+    moves: Mutex<VecDeque<Moved>>,
     /// The wall clock, for what the log says.
     clock: RwLock<Clock>,
     /// The steady clock sweeps are spaced by.
@@ -656,6 +687,7 @@ impl FamilyPool {
             write_gate: OnceLock::new(),
             last_sweep: Mutex::new(None),
             misses: Mutex::new(HashMap::new()),
+            moves: Mutex::new(VecDeque::new()),
             clock: RwLock::new(Clock::system()),
             steady: RwLock::new(SteadyClock::system()),
             timing,
@@ -1119,6 +1151,8 @@ impl FamilyPool {
     /// Records a file in the pool (or updates its record).
     pub fn record(&self, file: PoolFile) {
         let _records = self.records.lock();
+        // A move of an older file from this path no longer says where this one is.
+        self.moves.lock().retain(|moved| moved.from != file.path);
         self.store.upsert(file);
     }
 
@@ -1598,8 +1632,20 @@ impl FamilyPool {
         let path = path.to_string();
         self.whole(None, move |pool| async move {
             let _claim = pool.claims.claim(&[&path]).await;
+            let outside_ids = pool
+                .store
+                .get(&path)
+                .map(|file| file.outside_ids)
+                .unwrap_or_default();
             match pool.promote_claimed(&path, None).await {
-                Ok(moved) => Some(moved),
+                Ok(moved) => {
+                    // The file left the pool (no record stays for a member who keeps it there):
+                    // a settle of the old path that comes after is answered where it is now.
+                    if pool.store.get(&path).is_none() {
+                        pool.remember_move(&path, outside_ids, &moved);
+                    }
+                    Some(moved)
+                }
                 Err(e) => {
                     warn!("FAMILY could not move {path} into the shared library for the owner: {e}");
                     None
@@ -1607,6 +1653,51 @@ impl FamilyPool {
             }
         })
         .await
+    }
+
+    /// Keeps that the pool file at `from`, of the song with `outside_ids`, moved to `to`, for a
+    /// change that holds the claim on `from`. Only the newest [`MOVES_KEPT`] are kept.
+    fn remember_move(&self, from: &str, outside_ids: Vec<String>, to: &str) {
+        let mut moves = self.moves.lock();
+        moves.retain(|moved| moved.from != from);
+        while moves.len() >= MOVES_KEPT {
+            moves.pop_front();
+        }
+        moves.push_back(Moved {
+            from: from.to_string(),
+            outside_ids,
+            to: to.to_string(),
+        });
+    }
+
+    /// Where the file of a move from `path` into the shared library is now, for a change that
+    /// holds the claim on `path`: only while no file is at `path`, the move was of the song with
+    /// `outside_key` (when one is given) and the file is still where it moved to. A move that
+    /// answers is forgotten.
+    async fn moved_away(&self, path: &str, outside_key: Option<&str>) -> Option<String> {
+        let gone = {
+            let path = path.to_string();
+            !on_disk(move || Path::new(&path).is_file()).await.unwrap_or(true)
+        };
+        if !gone {
+            return None;
+        }
+        let moved = {
+            let mut moves = self.moves.lock();
+            let at = moves.iter().position(|moved| {
+                moved.from == path
+                    && outside_key.is_none_or(|key| {
+                        moved.outside_ids.is_empty()
+                            || moved.outside_ids.iter().any(|id| eq_ignore_case(id, key))
+                    })
+            })?;
+            moves.remove(at)?
+        };
+        let there = {
+            let to = moved.to.clone();
+            on_disk(move || Path::new(&to).is_file()).await.unwrap_or(false)
+        };
+        there.then_some(moved.to)
     }
 
     /// [`Self::promote`] for a change that holds the file's claim already. `leaving` (a member
@@ -2333,8 +2424,8 @@ impl FamilyPool {
     }
 
     /// Waits until the library index finds a file at `path` (in `library_id` when given),
-    /// reading the index again when it is older than the poll interval. None after
-    /// [`PoolTiming::max_wait`].
+    /// reading the index again when it is older than the poll interval and not holding off
+    /// after a read that failed part way. None after [`PoolTiming::max_wait`].
     pub async fn wait_for_path(&self, path: &str, library_id: Option<i64>) -> Option<IndexedSong> {
         let started = tokio::time::Instant::now();
         loop {
@@ -2345,8 +2436,11 @@ impl FamilyPool {
                 return None;
             }
             let poll = TimeDelta::from_std(self.timing.poll).unwrap_or(TimeDelta::seconds(15));
-            let stale = self.index.refreshed_at().is_none_or(|at| at < Utc::now() - poll);
-            if stale && self.index.refresh().await.is_ok() {
+            // The later of the last read and the last try: a read that failed is not tried again
+            // before the poll interval is up, whatever it answered.
+            let seen = self.index.refreshed_at().max(self.index.last_tried_at());
+            let stale = seen.is_none_or(|at| at < Utc::now() - poll);
+            if stale && !self.index.holding_off() && self.index.refresh().await.is_ok() {
                 continue;
             }
             tokio::time::sleep(self.timing.poll).await;
@@ -2569,19 +2663,19 @@ impl FamilyPool {
         outside_key: Option<&str>,
     ) -> String {
         if !self.is_pool_path(path) {
-            if self.active() && !members.is_empty() && self.is_shared_file(path) {
-                for member in members {
-                    if self.sees_shared_file(member, path) {
-                        continue;
-                    }
-                    if let Err(e) = self.copy_shared_for(path, member, outside_key, None).await {
-                        warn!("FAMILY could not give {member} a copy of {path}: {e}");
-                    }
-                }
-            }
+            self.settle_shared(path, members, outside_key).await;
             return path.to_string();
         }
-        let _claim = self.claims.claim(&[path]).await;
+        let claim = self.claims.claim(&[path]).await;
+        // An owner's move (an album walk that found this pool copy) took the file into the shared
+        // library before this settle: the answer is where it is now, and its members are served
+        // as for a download that landed there.
+        if let Some(moved) = self.moved_away(path, outside_key).await {
+            drop(claim);
+            info!("FAMILY {path} was moved into the shared library as {moved} before it was settled");
+            self.settle_shared(&moved, members, outside_key).await;
+            return moved;
+        }
         // Members who joined after the file was placed are linked first, so a move keeps it in
         // the pool for any of them who cannot see the shared library.
         for member in members {
@@ -2597,6 +2691,23 @@ impl FamilyPool {
             Err(e) => {
                 warn!("FAMILY could not move {path} into the shared library: {e}");
                 path.to_string()
+            }
+        }
+    }
+
+    /// A settled download that is in a shared library: each of `members` who cannot see that
+    /// library gets a pool copy of it, recorded as a copy of `outside_key`; everyone else sees
+    /// it there.
+    async fn settle_shared(&self, path: &str, members: &[String], outside_key: Option<&str>) {
+        if !self.active() || members.is_empty() || !self.is_shared_file(path) {
+            return;
+        }
+        for member in members {
+            if self.sees_shared_file(member, path) {
+                continue;
+            }
+            if let Err(e) = self.copy_shared_for(path, member, outside_key, None).await {
+                warn!("FAMILY could not give {member} a copy of {path}: {e}");
             }
         }
     }
@@ -2653,9 +2764,57 @@ impl MemberCopies for FamilyPool {
         self.link_path(&place, &member.username)
     }
 
+    async fn has_own_copy(&self, who: &str, key: &str, library_id: &str) -> bool {
+        if !self.active() {
+            return false;
+        }
+        let Ok(member) = self.member_named(who) else {
+            return false;
+        };
+        let theirs = |file: &PoolFile| file.refs.iter().any(|r| eq_ignore_case(r, &member.username));
+        if self
+            .store
+            .find_by_outside_id(key)
+            .is_some_and(|file| theirs(&file))
+        {
+            return true;
+        }
+        self.index
+            .song(library_id)
+            .and_then(|song| self.store.find_by_source(&song.path))
+            .is_some_and(|copy| theirs(&copy))
+    }
+
     async fn own_song_at(&self, who: &str, link: &str) -> Option<String> {
         let library = self.family.member(who)?.personal_library_id?;
         self.wait_for_path(link, Some(library)).await.map(|song| song.id)
+    }
+
+    async fn sees(&self, who: &str, library_id: &str) -> bool {
+        if !self.active() {
+            return true;
+        }
+        let mut library = self.index.library_of(library_id);
+        if library.is_none() {
+            // A song that only just landed may be newer than the index.
+            if let Err(e) = self.index.refresh().await {
+                warn!("FAMILY could not read the library index: {e}");
+            }
+            library = self.index.library_of(library_id);
+        }
+        let Some(library) = library else {
+            return true;
+        };
+        match self.family.member(who) {
+            Some(member) => {
+                member.personal_library_id == Some(library) || sees_shared_library(&member, Some(library))
+            }
+            None => !self
+                .family
+                .members()
+                .iter()
+                .any(|member| member.personal_library_id == Some(library)),
+        }
     }
 }
 
@@ -2762,6 +2921,8 @@ fn trash_unless_linked(
             duration_seconds: None,
             source: PathSource::LocalMappings,
             album_artist: None,
+            raw_path: None,
+            library_id: None,
         };
         let moved =
             quarantine.move_file_with_sidecars(&file, &places.members, LibraryAction::Delete, "family", true);
@@ -2778,7 +2939,6 @@ fn trash_unless_linked(
         remove_lonely_covers(folder);
         prune_empty(folder, Path::new(&places.pool));
     }
-    quarantine.sweep(&places.members);
     Trashing::Gone
 }
 

@@ -1,10 +1,12 @@
 //! The client for the yt-dlp shim.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures::future::{BoxFuture, Shared};
 use octo_core::settings::SettingsStore;
+use octo_core::soulseek::stream_facts::{LoudnessState, SecondsFrom};
 use octo_core::soulseek::{SoulseekRouting, StreamFacts};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::Value;
@@ -29,6 +31,9 @@ pub struct YouTubeHit {
     /// The version of the ranking that chose this video (0 when the answer names none), at most
     /// [`SoulseekRouting::VIDEO_PICK`].
     pub pick: u8,
+    /// YouTube Music's own row of the song: it credits the artist asked for, and its length is
+    /// the release track's. False for a video yt-dlp found.
+    pub song_row: bool,
 }
 
 /// An open `/stream` response. The caller owns it and reads the body from `response`
@@ -40,20 +45,67 @@ pub struct ShimStream {
     pub content_length: Option<u64>,
     pub status_code: u16,
     pub content_range: Option<String>,
+    /// The video's own length in whole seconds, as the shim named it for this answer
+    /// (`X-Octo-Seconds`), when it did.
+    pub seconds: Option<i32>,
+    /// Whether that length is the stream's own or the video's listed one (`X-Octo-Seconds-From`;
+    /// a length named without it is a listed one).
+    pub seconds_from: Option<SecondsFrom>,
+    /// The audio format the answer streams (`X-Octo-Itag`), when the shim named it.
+    pub itag: Option<String>,
 }
+
+/// The header naming the length of the video a `/stream` answer streams.
+pub(crate) const SECONDS_HEADER: &str = "x-octo-seconds";
+/// The header naming whether that length is the stream's own or the listed one.
+pub(crate) const SECONDS_FROM_HEADER: &str = "x-octo-seconds-from";
+
+/// The length a `/stream` answer's headers name: the seconds, where they come from (listed when
+/// the answer names no source), and the format they are of.
+pub(crate) fn length_from_headers(
+    headers: &reqwest::header::HeaderMap,
+) -> (Option<i32>, Option<SecondsFrom>, Option<String>) {
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let seconds = header(SECONDS_HEADER)
+        .and_then(|s| s.parse::<i64>().ok())
+        .and_then(|s| i32::try_from(s).ok())
+        .filter(|s| *s > 0);
+    let from = seconds.map(|_| match header(SECONDS_FROM_HEADER).as_deref() {
+        Some("stream") => SecondsFrom::Stream,
+        _ => SecondsFrom::Listed,
+    });
+    (seconds, from, header(ITAG_HEADER))
+}
+/// The header naming the audio format a `/stream` answer streams.
+pub(crate) const ITAG_HEADER: &str = "x-octo-itag";
+/// The header every answer of a shim that names its features carries.
+pub(crate) const FEATURES_HEADER: &str = "x-octo-shim-features";
+/// The feature of a shim whose fresh facts name the channel's id and handle URL.
+pub const SHIM_CHANNELS: &str = "channels";
 
 impl ShimStream {
     /// An open `/stream` answer with the headers its caller reads.
     fn from_response(response: reqwest::Response, status_code: u16) -> ShimStream {
-        let header = |name: reqwest::header::HeaderName| {
+        let header = |name: &str| {
             response
                 .headers()
                 .get(name)
                 .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
                 .map(str::to_string)
         };
-        let content_type = header(reqwest::header::CONTENT_TYPE).unwrap_or_else(|| "audio/mp4".to_string());
-        let content_range = header(reqwest::header::CONTENT_RANGE);
+        let content_type =
+            header(reqwest::header::CONTENT_TYPE.as_str()).unwrap_or_else(|| "audio/mp4".to_string());
+        let content_range = header(reqwest::header::CONTENT_RANGE.as_str());
+        let (seconds, seconds_from, itag) = length_from_headers(response.headers());
         let content_length = response.content_length();
         ShimStream {
             response,
@@ -61,8 +113,173 @@ impl ShimStream {
             content_length,
             status_code,
             content_range,
+            seconds,
+            seconds_from,
+            itag,
         }
     }
+}
+
+/// Which of the shim's lanes a lookup takes: a person waiting on it, settle's urgent background
+/// tier (ahead of the other background work, never in the play reserve), or plain background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Lane {
+    #[default]
+    Interactive,
+    Urgent,
+    Background,
+}
+
+impl Lane {
+    /// The lane of a call that only says whether it is background work.
+    pub fn of(background: bool) -> Lane {
+        if background {
+            Lane::Background
+        } else {
+            Lane::Interactive
+        }
+    }
+
+    /// Whether the lane is background work of either tier.
+    pub fn is_background(self) -> bool {
+        self != Lane::Interactive
+    }
+}
+
+/// What the shim says it can do: not known yet (no answer), nothing (an answer without the
+/// features header, an older shim), or the features it lists with its own and yt-dlp's versions
+/// and the id of its current run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ShimFeatures {
+    #[default]
+    Unknown,
+    None,
+    Listed {
+        features: Vec<String>,
+        shim: String,
+        ytdlp: String,
+        boot: String,
+    },
+}
+
+impl ShimFeatures {
+    /// Whether the shim lists `feature`.
+    pub fn has(&self, feature: &str) -> bool {
+        matches!(self, ShimFeatures::Listed { features, .. } if features.iter().any(|f| f == feature))
+    }
+
+    /// The shim's and yt-dlp's versions, once listed.
+    pub fn versions(&self) -> Option<(&str, &str)> {
+        match self {
+            ShimFeatures::Listed { shim, ytdlp, .. } => Some((shim.as_str(), ytdlp.as_str())),
+            _ => None,
+        }
+    }
+
+    /// The id of the shim's current run, once listed.
+    pub fn boot(&self) -> Option<&str> {
+        match self {
+            ShimFeatures::Listed { boot, .. } if !boot.is_empty() => Some(boot.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The features a `X-Octo-Shim-Features: features=a,b; shim=v; ytdlp=v; boot=id` header names.
+    pub fn parse(header: &str) -> ShimFeatures {
+        let mut features = Vec::new();
+        let (mut shim, mut ytdlp, mut boot) = (String::new(), String::new(), String::new());
+        for part in header.split(';') {
+            let Some((name, value)) = part.split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            match name.trim() {
+                "features" => {
+                    features = value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|f| !f.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                }
+                "shim" => shim = value.to_string(),
+                "ytdlp" => ytdlp = value.to_string(),
+                "boot" => boot = value.to_string(),
+                _ => {}
+            }
+        }
+        ShimFeatures::Listed {
+            features,
+            shim,
+            ytdlp,
+            boot,
+        }
+    }
+}
+
+/// A class of loudness asks, by how soon the song plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LoudnessClass {
+    /// A play served from Octo's own whole copy.
+    Play,
+    /// The next songs after one that started playing.
+    Next,
+    /// The first songs of a list that was served.
+    List,
+}
+
+impl LoudnessClass {
+    pub fn word(self) -> &'static str {
+        match self {
+            LoudnessClass::Play => "play",
+            LoudnessClass::Next => "next",
+            LoudnessClass::List => "list",
+        }
+    }
+}
+
+/// A measured gain and peak.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Loudness {
+    pub track_gain: f64,
+    pub track_peak: Option<f64>,
+}
+
+/// What `/loudness/set` answered: the videos queued, the ones already measured, and the ones whose
+/// measurement failed for good.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LoudnessSetAnswer {
+    pub queued: Vec<String>,
+    pub known: Vec<(String, Loudness)>,
+    pub failed: Vec<String>,
+}
+
+/// How one measurement ended.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CompletionState {
+    Known(Loudness),
+    Failed,
+    Dropped,
+}
+
+/// One finished measurement in the completions feed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoudnessCompletion {
+    pub seq: u64,
+    pub video: String,
+    pub state: CompletionState,
+}
+
+/// One answer of `/loudness/done`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LoudnessDone {
+    pub boot: String,
+    pub seq: u64,
+    /// Measurements queued or running in the shim now.
+    pub pending: u64,
+    pub done: Vec<LoudnessCompletion>,
+    pub restarted: bool,
+    pub lost: bool,
 }
 
 /// What a lookup came to.
@@ -127,12 +344,64 @@ pub struct ShimRefused {
     pub busy: bool,
 }
 
-/// What a fresh `/facts` answered for one video: its stream's facts and the channel that uploaded
-/// it, as YouTube names it.
+/// What a fresh `/facts` answered for one video: its stream's facts, the channel that uploaded
+/// it as YouTube names it, and that channel's links in the forms MusicBrainz files YouTube
+/// channels under ([`channel_links`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FreshFacts {
     pub facts: StreamFacts,
     pub channel: Option<String>,
+    pub channel_links: Vec<String>,
+}
+
+/// The links a channel goes by, from its id and its handle URL as the shim answers them: its
+/// YouTube and YouTube Music channel pages by id (`UC` and 22 more of `[0-9A-Za-z_-]`), and its
+/// handle page (`@` and 3 to 30 of `[0-9A-Za-z._-]`) as written and in lower case, each once. A
+/// value of any other shape gives nothing, so no link is ever built from it.
+pub fn channel_links(channel_id: Option<&str>, uploader_url: Option<&str>) -> Vec<String> {
+    let mut links: Vec<String> = Vec::new();
+    let mut add = |link: String| {
+        if !links.contains(&link) {
+            links.push(link);
+        }
+    };
+    if let Some(id) = channel_id.map(str::trim).filter(|id| is_channel_id(id)) {
+        add(format!("https://www.youtube.com/channel/{id}"));
+        add(format!("https://music.youtube.com/channel/{id}"));
+    }
+    let handle = uploader_url
+        .map(str::trim)
+        .and_then(|url| {
+            url.strip_prefix("https://www.youtube.com/")
+                .or_else(|| url.strip_prefix("http://www.youtube.com/"))
+                .or_else(|| url.strip_prefix("https://youtube.com/"))
+        })
+        .filter(|handle| is_handle(handle));
+    if let Some(handle) = handle {
+        add(format!("https://www.youtube.com/{handle}"));
+        add(format!("https://www.youtube.com/{}", handle.to_lowercase()));
+    }
+    links
+}
+
+/// Whether `id` is a YouTube channel id: `UC` and 22 of `[0-9A-Za-z_-]`.
+fn is_channel_id(id: &str) -> bool {
+    id.len() == 24
+        && id.starts_with("UC")
+        && id[2..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Whether `handle` is a YouTube handle: `@` and 3 to 30 of `[0-9A-Za-z._-]`.
+fn is_handle(handle: &str) -> bool {
+    let Some(name) = handle.strip_prefix('@') else {
+        return false;
+    };
+    (3..=30).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// Pure HTTP client for the yt-dlp-shim sidecar service. Octo never spawns
@@ -160,6 +429,18 @@ pub struct YouTubeResolver {
     /// One background YouTube Music lookup at a time, as the shim has one background slot;
     /// background lookups never take `music_gate`, so a play lookup never waits behind them.
     music_bg_gate: Arc<Semaphore>,
+    /// What the shim's last answer said it can do.
+    features: parking_lot::Mutex<ShimFeatures>,
+    /// Moves whenever the shim's or yt-dlp's version changes.
+    features_epoch: AtomicU64,
+    /// The shim's last fresh `/facts` answer was a 200 that did not say it is fresh: it is older
+    /// than Octo. Taken back by a fresh answer and when the shim's or yt-dlp's version changes.
+    shim_older: AtomicBool,
+    /// Told on every answer the shim gives, but the loudness feed's and asks'.
+    answered: tokio::sync::Notify,
+    /// The client of the held completions feed: no timeout (a held request lasts a measurement),
+    /// TCP keepalive so a dead connection is found.
+    feed_client: reqwest::Client,
 }
 
 /// Why a lookup through the shim got no answer.
@@ -267,7 +548,75 @@ impl YouTubeResolver {
             music_lookups: InFlight::new(),
             music_gate: Arc::new(Semaphore::new(Self::MUSIC_AT_ONCE)),
             music_bg_gate: Arc::new(Semaphore::new(Self::MUSIC_BACKGROUND_AT_ONCE)),
+            features: parking_lot::Mutex::new(ShimFeatures::Unknown),
+            features_epoch: AtomicU64::new(0),
+            shim_older: AtomicBool::new(false),
+            answered: tokio::sync::Notify::new(),
+            feed_client: reqwest::Client::builder()
+                .no_gzip()
+                .no_deflate()
+                .tcp_keepalive(Duration::from_secs(30))
+                .build()
+                .expect("a plain HTTP client builds"),
         }
+    }
+
+    /// What the shim's last answer said it can do.
+    pub fn features(&self) -> ShimFeatures {
+        self.features.lock().clone()
+    }
+
+    /// Whether the shim answers fresh facts with the channel's links: it lists `channels`, or it
+    /// has not answered yet (an unknown shim is never taken for an older one).
+    pub fn answers_channels(&self) -> bool {
+        match &*self.features.lock() {
+            ShimFeatures::Unknown => true,
+            listed => listed.has(SHIM_CHANNELS),
+        }
+    }
+
+    /// A number that moves whenever the shim's or yt-dlp's version changes.
+    pub fn features_epoch(&self) -> u64 {
+        self.features_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Whether the shim's address is set (`YouTube:ShimUrl`): without it nothing asks the shim.
+    pub fn shim_configured(&self) -> bool {
+        self.music.configured()
+    }
+
+    /// Whether the shim's last fresh `/facts` answer showed it is older than Octo (a 200 that did
+    /// not say `"fresh": true`), with no fresh answer and no new version since.
+    pub fn shim_is_older(&self) -> bool {
+        self.shim_older.load(Ordering::SeqCst)
+    }
+
+    /// Waits until the shim answers anything.
+    pub async fn next_answer(&self) {
+        self.answered.notified().await;
+    }
+
+    /// Reads the features an answer's headers name (none named: an older shim) and tells the
+    /// waiters an answer came.
+    fn note_answer(&self, headers: &reqwest::header::HeaderMap) {
+        let named = headers
+            .get(FEATURES_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(ShimFeatures::parse)
+            .unwrap_or(ShimFeatures::None);
+        self.note_features(named);
+    }
+
+    fn note_features(&self, named: ShimFeatures) {
+        {
+            let mut known = self.features.lock();
+            if known.versions() != named.versions() {
+                self.features_epoch.fetch_add(1, Ordering::SeqCst);
+                self.shim_older.store(false, Ordering::SeqCst);
+            }
+            *known = named;
+        }
+        self.answered.notify_waiters();
     }
 
     /// How busy the shim is now, from its `/health`; None when it does not answer within
@@ -294,10 +643,15 @@ impl YouTubeResolver {
                 .timeout(Self::HEALTH_TIMEOUT)
                 .send()
                 .await?;
+            self.note_answer(resp.headers());
             if !resp.status().is_success() {
                 anyhow::bail!("HTTP {}", resp.status().as_u16());
             }
             let root: Value = serde_json::from_str(&resp.text().await?)?;
+            // A shim that names its features in `/health` too: they stand for this answer.
+            if let Some(listed) = health_features(&root) {
+                self.note_features(listed);
+            }
             let count = |name: &str| {
                 root.get(name)
                     .and_then(Value::as_u64)
@@ -333,14 +687,27 @@ impl YouTubeResolver {
     }
 
     fn query_url(&self, endpoint: &str, query: &str, duration_hint: Option<i32>, background: bool) -> String {
+        self.query_url_on(endpoint, query, duration_hint, Lane::of(background))
+    }
+
+    fn query_url_on(&self, endpoint: &str, query: &str, duration_hint: Option<i32>, lane: Lane) -> String {
         let mut url = format!("{}/{endpoint}?q={}", self.base_url, escape(query));
         if let Some(dh) = duration_hint.filter(|&d| d > 0) {
             url.push_str(&format!("&duration={dh}"));
         }
-        if background {
-            url.push_str("&bg=1");
-        }
+        url.push_str(self.lane_query(lane));
         url
+    }
+
+    /// What a lane adds to a query: nothing for a person's lookup, `&bg=1&urgent=1` for the
+    /// urgent tier while the shim lists `urgent` (an older shim reads it as background), else
+    /// `&bg=1`.
+    fn lane_query(&self, lane: Lane) -> &'static str {
+        match lane {
+            Lane::Interactive => "",
+            Lane::Urgent if self.features.lock().has("urgent") => "&bg=1&urgent=1",
+            Lane::Urgent | Lane::Background => "&bg=1",
+        }
     }
 
     /// Resolves "Artist - Title" to a single best YouTube hit via the shim.
@@ -381,26 +748,33 @@ impl YouTubeResolver {
         background: bool,
         skip: &[String],
     ) -> Lookup<YouTubeHit> {
+        self.search_lookup_on(query, duration_hint, Lane::of(background), skip)
+            .await
+    }
+
+    /// [`Self::search_lookup`] on one of the shim's lanes.
+    pub async fn search_lookup_on(
+        &self,
+        query: &str,
+        duration_hint: Option<i32>,
+        lane: Lane,
+        skip: &[String],
+    ) -> Lookup<YouTubeHit> {
         if query.trim().is_empty() {
             return Lookup::None;
         }
-        let mut url = self.query_url("search", query, duration_hint, background);
+        let mut url = self.query_url_on("search", query, duration_hint, lane);
         if !skip.is_empty() {
             url.push_str(&format!("&skip={}", escape(&skip.join(","))));
         }
         let outcome: anyhow::Result<Lookup<YouTubeHit>> = async {
             let resp = self.search_client.get(&url).send().await?;
-            let status = resp.status();
-            if !status.is_success() {
-                debug!("shim /search HTTP {} for '{query}'", status.as_u16());
-                if status.as_u16() == 404 {
-                    return Ok(Lookup::None);
-                }
-                let busy = status.as_u16() == 503 && is_busy_body(&resp.text().await.unwrap_or_default());
-                return Ok(Lookup::Failed(if busy { Failure::Busy } else { Failure::Other }));
+            self.note_answer(resp.headers());
+            let status = resp.status().as_u16();
+            if status != 200 {
+                debug!("shim /search HTTP {status} for '{query}'");
             }
-            let root: Value = serde_json::from_str(&resp.text().await?)?;
-            Ok(parse_hit(&root, true)?.map_or(Lookup::None, Lookup::Found))
+            Ok(classify_search(status, &resp.text().await?))
         }
         .await;
         outcome.unwrap_or_else(|e| {
@@ -496,6 +870,7 @@ impl YouTubeResolver {
             album: row.album.clone(),
             stream: StreamFacts::default(),
             pick: SoulseekRouting::VIDEO_PICK,
+            song_row: true,
         })
     }
 
@@ -536,6 +911,7 @@ impl YouTubeResolver {
                 title: Some(row.title.clone()),
                 duration: row.duration_seconds,
                 pick: SoulseekRouting::VIDEO_PICK,
+                song_row: true,
                 ..Default::default()
             }),
             None => Lookup::None,
@@ -571,6 +947,7 @@ impl YouTubeResolver {
                 });
             }
         };
+        self.note_answer(resp.headers());
         let status = resp.status();
         if status.as_u16() == 404 {
             return Lookup::None;
@@ -675,6 +1052,7 @@ impl YouTubeResolver {
                 });
             }
         };
+        self.note_answer(resp.headers());
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
         let root: Option<Value> = serde_json::from_str(&body).ok();
@@ -841,6 +1219,7 @@ impl YouTubeResolver {
         let url = self.query_url("meta", query, duration_hint, background);
         let outcome: anyhow::Result<Option<YouTubeHit>> = async {
             let resp = self.search_client.get(&url).send().await?;
+            self.note_answer(resp.headers());
             if !resp.status().is_success() {
                 return Ok(None);
             }
@@ -855,27 +1234,129 @@ impl YouTubeResolver {
     /// exact size. The shim resolves the video when it has not yet (as /stream would, so a play
     /// after this is a cache hit). None when the shim could not.
     pub async fn facts(&self, video_id: &str, background: bool) -> Option<StreamFacts> {
+        self.facts_lookup(video_id, Lane::of(background)).await.found()
+    }
+
+    /// [`Self::facts`] on one of the shim's lanes, telling "the shim answered with nothing" (a
+    /// 404 or 410, or an answer with no fact) from "it could not answer" (busy, another status,
+    /// a timeout, unreachable).
+    pub async fn facts_lookup(&self, video_id: &str, lane: Lane) -> Lookup<StreamFacts> {
         if video_id.trim().is_empty() {
-            return None;
+            return Lookup::None;
         }
         let mut url = format!("{}/facts?id={}", self.base_url, escape(video_id));
-        if background {
-            url.push_str("&bg=1");
-        }
-        let outcome: anyhow::Result<Option<StreamFacts>> = async {
-            let resp = self.search_client.get(&url).send().await?;
-            if !resp.status().is_success() {
-                debug!("shim /facts HTTP {} for {video_id}", resp.status().as_u16());
-                return Ok(None);
+        url.push_str(self.lane_query(lane));
+        let resp = match self.search_client.get(&url).send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                warn!("shim /facts failed for {video_id}: {e}");
+                return Lookup::Failed(if e.is_connect() {
+                    Failure::Unreachable
+                } else {
+                    Failure::Other
+                });
             }
-            let root: Value = serde_json::from_str(&resp.text().await?)?;
-            Ok(Some(parse_stream(&root)).filter(|facts| !facts.is_empty()))
+        };
+        self.note_answer(resp.headers());
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        let lookup = classify_facts(status, &body);
+        if matches!(lookup, Lookup::Failed(_)) {
+            debug!("shim /facts HTTP {status} for {video_id}");
         }
-        .await;
-        outcome.unwrap_or_else(|e| {
-            warn!("shim /facts failed for {video_id}: {e}");
-            None
-        })
+        lookup
+    }
+
+    /// A `/stream` of `video_id` for Octo's own whole fetch (a check of the song's audio, a whole
+    /// copy): `purpose=check`, which the shim never counts as a play to measure.
+    pub async fn try_open_check_stream(
+        &self,
+        video_id: &str,
+        range_header: Option<&str>,
+        background: bool,
+    ) -> Result<ShimStream, ShimRefused> {
+        self.try_open_stream_purpose(video_id, range_header, background, "&purpose=check")
+            .await
+    }
+
+    /// [`Self::try_open_check_stream`], answering None on any refusal.
+    pub async fn open_check_stream(&self, video_id: &str, range_header: Option<&str>) -> Option<ShimStream> {
+        self.try_open_check_stream(video_id, range_header, false)
+            .await
+            .ok()
+    }
+
+    /// Replaces `caller`'s asks of `class` with `videos` (`/loudness/set`, on the stream client):
+    /// what the shim queued and what it already measured. Err with why it could not answer.
+    pub async fn loudness_set(
+        &self,
+        caller: &str,
+        class: LoudnessClass,
+        videos: &[String],
+    ) -> Result<LoudnessSetAnswer, Failure> {
+        let url = format!(
+            "{}/loudness/set?caller={}&class={}&ids={}",
+            self.base_url,
+            escape(caller),
+            class.word(),
+            escape(&videos.join(","))
+        );
+        // The loudness endpoints never count as "the shim answered": the feed waits for another
+        // endpoint's answer after one of them failed.
+        let resp = match self
+            .stream_client
+            .get(&url)
+            .timeout(Self::SEARCH_TIMEOUT)
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                debug!("shim /loudness/set failed: {e}");
+                return Err(if e.is_connect() {
+                    Failure::Unreachable
+                } else {
+                    Failure::Other
+                });
+            }
+        };
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        if status != 200 {
+            debug!("shim /loudness/set HTTP {status}");
+            return Err(set_failure(status));
+        }
+        let root: Value = serde_json::from_str(&body).map_err(|_| Failure::Other)?;
+        Ok(parse_loudness_set(&root))
+    }
+
+    /// The completions after `after` of the shim run `boot` (`/loudness/done`, on the stream
+    /// client, which holds no timeout: the shim answers when a measurement ends, at once when
+    /// there is nothing to wait for). Err with why it could not answer (503 while it shuts down).
+    pub async fn loudness_done(&self, boot: Option<&str>, after: u64) -> Result<LoudnessDone, Failure> {
+        let url = format!(
+            "{}/loudness/done?boot={}&after={after}",
+            self.base_url,
+            escape(boot.unwrap_or(""))
+        );
+        let resp = match self.feed_client.get(&url).send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                debug!("shim /loudness/done failed: {e}");
+                return Err(if e.is_connect() {
+                    Failure::Unreachable
+                } else {
+                    Failure::Other
+                });
+            }
+        };
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        if status != 200 {
+            return Err(done_failure(status));
+        }
+        let root: Value = serde_json::from_str(&body).map_err(|_| Failure::Other)?;
+        Ok(parse_loudness_done(&root))
     }
 
     /// Opens a streaming connection to the shim's /stream endpoint. The shim
@@ -909,6 +1390,16 @@ impl YouTubeResolver {
         self.try_open_stream_with(video_id, None, false).await
     }
 
+    /// [`Self::open_stream`] with `range_header` passed on as it passes it, telling a full lane
+    /// (HTTP 503 with `{"error":"busy"}`) from any other refusal.
+    pub async fn try_open_stream_at(
+        &self,
+        video_id: &str,
+        range_header: Option<&str>,
+    ) -> Result<ShimStream, ShimRefused> {
+        self.try_open_stream_with(video_id, range_header, false).await
+    }
+
     async fn open_stream_with(
         &self,
         video_id: &str,
@@ -926,6 +1417,18 @@ impl YouTubeResolver {
         range_header: Option<&str>,
         background: bool,
     ) -> Result<ShimStream, ShimRefused> {
+        self.try_open_stream_purpose(video_id, range_header, background, "")
+            .await
+    }
+
+    /// [`Self::try_open_stream_with`] with `extra` added to the query (`&purpose=check`).
+    async fn try_open_stream_purpose(
+        &self,
+        video_id: &str,
+        range_header: Option<&str>,
+        background: bool,
+        extra: &str,
+    ) -> Result<ShimStream, ShimRefused> {
         let refused = ShimRefused { busy: false };
         if video_id.trim().is_empty() {
             return Err(refused);
@@ -934,6 +1437,7 @@ impl YouTubeResolver {
         if background {
             url.push_str("&bg=1");
         }
+        url.push_str(extra);
         let mut request = self.stream_client.get(&url);
         if let Some(range) = range_header.filter(|r| !r.is_empty()) {
             request = request.header(reqwest::header::RANGE, range);
@@ -945,6 +1449,7 @@ impl YouTubeResolver {
                 return Err(refused);
             }
         };
+        self.note_answer(resp.headers());
         // Accept 200 (full body), 206 (partial content) and 416 (a range past the end, whose
         // `bytes */<size>` is the client's answer). Anything else means the upstream/shim
         // couldn't satisfy the request.
@@ -981,6 +1486,7 @@ impl YouTubeResolver {
                 });
             }
         };
+        self.note_answer(resp.headers());
         let status = resp.status().as_u16();
         let root: Option<Value> = serde_json::from_str(&resp.text().await.unwrap_or_default()).ok();
         let fresh = root
@@ -988,6 +1494,9 @@ impl YouTubeResolver {
             .and_then(|root| root.get("fresh"))
             .and_then(Value::as_bool)
             == Some(true);
+        if fresh {
+            self.shim_older.store(false, Ordering::SeqCst);
+        }
         if status != 200 {
             debug!("shim fresh /facts HTTP {status} for {video_id}");
             let error = root
@@ -998,6 +1507,7 @@ impl YouTubeResolver {
         }
         let Some(root) = root.as_ref().filter(|_| fresh) else {
             debug!("shim /facts for {video_id} did not say it is fresh: the shim is older than Octo");
+            self.shim_older.store(true, Ordering::SeqCst);
             return Lookup::Failed(Failure::Other);
         };
         let channel = root
@@ -1006,9 +1516,14 @@ impl YouTubeResolver {
             .map(str::trim)
             .filter(|channel| !channel.is_empty())
             .map(str::to_string);
+        let channel_links = channel_links(
+            root.get("channel_id").and_then(Value::as_str),
+            root.get("uploader_url").and_then(Value::as_str),
+        );
         Lookup::Found(FreshFacts {
             facts: parse_stream(root),
             channel,
+            channel_links,
         })
     }
 
@@ -1080,6 +1595,7 @@ impl YouTubeResolver {
                 });
             }
         };
+        self.note_answer(resp.headers());
         let status = resp.status().as_u16();
         let fresh = resp.headers().get(FRESH_HEADER).and_then(|v| v.to_str().ok()) == Some("1");
         if !matches!(status, 200 | 206 | 416) {
@@ -1098,14 +1614,16 @@ impl YouTubeResolver {
         Ok(ShimStream::from_response(resp, status))
     }
 
-    /// Downloads a YouTube video as MP3 to `{dest_without_ext}.mp3` via the shim's
-    /// /download endpoint, passing clean artist/title so the file is tagged for
-    /// the library. Returns the saved path, or None on failure. Uses the
+    /// Downloads a YouTube video's audio to `{dest_without_ext}.<ext>` via the shim's /download
+    /// endpoint in `format` ("opus" or "m4a" keep YouTube's own audio, "mp3" encodes it), passing
+    /// clean artist/title so the file is tagged for the library. Returns the saved path, or None
+    /// on failure. A shim older than the format choice ignores it and writes an MP3. Uses the
     /// no-timeout stream client because a download can take a while.
     pub async fn download(
         &self,
         video_id: &str,
         dest_without_ext: &str,
+        format: &str,
         artist: Option<&str>,
         title: Option<&str>,
     ) -> Option<String> {
@@ -1113,10 +1631,11 @@ impl YouTubeResolver {
             return None;
         }
         let mut url = format!(
-            "{}/download?id={}&dest={}",
+            "{}/download?id={}&dest={}&format={}",
             self.base_url,
             escape(video_id),
-            escape(dest_without_ext)
+            escape(dest_without_ext),
+            escape(format)
         );
         if let Some(artist) = artist.filter(|a| !a.is_empty()) {
             url.push_str(&format!("&artist={}", escape(artist)));
@@ -1126,6 +1645,7 @@ impl YouTubeResolver {
         }
         let outcome: anyhow::Result<Option<String>> = async {
             let resp = self.stream_client.get(&url).send().await?;
+            self.note_answer(resp.headers());
             if !resp.status().is_success() {
                 warn!(
                     "shim /download HTTP {} for vid={video_id}",
@@ -1190,6 +1710,7 @@ fn parse_hit(root: &Value, with_channel: bool) -> anyhow::Result<Option<YouTubeH
         album: None,
         stream: parse_stream(root),
         pick,
+        song_row: false,
     }))
 }
 
@@ -1220,7 +1741,31 @@ fn parse_stream(root: &Value) -> StreamFacts {
     };
     let number = |name: &str| root.get(name).and_then(Value::as_f64).filter(|n| n.is_finite());
     let track_gain = number("track_gain");
+    // Whole seconds, rounded half up: the shim rounds already, so a whole number stays as it is.
+    let seconds = number("seconds")
+        .filter(|s| *s > 0.0 && *s < f64::from(i32::MAX))
+        .map(|s| (s + 0.5).floor() as i32)
+        .filter(|s| *s > 0);
+    let seconds_from = match root.get("seconds_from").and_then(Value::as_str) {
+        Some("stream") => Some(SecondsFrom::Stream),
+        Some("listed") => Some(SecondsFrom::Listed),
+        _ => None,
+    };
+    let loudness = match root.get("loudness").and_then(Value::as_str) {
+        Some("known") => LoudnessState::Known,
+        Some("failed") => LoudnessState::Failed,
+        Some("queued") => LoudnessState::Queued,
+        _ => LoudnessState::None,
+    };
     StreamFacts {
+        seconds,
+        seconds_from: seconds.and(seconds_from.or(Some(SecondsFrom::Listed))),
+        seconds_itag: seconds.and_then(|_| text("seconds_itag")),
+        loudness: if track_gain.is_some() {
+            LoudnessState::Known
+        } else {
+            loudness
+        },
         track_gain,
         // A peak means nothing without the gain it was measured with.
         track_peak: track_gain.and(number("track_peak")).filter(|peak| *peak > 0.0),
@@ -1238,9 +1783,173 @@ fn parse_stream(root: &Value) -> StreamFacts {
     }
 }
 
+/// What a `/facts` answer comes to by its status and body: the facts; an answered miss for a
+/// video the shim cannot find or has no audio address for (404, 410, `502 {"error":"no_audio_url"}`)
+/// or an answer naming no fact; busy for a full gate; any other status could not answer.
+pub(crate) fn classify_facts(status: u16, body: &str) -> Lookup<StreamFacts> {
+    let root: Option<Value> = serde_json::from_str(body).ok();
+    let error = root
+        .as_ref()
+        .and_then(|root| root.get("error"))
+        .and_then(Value::as_str);
+    match (status, error) {
+        (200, _) => {}
+        (404 | 410, _) | (502, Some("no_audio_url")) => return Lookup::None,
+        (503, Some("busy")) => return Lookup::Failed(Failure::Busy),
+        _ => return Lookup::Failed(Failure::Other),
+    }
+    match root {
+        Some(root) => {
+            let facts = parse_stream(&root);
+            if facts.is_empty() {
+                Lookup::None
+            } else {
+                Lookup::Found(facts)
+            }
+        }
+        None => Lookup::Failed(Failure::Other),
+    }
+}
+
+/// Why a `/loudness/set` was not answered, by its status: a refusal of that ask (4xx: it is never
+/// sent again), busy (503), or anything else.
+pub(crate) fn set_failure(status: u16) -> Failure {
+    match status {
+        400..=499 => Failure::Refused,
+        503 => Failure::Busy,
+        _ => Failure::Other,
+    }
+}
+
+/// Why a `/loudness/done` was not answered, by its status: busy (503, the shim stopping) or
+/// anything else.
+pub(crate) fn done_failure(status: u16) -> Failure {
+    if status == 503 {
+        Failure::Busy
+    } else {
+        Failure::Other
+    }
+}
+
+/// What a `/search` answer comes to by its status and body: the hit; none for no candidate (404)
+/// or an answer without a video; busy for a full gate; anything else could not answer.
+pub(crate) fn classify_search(status: u16, body: &str) -> Lookup<YouTubeHit> {
+    match status {
+        200 => match serde_json::from_str::<Value>(body)
+            .map_err(anyhow::Error::from)
+            .and_then(|root| parse_hit(&root, true))
+        {
+            Ok(Some(hit)) => Lookup::Found(hit),
+            Ok(None) => Lookup::None,
+            Err(_) => Lookup::Failed(Failure::Other),
+        },
+        404 => Lookup::None,
+        503 if is_busy_body(body) => Lookup::Failed(Failure::Busy),
+        _ => Lookup::Failed(Failure::Other),
+    }
+}
+
+/// A `/loudness/set` answer.
+pub(crate) fn parse_loudness_set(root: &Value) -> LoudnessSetAnswer {
+    let videos = |name: &str| -> Vec<String> {
+        root.get(name)
+            .and_then(Value::as_array)
+            .map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    let known = root
+        .get("known")
+        .and_then(Value::as_object)
+        .map(|known| {
+            known
+                .iter()
+                .filter_map(|(video, measured)| {
+                    let gain = measured
+                        .get("track_gain")
+                        .and_then(Value::as_f64)
+                        .filter(|g| g.is_finite())?;
+                    let peak = measured
+                        .get("track_peak")
+                        .and_then(Value::as_f64)
+                        .filter(|p| p.is_finite() && *p > 0.0);
+                    Some((
+                        video.clone(),
+                        Loudness {
+                            track_gain: gain,
+                            track_peak: peak,
+                        },
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    LoudnessSetAnswer {
+        queued: videos("queued"),
+        known,
+        failed: videos("failed"),
+    }
+}
+
+/// The features a `/health` answer lists, when it lists them.
+pub(crate) fn health_features(root: &Value) -> Option<ShimFeatures> {
+    let listed = root.get("features").and_then(Value::as_array)?;
+    let text = |name: &str| root.get(name).and_then(Value::as_str).unwrap_or("").to_string();
+    Some(ShimFeatures::Listed {
+        features: listed
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        shim: text("shim_version"),
+        ytdlp: text("ytdlp_version"),
+        boot: text("boot"),
+    })
+}
+
+/// A `/loudness/done` answer.
+fn parse_loudness_done(root: &Value) -> LoudnessDone {
+    let done = root
+        .get("done")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    let video = entry.get("video").and_then(Value::as_str)?.to_string();
+                    let seq = entry.get("seq").and_then(Value::as_u64)?;
+                    let state = match entry.get("state").and_then(Value::as_str)? {
+                        "known" => CompletionState::Known(Loudness {
+                            track_gain: entry
+                                .get("track_gain")
+                                .and_then(Value::as_f64)
+                                .filter(|g| g.is_finite())?,
+                            track_peak: entry
+                                .get("track_peak")
+                                .and_then(Value::as_f64)
+                                .filter(|p| p.is_finite() && *p > 0.0),
+                        }),
+                        "failed" => CompletionState::Failed,
+                        _ => CompletionState::Dropped,
+                    };
+                    Some(LoudnessCompletion { seq, video, state })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    LoudnessDone {
+        boot: root.get("boot").and_then(Value::as_str).unwrap_or("").to_string(),
+        seq: root.get("seq").and_then(Value::as_u64).unwrap_or(0),
+        pending: root.get("pending").and_then(Value::as_u64).unwrap_or(0),
+        done,
+        restarted: root.get("restarted").and_then(Value::as_bool).unwrap_or(false),
+        lost: root.get("lost").and_then(Value::as_bool).unwrap_or(false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use octo_core::soulseek::stream_facts::{LoudnessState, SecondsFrom};
     use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1328,6 +2037,7 @@ mod tests {
                 album: None,
                 stream: StreamFacts::default(),
                 pick: 0,
+                song_row: false,
             })
         );
         assert!(resolver.search("  ", None, false).await.is_none());
@@ -1567,26 +2277,27 @@ mod tests {
         Mock::given(path("/download"))
             .and(query_param("id", "abc"))
             .and(query_param("dest", "/music/A/B"))
+            .and(query_param("format", "opus"))
             .and(query_param("artist", "A & B"))
             .and(query_param("title", "T"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"path":"/music/A/B.mp3"}"#))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"path":"/music/A/B.opus"}"#))
             .mount(&shim)
             .await;
         let resolver = YouTubeResolver::with_base_url(Some(&shim.uri()));
         assert_eq!(
             resolver
-                .download("abc", "/music/A/B", Some("A & B"), Some("T"))
+                .download("abc", "/music/A/B", "opus", Some("A & B"), Some("T"))
                 .await
                 .as_deref(),
-            Some("/music/A/B.mp3")
+            Some("/music/A/B.opus")
         );
         assert!(
             resolver
-                .download("abc", "/elsewhere", None, Some(""))
+                .download("abc", "/elsewhere", "opus", None, Some(""))
                 .await
                 .is_none()
         );
-        assert!(resolver.download("", "/x", None, None).await.is_none());
+        assert!(resolver.download("", "/x", "opus", None, None).await.is_none());
     }
 
     #[tokio::test]
@@ -1729,6 +2440,7 @@ mod tests {
                 album: None,
                 stream: StreamFacts::default(),
                 pick: SoulseekRouting::VIDEO_PICK,
+                song_row: true,
             })
         );
     }
@@ -1923,7 +2635,7 @@ mod tests {
             .and(query_param("fresh", "1"))
             .and(query_param("bg", "1"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
-                r#"{"video_id":"abc","itag":"140","size":6755585,"ext":"m4a","abr":129.4,"channel":" The Beatles - Topic ","fresh":true}"#,
+                r#"{"video_id":"abc","itag":"140","size":6755585,"ext":"m4a","abr":129.4,"channel":" The Beatles - Topic ","channel_id":"UC2XdaAVUannpujzv32jcouQ","uploader_url":"https://www.youtube.com/@TheBeatles","fresh":true}"#,
             ))
             .mount(&shim)
             .await;
@@ -1939,9 +2651,80 @@ mod tests {
                     ..Default::default()
                 },
                 channel: Some("The Beatles - Topic".into()),
+                channel_links: vec![
+                    "https://www.youtube.com/channel/UC2XdaAVUannpujzv32jcouQ".into(),
+                    "https://music.youtube.com/channel/UC2XdaAVUannpujzv32jcouQ".into(),
+                    "https://www.youtube.com/@TheBeatles".into(),
+                    "https://www.youtube.com/@thebeatles".into(),
+                ],
             })
         );
         assert_eq!(resolver.facts_fresh(" ").await, Lookup::Failed(Failure::Other));
+    }
+
+    /// A channel's links are built only from an id and a handle of their own shapes: anything
+    /// else, a query carried in a value among it, gives no link.
+    #[test]
+    fn a_channels_links_come_only_from_values_of_their_own_shape() {
+        let id = "UCFyDhQ3yNr8eYl895l7nYJw";
+        assert_eq!(
+            channel_links(Some(id), None),
+            [
+                format!("https://www.youtube.com/channel/{id}"),
+                format!("https://music.youtube.com/channel/{id}"),
+            ]
+        );
+        assert_eq!(
+            channel_links(None, Some(" https://www.youtube.com/@kslv.music ")),
+            ["https://www.youtube.com/@kslv.music"],
+            "an already lower-case handle is listed once"
+        );
+        assert_eq!(
+            channel_links(None, Some("https://www.youtube.com/@KSLV_Noh")),
+            [
+                "https://www.youtube.com/@KSLV_Noh",
+                "https://www.youtube.com/@kslv_noh"
+            ]
+        );
+        for bad_id in [
+            "UCFyDhQ3yNr8eYl895l7nYJ",
+            "UCFyDhQ3yNr8eYl895l7nYJwx",
+            "XXFyDhQ3yNr8eYl895l7nYJw",
+            "UCFyDhQ3yNr8eYl895l7&inc",
+            "UCFyDhQ3yNr8eYl895l7nYJé",
+            "",
+        ] {
+            assert!(channel_links(Some(bad_id), None).is_empty(), "{bad_id}");
+        }
+        for bad_url in [
+            "https://www.youtube.com/@ab",
+            "https://www.youtube.com/@kslv&inc=artist-rels",
+            "https://www.youtube.com/@kslv/videos",
+            "https://www.youtube.com/channel/UCFyDhQ3yNr8eYl895l7nYJw",
+            "https://evil.example/@kslv",
+            "https://www.youtube.com/user/kslv",
+            "https://www.youtube.com/@abcdefghijklmnopqrstuvwxyz012345",
+        ] {
+            assert!(channel_links(None, Some(bad_url)).is_empty(), "{bad_url}");
+        }
+    }
+
+    /// The shim answers the channel's links once it lists `channels`, and an unknown shim counts as
+    /// one that does; one that lists features without it, or names none, does not.
+    #[test]
+    fn a_shim_answers_channels_by_its_feature() {
+        let resolver = YouTubeResolver::with_base_url(Some("http://127.0.0.1:9"));
+        assert!(resolver.answers_channels(), "not known yet");
+        resolver.note_features(ShimFeatures::parse(
+            "features=seconds,loudness,urgent,channels; shim=3; ytdlp=x; boot=b",
+        ));
+        assert!(resolver.answers_channels());
+        resolver.note_features(ShimFeatures::parse(
+            "features=seconds,loudness,urgent; shim=2; ytdlp=x; boot=b",
+        ));
+        assert!(!resolver.answers_channels());
+        resolver.note_features(ShimFeatures::None);
+        assert!(!resolver.answers_channels());
     }
 
     /// An older shim ignores `fresh=1` and answers from its cache, with no echo: that proves
@@ -1973,6 +2756,40 @@ mod tests {
                 .err(),
             Some(Failure::Other)
         );
+    }
+
+    /// A 200 that does not say it is fresh marks the shim older than Octo; a fresh answer, or a new
+    /// version of the shim or yt-dlp, takes the mark back. The shim's address is set only when
+    /// configured.
+    #[tokio::test]
+    async fn a_shim_that_ignores_fresh_is_marked_older_until_it_answers_fresh_or_changes() {
+        let shim = MockServer::start().await;
+        Mock::given(path("/facts"))
+            .and(query_param("id", "old"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"size":1000}"#))
+            .mount(&shim)
+            .await;
+        Mock::given(path("/facts"))
+            .and(query_param("id", "new"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"fresh":true,"size":1000}"#))
+            .mount(&shim)
+            .await;
+        let resolver = YouTubeResolver::with_base_url(Some(&shim.uri()));
+        assert!(resolver.shim_configured());
+        assert!(!YouTubeResolver::with_base_url(None).shim_configured());
+        assert!(!resolver.shim_is_older());
+
+        assert_eq!(resolver.facts_fresh("old").await, Lookup::Failed(Failure::Other));
+        assert!(resolver.shim_is_older());
+        assert!(matches!(resolver.facts_fresh("new").await, Lookup::Found(_)));
+        assert!(!resolver.shim_is_older(), "a fresh answer");
+
+        let _ = resolver.facts_fresh("old").await;
+        assert!(resolver.shim_is_older());
+        resolver.note_features(ShimFeatures::parse(
+            "features=urgent; shim=2; ytdlp=2026.1.1; boot=a",
+        ));
+        assert!(!resolver.shim_is_older(), "a new version");
     }
 
     /// Each refusal of a fresh request reads as its failure: a busy or failed resolve waits, a
@@ -2299,5 +3116,501 @@ mod tests {
             resolver.auto_pick("Nobody", "Song", None, &[]).await,
             Lookup::None
         );
+    }
+
+    const FEATURES: &str = "features=seconds,loudness,urgent; shim=3.1; ytdlp=2026.11.01; boot=abc";
+
+    #[tokio::test]
+    async fn every_answer_names_the_shims_features_and_an_older_shim_names_none() {
+        let shim = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/facts"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("X-Octo-Shim-Features", FEATURES)
+                    .set_body_string(
+                        r#"{"size":100,"itag":"140","seconds":465,"seconds_from":"stream","seconds_itag":"140","loudness":"queued"}"#,
+                    ),
+            )
+            .mount(&shim)
+            .await;
+        let resolver = build(Some(&shim.uri()));
+        assert_eq!(resolver.features(), ShimFeatures::Unknown);
+        let facts = resolver
+            .facts_lookup("WM8bTdBs-cw", Lane::Background)
+            .await
+            .found()
+            .expect("facts");
+        assert_eq!(
+            (
+                facts.seconds,
+                facts.seconds_from,
+                facts.seconds_itag.as_deref(),
+                facts.loudness
+            ),
+            (
+                Some(465),
+                Some(SecondsFrom::Stream),
+                Some("140"),
+                LoudnessState::Queued
+            )
+        );
+        assert!(resolver.features().has("urgent"));
+        assert_eq!(resolver.features().versions(), Some(("3.1", "2026.11.01")));
+        assert_eq!(resolver.features().boot(), Some("abc"));
+
+        let older = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/facts"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"size":1}"#))
+            .mount(&older)
+            .await;
+        let old = build(Some(&older.uri()));
+        old.facts_lookup("v", Lane::Background).await;
+        assert_eq!(old.features(), ShimFeatures::None);
+    }
+
+    #[tokio::test]
+    async fn the_urgent_tier_goes_only_to_a_shim_that_lists_it() {
+        let shim = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/facts"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"size":1}"#))
+            .mount(&shim)
+            .await;
+        let resolver = build(Some(&shim.uri()));
+        resolver.facts_lookup("before", Lane::Urgent).await;
+        resolver.note_features(ShimFeatures::parse(FEATURES));
+        resolver.facts_lookup("after", Lane::Urgent).await;
+        let asked: Vec<String> = shim
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|r| r.url.query().unwrap_or("").to_string())
+            .collect();
+        assert!(
+            asked
+                .iter()
+                .any(|q| q.contains("id=before") && q.contains("bg=1")),
+            "{asked:?}"
+        );
+        assert!(
+            asked
+                .iter()
+                .any(|q| q.contains("id=after") && q.contains("bg=1&urgent=1")),
+            "{asked:?}"
+        );
+        assert!(!asked.iter().any(|q| q.contains("bg=2")), "{asked:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stream_answer_names_its_videos_length_and_format() {
+        let shim = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/stream"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("Content-Range", "bytes 0-1/7000000")
+                    .insert_header("X-Octo-Seconds", "465")
+                    .insert_header("X-Octo-Itag", "140")
+                    .insert_header("X-Octo-Shim-Features", FEATURES)
+                    .set_body_bytes(vec![0u8, 1u8]),
+            )
+            .mount(&shim)
+            .await;
+        let resolver = build(Some(&shim.uri()));
+        let opened = resolver
+            .open_stream("WM8bTdBs-cw", Some("bytes=0-1"))
+            .await
+            .expect("opened");
+        assert_eq!((opened.seconds, opened.itag.as_deref()), (Some(465), Some("140")));
+        assert!(resolver.features().has("seconds"));
+    }
+
+    #[test]
+    fn a_facts_length_rounds_half_up_and_names_its_source() {
+        let read = |body: &str| parse_stream(&serde_json::from_str::<Value>(body).expect("json"));
+        assert_eq!(read(r#"{"seconds":464.5}"#).seconds, Some(465));
+        assert_eq!(read(r#"{"seconds":464.49}"#).seconds, Some(464));
+        assert_eq!(read(r#"{"seconds":null}"#).seconds, None);
+        assert_eq!(read(r#"{"seconds":465}"#).seconds_from, Some(SecondsFrom::Listed));
+        assert_eq!(
+            read(r#"{"track_gain":-6.0,"track_peak":0.9,"loudness":"queued"}"#).loudness,
+            LoudnessState::Known
+        );
+    }
+
+    #[tokio::test]
+    async fn loudness_set_and_the_done_feed_read_their_answers() {
+        let shim = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/loudness/set"))
+            .and(query_param("caller", "c1"))
+            .and(query_param("class", "next"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(
+                    r#"{"queued":["a"],"known":{"b":{"track_gain":-5.5,"track_peak":0.8}}}"#,
+                ),
+            )
+            .mount(&shim)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/loudness/done"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"boot":"abc","seq":2,"done":[{"seq":2,"video":"a","state":"known","track_gain":-7.0,"track_peak":0.95}],"restarted":false,"lost":false}"#,
+            ))
+            .mount(&shim)
+            .await;
+        let resolver = build(Some(&shim.uri()));
+        let set = resolver
+            .loudness_set("c1", LoudnessClass::Next, &["a".into(), "b".into()])
+            .await
+            .expect("answered");
+        assert_eq!(set.queued, vec!["a".to_string()]);
+        assert_eq!(set.known[0].0, "b");
+        let done = resolver.loudness_done(Some("abc"), 1).await.expect("answered");
+        assert_eq!((done.boot.as_str(), done.seq, done.done.len()), ("abc", 2, 1));
+        assert!(
+            matches!(done.done[0].state, CompletionState::Known(Loudness { track_gain, .. }) if track_gain == -7.0)
+        );
+    }
+
+    /// The fixture both suites read, as the shim writes it.
+    fn fixture() -> Value {
+        serde_json::from_str(include_str!(
+            "../../../../../yt-dlp-shim/tests/fixtures/stream-answers.json"
+        ))
+        .expect("the fixture is JSON")
+    }
+
+    /// One case's status, headers (as a header map) and body text.
+    fn case(fixture: &Value, name: &str) -> (u16, reqwest::header::HeaderMap, String) {
+        let answer = &fixture["answers"][name];
+        assert!(answer.is_object(), "the fixture has {name}");
+        let mut headers = reqwest::header::HeaderMap::new();
+        for (key, value) in answer["headers"].as_object().expect("headers") {
+            headers.insert(
+                reqwest::header::HeaderName::from_bytes(key.as_bytes()).expect("a header name"),
+                value
+                    .as_str()
+                    .expect("a header value")
+                    .parse()
+                    .expect("a header value"),
+            );
+        }
+        let status = u16::try_from(answer["status"].as_u64().expect("a status")).expect("a status");
+        let body = match &answer["body"] {
+            Value::Null => String::new(),
+            body => body.to_string(),
+        };
+        (status, headers, body)
+    }
+
+    #[test]
+    fn the_shared_fixture_reads_as_the_shim_writes_it() {
+        let fixture = fixture();
+        let header = fixture["features_header"].as_str().expect("the features header");
+        let listed = ShimFeatures::parse(header);
+        assert!(listed.has("seconds") && listed.has("loudness") && listed.has("urgent"));
+        assert!(listed.has(SHIM_CHANNELS));
+        assert_eq!(
+            listed.versions(),
+            Some(("3", fixture["ytdlp_version"].as_str().expect("yt-dlp")))
+        );
+        assert_eq!(listed.boot(), fixture["boot"].as_str());
+        // Every answer names the shim's features, the same ones.
+        for (name, answer) in fixture["answers"].as_object().expect("answers") {
+            assert_eq!(
+                answer["headers"]["X-Octo-Shim-Features"].as_str(),
+                Some(header),
+                "{name}"
+            );
+        }
+        let facts = |name: &str| {
+            let (status, _, body) = case(&fixture, name);
+            classify_facts(status, &body)
+        };
+        let gain = Some(-10.0);
+        let peak = Some(1.135011);
+        assert_eq!(
+            facts("facts_known"),
+            Lookup::Found(StreamFacts {
+                size: Some(7_518_813),
+                itag: Some("140".into()),
+                ext: Some("m4a".into()),
+                bit_rate: Some(129),
+                seconds: Some(465),
+                seconds_from: Some(SecondsFrom::Stream),
+                seconds_itag: Some("140".into()),
+                loudness: LoudnessState::Known,
+                track_gain: gain,
+                track_peak: peak,
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            facts("facts_failed"),
+            Lookup::Found(StreamFacts {
+                size: Some(3_449_419),
+                itag: Some("251".into()),
+                ext: Some("webm".into()),
+                bit_rate: Some(136),
+                seconds: Some(212),
+                seconds_from: Some(SecondsFrom::Stream),
+                seconds_itag: Some("251".into()),
+                loudness: LoudnessState::Failed,
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            facts("facts_queued_listed_length"),
+            Lookup::Found(StreamFacts {
+                size: Some(4_277_130),
+                itag: Some("140".into()),
+                ext: Some("m4a".into()),
+                bit_rate: Some(130),
+                seconds: Some(282),
+                seconds_from: Some(SecondsFrom::Listed),
+                seconds_itag: None,
+                loudness: LoudnessState::Queued,
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            facts("facts_none_no_length"),
+            Lookup::Found(StreamFacts {
+                size: Some(4_084_311),
+                itag: Some("140".into()),
+                ext: Some("m4a".into()),
+                bit_rate: Some(129),
+                loudness: LoudnessState::None,
+                ..Default::default()
+            })
+        );
+        assert_eq!(facts("facts_no_url"), Lookup::None, "an answered miss");
+        assert_eq!(facts("facts_busy"), Lookup::Failed(Failure::Busy));
+        assert_eq!(facts("facts_bad_id"), Lookup::Failed(Failure::Other));
+
+        // Fresh facts: the echo, the facts, and each refusal's failure.
+        let (status, _, body) = case(&fixture, "facts_fresh");
+        assert_eq!(status, 200);
+        let fresh_root: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(fresh_root["fresh"], Value::Bool(true));
+        assert_eq!(fresh_root["channel"].as_str(), Some("Artist Name - Topic"));
+        assert_eq!(
+            channel_links(
+                fresh_root["channel_id"].as_str(),
+                fresh_root["uploader_url"].as_str()
+            ),
+            [
+                "https://www.youtube.com/channel/UCFyDhQ3yNr8eYl895l7nYJw",
+                "https://music.youtube.com/channel/UCFyDhQ3yNr8eYl895l7nYJw",
+                "https://www.youtube.com/@artistname",
+            ]
+        );
+        let fresh = parse_stream(&fresh_root);
+        assert_eq!(
+            (
+                fresh.seconds,
+                fresh.seconds_from,
+                fresh.seconds_itag.as_deref(),
+                fresh.itag.as_deref(),
+                fresh.size
+            ),
+            (
+                Some(464),
+                Some(SecondsFrom::Stream),
+                Some("251"),
+                Some("251"),
+                Some(7_861_932)
+            )
+        );
+        assert_eq!(
+            (fresh.track_gain, fresh.track_peak, fresh.loudness),
+            (gain, peak, LoudnessState::Known)
+        );
+        let refusal = |name: &str| {
+            let (status, headers, body) = case(&fixture, name);
+            let root: Value = serde_json::from_str(&body).expect("json");
+            let echoed = root["fresh"] == Value::Bool(true)
+                || headers.get(FRESH_HEADER).and_then(|v| v.to_str().ok()) == Some("1");
+            fresh_failure(status, echoed, root["error"].as_str())
+        };
+        assert_eq!(refusal("facts_fresh_removed"), Failure::Gone);
+        assert_eq!(refusal("facts_fresh_refused"), Failure::Refused);
+        assert_eq!(refusal("facts_fresh_busy"), Failure::Busy);
+        assert_eq!(refusal("facts_fresh_no_audio_url"), Failure::Busy);
+        assert_eq!(refusal("stream_fresh_itag_gone"), Failure::Gone);
+
+        // Search: the hit, the miss, the failures.
+        let search = |name: &str| {
+            let (status, _, body) = case(&fixture, name);
+            classify_search(status, &body)
+        };
+        let Lookup::Found(hit) = search("search") else {
+            panic!("a hit");
+        };
+        assert_eq!(
+            (
+                hit.video_id.as_str(),
+                hit.title.as_deref(),
+                hit.duration,
+                hit.channel.as_deref(),
+                hit.pick
+            ),
+            (
+                "OPf0YbXqDm0",
+                Some("Song Title"),
+                Some(240),
+                Some("Artist Name - Topic"),
+                3
+            )
+        );
+        assert_eq!(
+            (
+                hit.stream.seconds,
+                hit.stream.seconds_from,
+                hit.stream.seconds_itag.as_deref(),
+                hit.stream.size
+            ),
+            (Some(240), Some(SecondsFrom::Stream), Some("140"), Some(3_876_543))
+        );
+        assert_eq!(hit.stream.loudness, LoudnessState::None);
+        assert_eq!(search("search_no_hit"), Lookup::None);
+        assert_eq!(search("search_busy"), Lookup::Failed(Failure::Busy));
+        assert_eq!(search("search_failed"), Lookup::Failed(Failure::Other));
+
+        // Health.
+        let (status, _, body) = case(&fixture, "health");
+        assert_eq!(status, 200);
+        let health: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(health_features(&health), Some(listed.clone()));
+        assert_eq!(
+            (
+                health["active_streams"].as_u64(),
+                health["ytdlp_running"].as_u64(),
+                health["ytdlp_limit"].as_u64()
+            ),
+            (Some(0), Some(0), Some(5))
+        );
+
+        // The loudness asks.
+        let (status, _, body) = case(&fixture, "loudness_set_next");
+        assert_eq!(status, 200);
+        let set = parse_loudness_set(&serde_json::from_str(&body).expect("json"));
+        assert_eq!(
+            set,
+            LoudnessSetAnswer {
+                queued: vec!["kJQP7kiw5Fk".into()],
+                known: vec![(
+                    "WM8bTdBs-cw".into(),
+                    Loudness {
+                        track_gain: -10.0,
+                        track_peak: peak,
+                    }
+                )],
+                failed: vec!["dQw4w9WgXcQ".into()],
+            }
+        );
+        for name in ["loudness_set_bad_class", "loudness_set_bad_id"] {
+            let (status, _, _) = case(&fixture, name);
+            assert_eq!(set_failure(status), Failure::Refused, "{name}");
+        }
+
+        // The completions feed.
+        let done = |name: &str| {
+            let (status, _, body) = case(&fixture, name);
+            assert_eq!(status, 200, "{name}");
+            parse_loudness_done(&serde_json::from_str(&body).expect("json"))
+        };
+        let boot = fixture["boot"].as_str().expect("boot").to_string();
+        assert_eq!(
+            done("loudness_done"),
+            LoudnessDone {
+                boot: boot.clone(),
+                seq: 3,
+                pending: 1,
+                done: vec![
+                    LoudnessCompletion {
+                        seq: 1,
+                        video: "WM8bTdBs-cw".into(),
+                        state: CompletionState::Known(Loudness {
+                            track_gain: -10.0,
+                            track_peak: peak,
+                        }),
+                    },
+                    LoudnessCompletion {
+                        seq: 2,
+                        video: "dQw4w9WgXcQ".into(),
+                        state: CompletionState::Failed,
+                    },
+                    LoudnessCompletion {
+                        seq: 3,
+                        video: "OPf0YbXqDm0".into(),
+                        state: CompletionState::Dropped,
+                    },
+                ],
+                restarted: false,
+                lost: false,
+            }
+        );
+        assert_eq!(
+            done("loudness_done_restarted"),
+            LoudnessDone {
+                boot: boot.clone(),
+                seq: 3,
+                pending: 1,
+                restarted: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            done("loudness_done_lost"),
+            LoudnessDone {
+                boot,
+                seq: 3,
+                pending: 1,
+                lost: true,
+                ..Default::default()
+            }
+        );
+        let (bad_after, _, _) = case(&fixture, "loudness_done_bad_after");
+        assert_eq!(done_failure(bad_after), Failure::Other);
+        let (stopping, _, _) = case(&fixture, "loudness_done_stopping");
+        assert_eq!(done_failure(stopping), Failure::Busy);
+
+        // Stream answers: the length each names, and none on a refusal.
+        let length = |name: &str| {
+            let (_, headers, _) = case(&fixture, name);
+            length_from_headers(&headers)
+        };
+        for name in ["stream_plain", "stream_pieced", "stream_head", "stream_416"] {
+            assert_eq!(
+                length(name),
+                (Some(465), Some(SecondsFrom::Stream), Some("140".into())),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            length("stream_listed_length"),
+            (Some(282), Some(SecondsFrom::Listed), Some("140".into()))
+        );
+        for name in ["stream_no_url", "stream_busy", "stream_upstream_failed"] {
+            assert_eq!(length(name), (None, None, None), "{name}");
+        }
+        let (status, _, body) = case(&fixture, "stream_busy");
+        assert!(status == 503 && is_busy_body(&body));
+        let (status, _, body) = case(&fixture, "stream_upstream_failed");
+        assert!(status == 502 && !is_busy_body(&body));
+        let (_, headers, _) = case(&fixture, "stream_plain");
+        assert_eq!(
+            headers
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 0-1/7518813")
+        );
+        // Every case is read above.
+        assert_eq!(fixture["answers"].as_object().expect("answers").len(), 34);
     }
 }

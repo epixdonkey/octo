@@ -23,6 +23,9 @@ use crate::services::fingerprint::IsrcLookup;
 use crate::services::library::NavidromePlaylistApi;
 use crate::services::library::duplicate_scan_worker::is_lossless_file;
 use crate::services::library::library_ownership::LibraryOwnership;
+use crate::services::library::navidrome_song_walk::{
+    PageSink, ReadAll, WalkFailure, WalkStep, read_all_over, read_all_over_pages,
+};
 use crate::services::library::quality_upgrade_worker::LibrarySongRow;
 
 /// One page of the library; None when Navidrome could not be read. Tests answer from a list.
@@ -97,7 +100,7 @@ pub struct ImportMatcher {
     gate: tokio::sync::Mutex<()>,
     index: Mutex<Option<(Arc<LibraryIndex>, DateTime<Utc>)>>,
     problem: Mutex<Option<String>>,
-    read_page: Mutex<ReadPage>,
+    read_all: Mutex<ReadAll>,
     clock: Mutex<Clock>,
     scope: Option<ScopeResolver>,
     /// The music database's recordings for each ISRC asked about; the answers that name recordings are kept in the answers file across restarts.
@@ -107,6 +110,9 @@ pub struct ImportMatcher {
     isrc_failed: Mutex<HashMap<String, u64>>,
     /// Counts the failed asks, so the oldest failure is asked first.
     failures: std::sync::atomic::AtomicU64,
+    /// How many entries of the failed set the pending read has looked at.
+    #[cfg(test)]
+    failed_reads: std::sync::atomic::AtomicUsize,
     /// Whether the music database's latest answer was none: the trickle holds the songs it has
     /// to check until it answers again.
     music_database_out: std::sync::atomic::AtomicBool,
@@ -118,31 +124,40 @@ pub struct ImportMatcher {
 
 impl ImportMatcher {
     pub const KEEP_INDEX_FOR: TimeDelta = TimeDelta::minutes(10);
-    const PAGE_SIZE: i32 = 1000;
 
+    /// The problem for a library that could not be read with no admin sign-in to blame.
     pub const CANNOT_READ_LIBRARY: &str = "Octo could not read your Navidrome library, so it cannot tell which songs you have. Octo needs a Navidrome admin sign-in, set under Music server.";
+
+    /// How every other problem with reading the library begins; what Octo knows of why follows.
+    pub const CANNOT_READ_LIBRARY_BASE: &str =
+        "Octo could not read your Navidrome library, so it cannot tell which songs you have.";
 
     /// Over Navidrome's song list.
     pub fn new(navidrome: Arc<NavidromePlaylistApi>) -> Self {
-        Self::with_pages(Arc::new(move |start, count| {
-            let navidrome = navidrome.clone();
-            Box::pin(async move { navidrome.list_songs(start, count).await })
-        }))
+        Self::with_reader(read_all_over(navidrome))
     }
 
-    /// Over any source of pages.
+    /// Over any source of pages (the pages are walked by the same code as Navidrome's, so a page
+    /// asked for a row early answers by `start` and `count` from a list).
     pub fn with_pages(read_page: ReadPage) -> Self {
+        Self::with_reader(read_all_over_pages(read_page))
+    }
+
+    /// Over a walk of the whole library.
+    pub fn with_reader(read_all: ReadAll) -> Self {
         ImportMatcher {
             gate: tokio::sync::Mutex::new(()),
             index: Mutex::new(None),
             problem: Mutex::new(None),
-            read_page: Mutex::new(read_page),
+            read_all: Mutex::new(read_all),
             clock: Mutex::new(Clock::system()),
             scope: None,
             isrc_recordings: Arc::new(Mutex::new(HashMap::new())),
             ask_isrc: Mutex::new(None),
             isrc_failed: Mutex::new(HashMap::new()),
             failures: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            failed_reads: std::sync::atomic::AtomicUsize::new(0),
             music_database_out: std::sync::atomic::AtomicBool::new(false),
             isrc_file: None,
             saving: Mutex::new(()),
@@ -231,6 +246,14 @@ impl ImportMatcher {
     /// long list is asked about over several rounds.
     pub const ISRC_ASKS_PER_MATCH: usize = 20;
 
+    /// The turn `isrc`'s last ask failed on, one hashed read of the failed set.
+    fn failed_turn(&self, isrc: &str) -> Option<u64> {
+        #[cfg(test)]
+        self.failed_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.isrc_failed.lock().get(isrc).copied()
+    }
+
     /// The ISRCs of the unmatched tracks the music database has not answered yet, at most
     /// `most`, the ones whose last ask came back with nothing after the others. An ISRC a
     /// library file carries needs no asking, except with the libraries kept apart, where the file may
@@ -261,7 +284,7 @@ impl ImportMatcher {
                 if carried_counts && index.is_some_and(|index| index.by_isrc.contains_key(&isrc)) {
                     continue;
                 }
-                if let Some(turn) = self.isrc_failed.lock().get(&isrc).copied() {
+                if let Some(turn) = self.failed_turn(&isrc) {
                     again.push((turn, isrc));
                 } else {
                     fresh.push(isrc);
@@ -434,7 +457,19 @@ impl ImportMatcher {
     }
 
     pub fn set_read_page(&self, read_page: ReadPage) {
-        *self.read_page.lock() = read_page;
+        *self.read_all.lock() = read_all_over_pages(read_page);
+    }
+
+    /// The problem to show for a library that could not be read: the sign-in sentence for a
+    /// missing admin sign-in, else the plain one and what Octo knows of why.
+    fn problem_of(failure: &WalkFailure) -> String {
+        if failure.is_sign_in() {
+            return Self::CANNOT_READ_LIBRARY.to_string();
+        }
+        match failure.detail() {
+            Some(detail) => format!("{} {detail}", Self::CANNOT_READ_LIBRARY_BASE),
+            None => Self::CANNOT_READ_LIBRARY_BASE.to_string(),
+        }
     }
 
     pub fn set_clock(&self, clock: Clock) {
@@ -448,6 +483,12 @@ impl ImportMatcher {
     /// Why the last match could not read the library, in words, or None when it could.
     pub fn problem(&self) -> Option<String> {
         self.problem.lock().clone()
+    }
+
+    /// How many songs the kept library holds (tests).
+    #[cfg(test)]
+    pub fn library_count_for_tests(&self) -> usize {
+        self.index.lock().as_ref().map_or(0, |(index, _)| index.count())
     }
 
     /// Read the library again on the next match: something was just added to it.
@@ -567,21 +608,24 @@ impl ImportMatcher {
         {
             return Some(fresh);
         }
-        let mut rows = Vec::new();
-        let mut start = 0;
-        loop {
-            let read = self.read_page.lock().clone();
-            let Some((page, count)) = read(start, Self::PAGE_SIZE).await else {
-                warn!("Could not read the library to match imported songs");
-                *self.problem.lock() = Some(Self::CANNOT_READ_LIBRARY.to_string());
-                return None;
-            };
-            rows.extend(page);
-            if (count as i32) < Self::PAGE_SIZE {
-                break;
-            }
-            start += Self::PAGE_SIZE;
+        let rows: Arc<Mutex<Vec<LibrarySongRow>>> = Arc::default();
+        let sink: PageSink = {
+            let rows = Arc::clone(&rows);
+            Box::new(move |step| {
+                match step {
+                    WalkStep::Restart => rows.lock().clear(),
+                    WalkStep::Page(page) => rows.lock().extend(page),
+                }
+                Ok(())
+            })
+        };
+        let read = self.read_all.lock().clone();
+        if let Err((failure, _)) = read(sink).await {
+            warn!("Could not read the library to match imported songs: {failure}");
+            *self.problem.lock() = Some(Self::problem_of(&failure));
+            return None;
         }
+        let rows = std::mem::take(&mut *rows.lock());
         let count = rows.len();
         let index = Arc::new(LibraryIndex::new(rows));
         *self.index.lock() = Some((index.clone(), self.now()));

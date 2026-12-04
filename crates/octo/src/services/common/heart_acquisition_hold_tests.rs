@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use octo_core::common::Clock;
-use octo_core::fingerprint::heart_gate::HeardReading;
+use octo_core::fingerprint::heart_gate::{ExpectedSeconds, HeardReading};
 use octo_core::fingerprint::heart_release::{CatalogAlbum, CatalogAlbumHit, CatalogTrack};
 use octo_core::settings::{AppSettings, HeartDownloadSource, HeartDownloadStep, SubsonicSettings};
 use url::Url;
@@ -48,8 +48,9 @@ fn gate(holder: &Holder, origin: AcquisitionOrigin) -> HeartGate {
         r: None,
         heard: holder.heard.clone(),
         heard_seconds: None,
+        expected_seconds: ExpectedSeconds::NotComputed,
+        legacy_heard_seconds: None,
         reading: HeardReading::NotHeard,
-        stand_in: None,
     }
 }
 
@@ -827,6 +828,8 @@ async fn two_people_held_in_one_record_hold_one_heard_copy_and_one_unheart_leave
                     itag: None,
                 },
                 sample_id: None,
+                seconds: None,
+                server_made: false,
             },
             None,
         );
@@ -926,6 +929,8 @@ fn heard_video() -> HeardRecord {
             itag: None,
         },
         sample_id: None,
+        seconds: None,
+        server_made: false,
     }
 }
 
@@ -1650,6 +1655,7 @@ fn owned_rig_with(
         suffix: "flac".into(),
         bit_rate: 900,
         isrcs: Vec::new(),
+        musicbrainz_id: None,
     }])));
     let path = owned_file.clone();
     ownership.set_resolve(Arc::new(move |_| {
@@ -1879,6 +1885,44 @@ async fn acoust_id_turning_on_or_off_runs_the_holds_that_wait_on_it_again() {
     assert_eq!(built, ["anna", "brandon"]);
 }
 
+/// AcoustID turning on (an account connected, a key pasted, `off` cleared) also checks again, with
+/// no play, each hold a person waits on: a heart held "not yet proven" because AcoustID could not
+/// be used is built again now, not after weeks of waiting for a play. Driven through the AcoustID
+/// client's own on/off listeners, as the server wires them.
+#[tokio::test]
+async fn acoust_id_turning_on_checks_the_not_yet_proven_holds_again() {
+    use crate::services::fingerprint::{AcoustIdClient, AcoustIdRateLimitHandler, AcoustIdRateLimiter};
+
+    let gates = Arc::new(ListedGates::default());
+    let holds = memory_holds();
+    holds.hold(held(
+        "help",
+        AcquisitionOrigin::Heart,
+        WaitingFor::NotYetProven,
+        &["anna"],
+    ));
+    let rig = rig(gates.clone(), None, holds);
+    let mut settings = octo_core::settings::AppSettings::default();
+    settings.soulseek.acoust_id_api_key = "off".into();
+    let settings = Arc::new(octo_core::settings::SettingsStore::for_tests(settings));
+    let acoust_id = AcoustIdClient::with_built_in_key(
+        Arc::new(AcoustIdRateLimitHandler::new(
+            Arc::new(AcoustIdRateLimiter::new()),
+        )),
+        settings.clone(),
+        Some("octo-key"),
+    );
+    crate::app::rerun_holds_when_acoust_id_turns(&acoust_id, &rig.coordinator);
+    assert!(!acoust_id.is_on());
+
+    let mut on = (*settings.current()).clone();
+    on.soulseek.acoust_id_api_key = String::new();
+    settings.set(on);
+    until(|| !gates.built.lock().is_empty()).await;
+    let built: Vec<String> = gates.built.lock().iter().map(|(user, _)| user.clone()).collect();
+    assert_eq!(built, ["anna"]);
+}
+
 /// A held song streamed again brings its holder's new heard source to the hold, which runs again
 /// with it. Another person's play only checks the hold again with what its holder heard: their
 /// own heard source is never taken into it.
@@ -1903,6 +1947,8 @@ async fn a_held_song_streamed_again_runs_its_hold_with_what_was_heard_now() {
             itag: None,
         },
         sample_id: None,
+        seconds: None,
+        server_made: false,
     };
     rig.coordinator.heard_again("help", "anna", &played);
     until(|| !gates.built.lock().is_empty()).await;
@@ -3119,6 +3165,8 @@ async fn a_running_heart_holds_its_heard_copy_until_its_chain_ends() {
                 itag: None,
             },
             sample_id: None,
+            seconds: None,
+            server_made: false,
         },
         None,
     );
@@ -3191,6 +3239,8 @@ fn heard_help() -> HeardRecord {
             itag: None,
         },
         sample_id: None,
+        seconds: None,
+        server_made: false,
     }
 }
 
@@ -4186,4 +4236,397 @@ async fn a_hold_of_two_people_runs_one_request_per_person() {
         ]
     );
     stop.cancel();
+}
+
+#[path = "heart_acquisition_shim_waits_tests.rs"]
+mod shim_waits_tests;
+
+#[path = "heart_acquisition_take_back_tests.rs"]
+mod take_back_tests;
+
+/// Gates that panic for one person and are ready for everyone else.
+struct PanicsFor(&'static str);
+
+#[async_trait]
+impl HeartGates for PanicsFor {
+    async fn build(&self, _: &str, _: &str, holder: &Holder, origin: AcquisitionOrigin) -> GateStart {
+        if holder.user == self.0 {
+            panic!("a gate a test asked to panic");
+        }
+        GateStart::Ready(gate(holder, origin))
+    }
+}
+
+/// A hold of two people runs one chain each; Brandon's panics. Anna's chain still runs to its end:
+/// her request lands and she leaves the hold.
+#[tokio::test]
+async fn a_holders_chain_that_panics_never_cuts_short_another_holders_chain_of_the_hold() {
+    let holds = memory_holds();
+    let key = holds
+        .hold(held(
+            "help",
+            AcquisitionOrigin::Heart,
+            WaitingFor::NotYetProven,
+            &["brandon", "anna"],
+        ))
+        .key();
+    let rig = rig(Arc::new(PanicsFor("brandon")), None, holds);
+    let record = rig.holds.get(&key).expect("held");
+    rig.coordinator.hold_row_for(&record);
+    let (landed, stop) = land_everything(&rig.queue);
+
+    rig.coordinator.resume_held(&key);
+    until(|| !rig.coordinator.resuming.lock().contains(&key)).await;
+
+    let left = rig
+        .holds
+        .get(&key)
+        .map(|record| users(&record))
+        .unwrap_or_default();
+    assert!(
+        !left.contains(&"anna".to_string()),
+        "her chain ran to its end: {left:?}"
+    );
+    assert!(
+        landed
+            .lock()
+            .iter()
+            .any(|request| request.requested_by() == ["anna"]),
+        "her request was made and landed"
+    );
+    stop.cancel();
+}
+
+/// Alice's and Bob's hearts of a song are on a Lidarr follow whose download never moves; Cara's heart
+/// is on the follow too, but the row is not hers. The row offers Remove to Alice only: Bob's heart
+/// is not on the follow, and Cara does not own the row. Alice hearted it in another app, whose star
+/// waits on the song, and that makes no difference: Remove takes her heart off the follow.
+#[tokio::test]
+async fn a_song_lidarrs_stalled_follow_brings_offers_remove_to_its_person() {
+    use crate::services::common::star_on_arrival::StarOnArrival;
+    use octo_subsonic::subsonic_credential::SubsonicCredential;
+    let tracker = Arc::new(AcquisitionTracker::new(None, Clock::system()));
+    let stars = StarOnArrival::new(
+        tracker.clone(),
+        None,
+        Arc::new(SettingsStore::for_tests(AppSettings::default())),
+        Clock::system(),
+    );
+    let lidarr = Arc::new(FakeLidarr::default());
+    let coordinator = HeartAcquisitionCoordinator::new(
+        youtube_only(),
+        Arc::new(TrackAcquisitionQueue::new()),
+        Arc::new(FakeDownloads::default()),
+        lidarr.clone(),
+        HeartCoordinatorExtras {
+            tracker: Some(tracker.clone()),
+            holds: Some(memory_holds()),
+            gates: Some(Arc::new(ListedGates::default())),
+            stars: Some(stars.clone()),
+            ..Default::default()
+        },
+    );
+    for person in ["alice", "bob"] {
+        tracker.begin(
+            "soulseek",
+            "teardrop",
+            Some("teardrop"),
+            Some(person),
+            Some("Massive Attack"),
+            Some("Teardrop"),
+            None,
+        );
+    }
+    tracker.transfer("soulseek", "teardrop", None, None, None, Some("Lidarr"));
+    lidarr.follows.lock().insert("soulseek:teardrop".into());
+    for person in ["alice", "cara"] {
+        lidarr
+            .follows_people
+            .lock()
+            .insert(format!("soulseek:teardrop:{person}"));
+    }
+
+    let remove_of = |person: &str| coordinator.removable_by("soulseek:teardrop", person);
+    assert_eq!(remove_of("alice"), Some(RemoveKind::Song));
+    assert_eq!(remove_of("bob"), None, "his heart is not on the follow");
+    assert_eq!(remove_of("cara"), None, "the row is not hers");
+    assert_eq!(coordinator.removers("soulseek:teardrop"), ["alice"]);
+
+    let pairs: Vec<(String, String)> = vec![
+        ("u".into(), "alice".into()),
+        ("t".into(), "token-alice".into()),
+        ("s".into(), "salt-alice".into()),
+        ("c".into(), "Symfonium".into()),
+    ];
+    let credential = SubsonicCredential::from(pairs.iter().map(|(k, v)| (k, v))).expect("a sign-in");
+    stars.hold_song("soulseek", "teardrop", &credential, Some("alice"));
+    assert_eq!(
+        remove_of("alice"),
+        Some(RemoveKind::Song),
+        "a star of another app on the song does not take Remove away"
+    );
+}
+
+fn lidarr_only() -> Arc<SettingsStore> {
+    Arc::new(SettingsStore::for_tests(AppSettings {
+        subsonic: SubsonicSettings {
+            heart_download_sources: vec![HeartDownloadStep {
+                source: HeartDownloadSource::Lidarr,
+                song_enabled: Some(true),
+                album_enabled: Some(true),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    }))
+}
+
+/// Brandon's held album resumes; Lidarr, its last source, times out while its follow goes on.
+/// The chain is over but his heart stays saved; when the follow ends, it goes.
+#[tokio::test]
+async fn an_album_heart_lidarr_still_follows_is_saved_until_the_follow_ends() {
+    use crate::services::common::album_heart_store::AlbumHeartStore;
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("album-hearts.json");
+    let saved = |path: &std::path::Path| AlbumHeartStore::new(Some(path.to_path_buf())).records().len();
+    let holds = memory_holds();
+    let lidarr = Arc::new(FakeLidarr::default());
+    lidarr.follows.lock().insert("soulseek:help-album".into());
+    let coordinator = HeartAcquisitionCoordinator::new(
+        lidarr_only(),
+        Arc::new(TrackAcquisitionQueue::new()),
+        Arc::new(FakeDownloads::default()),
+        lidarr.clone(),
+        HeartCoordinatorExtras {
+            tracker: Some(Arc::new(AcquisitionTracker::new(None, Clock::system()))),
+            holds: Some(holds.clone()),
+            ..Default::default()
+        },
+    );
+    coordinator.use_album_hearts(Arc::new(AlbumHeartStore::new(Some(path.clone()))));
+    let key = holds
+        .hold(HeldAcquisition {
+            kind: HeldKind::Album,
+            provider: "soulseek".into(),
+            external_id: "help-album".into(),
+            requested_by: Some("brandon".into()),
+            held_since_utc: Utc::now(),
+            origin: Some(AcquisitionOrigin::AlbumHeart),
+            waiting_for: Some(WaitingFor::MusicBrainz),
+            holders: vec![holder("brandon")],
+            line: Some("Waiting for MusicBrainz".into()),
+            ..Default::default()
+        })
+        .key();
+
+    coordinator.resume_held(&key);
+    until(|| !coordinator.resuming.lock().contains(&key)).await;
+    assert_eq!(lidarr.album_calls_for("soulseek", "help-album", true), 1);
+    assert_eq!(saved(&path), 1, "Lidarr's follow may still bring the album");
+
+    lidarr.follows.lock().clear();
+    coordinator.lidarr_follow_ended("soulseek", "help-album");
+    assert_eq!(saved(&path), 0);
+}
+
+/// Brandon's held album resumes and Lidarr, its last source, still follows it when the chain ends:
+/// none of the album's songs fails, since Lidarr may still bring them.
+#[tokio::test]
+async fn an_album_chain_that_ends_in_lidarrs_follow_fails_none_of_its_songs() {
+    use crate::services::common::album_heart_store::AlbumHeartStore;
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("album-hearts.json");
+    let holds = memory_holds();
+    let lidarr = Arc::new(FakeLidarr::default());
+    lidarr.follows.lock().insert("soulseek:help-album".into());
+    let tracker = Arc::new(AcquisitionTracker::new(None, Clock::system()));
+    tracker.begin_album("soulseek", "help-album", Some("brandon"));
+    tracker.announce(
+        "soulseek",
+        Some("help-album"),
+        None,
+        &[(
+            "help-song".to_string(),
+            Some("The Beatles".to_string()),
+            Some("Help!".to_string()),
+            Some("Help!".to_string()),
+        )],
+    );
+    let coordinator = HeartAcquisitionCoordinator::new(
+        lidarr_only(),
+        Arc::new(TrackAcquisitionQueue::new()),
+        Arc::new(FakeDownloads::default()),
+        lidarr.clone(),
+        HeartCoordinatorExtras {
+            tracker: Some(tracker.clone()),
+            holds: Some(holds.clone()),
+            ..Default::default()
+        },
+    );
+    coordinator.use_album_hearts(Arc::new(AlbumHeartStore::new(Some(path.clone()))));
+    let key = holds
+        .hold(HeldAcquisition {
+            kind: HeldKind::Album,
+            provider: "soulseek".into(),
+            external_id: "help-album".into(),
+            requested_by: Some("brandon".into()),
+            held_since_utc: Utc::now(),
+            origin: Some(AcquisitionOrigin::AlbumHeart),
+            waiting_for: Some(WaitingFor::MusicBrainz),
+            holders: vec![holder("brandon")],
+            line: Some("Waiting for MusicBrainz".into()),
+            ..Default::default()
+        })
+        .key();
+
+    coordinator.resume_held(&key);
+    until(|| !coordinator.resuming.lock().contains(&key)).await;
+
+    assert_ne!(
+        tracker.state_of("soulseek", "help-song"),
+        Some(AcquisitionState::Failed),
+        "{:?}",
+        tracker.detail("soulseek:help-song", None)
+    );
+    assert_eq!(tracker.open_wants("soulseek", "help-song"), ["brandon"]);
+}
+
+/// Lidarr's follow holds Alice's want of a song: her song chain ending without it never fails her
+/// row, and once the follow lets go the want ends as any other that nothing fetches for.
+#[tokio::test]
+async fn a_song_chain_that_ends_never_fails_a_want_lidarrs_follow_holds() {
+    let rig = rig(Arc::new(ListedGates::default()), None, memory_holds());
+    rig.tracker.begin(
+        "soulseek",
+        "teardrop",
+        Some("teardrop"),
+        Some("alice"),
+        Some("Massive Attack"),
+        Some("Teardrop"),
+        None,
+    );
+    rig.lidarr.holds.lock().insert("soulseek:teardrop:alice".into());
+    let people = ["alice".to_string()];
+
+    rig.coordinator
+        .fail_song_wants("soulseek", "teardrop", &people, "No source had it.");
+
+    assert_eq!(
+        rig.tracker.state_of("soulseek", "teardrop"),
+        Some(AcquisitionState::Queued)
+    );
+    assert_eq!(rig.tracker.open_wants("soulseek", "teardrop"), ["alice"]);
+
+    rig.lidarr.holds.lock().clear();
+    rig.coordinator
+        .fail_song_wants("soulseek", "teardrop", &people, "No source had it.");
+
+    assert_eq!(
+        rig.tracker.state_of("soulseek", "teardrop"),
+        Some(AcquisitionState::Failed)
+    );
+}
+
+/// Lidarr is not the last source of Alice's heart and its follow holds her want: when the chain
+/// ends, her row says Lidarr has not brought the song yet, whichever line the chain ended with.
+#[tokio::test]
+async fn a_song_chain_that_ends_with_lidarrs_follow_holding_the_want_says_lidarr_has_not_brought_it() {
+    let rig = rig(Arc::new(ListedGates::default()), None, memory_holds());
+    rig.tracker.begin(
+        "soulseek",
+        "teardrop",
+        Some("teardrop"),
+        Some("alice"),
+        Some("Massive Attack"),
+        Some("Teardrop"),
+        None,
+    );
+    rig.lidarr.holds.lock().insert("soulseek:teardrop:alice".into());
+    assert_ne!(
+        rig.tracker
+            .detail("soulseek:teardrop", None)
+            .and_then(|row| row.note)
+            .as_deref(),
+        Some(NOT_BROUGHT_YET)
+    );
+
+    rig.coordinator.fail_song_wants(
+        "soulseek",
+        "teardrop",
+        &["alice".to_string()],
+        "No source had it.",
+    );
+
+    assert_eq!(
+        rig.tracker
+            .detail("soulseek:teardrop", None)
+            .and_then(|row| row.note)
+            .as_deref(),
+        Some(NOT_BROUGHT_YET)
+    );
+}
+
+/// The same for a hearted album's songs, when the album's chain has run every source.
+#[tokio::test]
+async fn an_album_chain_that_ends_with_lidarrs_follow_holding_a_song_says_lidarr_has_not_brought_it() {
+    let rig = rig(Arc::new(ListedGates::default()), None, memory_holds());
+    rig.tracker.begin_album("soulseek", "alb", Some("alice"));
+    rig.tracker.announce(
+        "soulseek",
+        Some("alb"),
+        None,
+        &[(
+            "t1".to_string(),
+            Some("Massive Attack".to_string()),
+            Some("Teardrop".to_string()),
+            Some("Mezzanine".to_string()),
+        )],
+    );
+    rig.lidarr.holds.lock().insert("soulseek:t1:alice".into());
+
+    rig.coordinator
+        .fail_album_songs("soulseek", "alb", "No source had it.");
+
+    assert_eq!(
+        rig.tracker
+            .detail("soulseek:t1", None)
+            .and_then(|row| row.note)
+            .as_deref(),
+        Some(NOT_BROUGHT_YET)
+    );
+}
+
+/// The same for an album's songs: the chain that ran every source ends the wants nothing fetches
+/// for, and a want Lidarr's follow holds is fetched for.
+#[tokio::test]
+async fn an_album_chain_that_ends_never_fails_a_song_lidarrs_follow_holds() {
+    let rig = rig(Arc::new(ListedGates::default()), None, memory_holds());
+    rig.tracker.begin_album("soulseek", "alb", Some("alice"));
+    rig.tracker.announce(
+        "soulseek",
+        Some("alb"),
+        None,
+        &[(
+            "t1".to_string(),
+            Some("Massive Attack".to_string()),
+            Some("Teardrop".to_string()),
+            Some("Mezzanine".to_string()),
+        )],
+    );
+    rig.lidarr.holds.lock().insert("soulseek:t1:alice".into());
+
+    rig.coordinator
+        .fail_album_songs("soulseek", "alb", "No source had it.");
+
+    assert_eq!(rig.tracker.open_wants("soulseek", "t1"), ["alice"]);
+
+    rig.lidarr.holds.lock().clear();
+    rig.coordinator
+        .fail_album_songs("soulseek", "alb", "No source had it.");
+
+    assert_eq!(
+        rig.tracker.state_of("soulseek", "t1"),
+        Some(AcquisitionState::Failed)
+    );
 }

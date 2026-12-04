@@ -15,14 +15,18 @@ use octo_core::json::element::{
 use octo_core::last_fm::{SimilarArtist, SimilarTrack, TrackInfo};
 use octo_core::metadata::accept_language_header;
 use octo_core::settings::{LastFmSettings, SettingsStore};
+use octo_core::soulseek::CatalogSource;
 use parking_lot::Mutex;
 use regex::Regex;
 use reqwest::header::{ACCEPT_LANGUAGE, HeaderMap, HeaderValue};
 use serde_json::Value;
 use std::sync::LazyLock;
+use std::time::Duration;
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+use super::last_fm_key::{self, KeyVerdict, LastFmKey};
 use super::lookup_trouble;
 use super::net_parse::{parse_double, parse_long};
 use crate::services::framework::HttpAnswer;
@@ -203,7 +207,13 @@ pub struct LastFmService {
     cache: Mutex<HashMap<String, CachedSimilar>>,
     radio_cache: Mutex<HashMap<String, (DateTime<Utc>, RadioValue)>>,
     provider_gate: Semaphore,
+    /// Whether Last.fm takes the key set now, method by method (a key on an account without
+    /// Last.fm Pro is refused from 2026-12-01). Shared with the cover-art lookup and the status.
+    key: Arc<LastFmKey>,
 }
+
+/// The largest number of `track.getSimilar` answers kept at once.
+const SIMILAR_CACHE_MOST: usize = 4_000;
 
 impl LastFmService {
     pub const BASE_URL: &'static str = "https://ws.audioscrobbler.com/2.0/";
@@ -223,6 +233,12 @@ impl LastFmService {
 
     /// A client that asks another host: a test's mock server.
     pub fn with_base_url(settings: Arc<SettingsStore>, base_url: &str) -> Self {
+        let key = Arc::new(LastFmKey::new(Arc::clone(&settings)));
+        Self::with_key(settings, base_url, key)
+    }
+
+    /// A client sharing `key`'s record of what Last.fm takes with the other Last.fm readers.
+    pub fn with_key(settings: Arc<SettingsStore>, base_url: &str, key: Arc<LastFmKey>) -> Self {
         // The metadata settings' Accept-Language is applied once, at construction, deliberately.
         let mut headers = HeaderMap::new();
         if let Some(language) = accept_language_header::header_value(&settings.current().metadata)
@@ -242,6 +258,96 @@ impl LastFmService {
             cache: Mutex::new(HashMap::new()),
             radio_cache: Mutex::new(HashMap::new()),
             provider_gate: Semaphore::new(4),
+            key,
+        }
+    }
+
+    /// What Last.fm takes, method by method.
+    pub fn key(&self) -> &Arc<LastFmKey> {
+        &self.key
+    }
+
+    /// Last.fm may be asked `method` now: a key is set and Last.fm has not refused it for that.
+    pub fn key_usable_for(&self, method: &str) -> bool {
+        self.key.usable(method)
+    }
+
+    /// Whether to ask `method`. A key Last.fm refuses is asked nothing, and marks the station
+    /// build that wanted the answer (see [`lookup_trouble`]), so that station keeps its songs
+    /// rather than being rebuilt without Last.fm.
+    fn may_ask(&self, method: &str) -> bool {
+        if self.key.usable(method) {
+            return true;
+        }
+        if self.key.is_set() {
+            lookup_trouble::note_core();
+        }
+        false
+    }
+
+    /// Asks Last.fm, with a known item, each method it refused longer ago than the recheck
+    /// interval, so a key that works again (Pro bought, a typo fixed) is used again. Runs until
+    /// `stopping`; outside every station build.
+    pub async fn run_key_probe(self: Arc<Self>, stopping: CancellationToken) -> anyhow::Result<()> {
+        loop {
+            let (due, next) = self.key.due();
+            if due.is_empty() {
+                // Woken by a new mark; otherwise looks again within a minute (a key changed in
+                // the settings is seen there).
+                let wait = next.map_or(Duration::from_secs(60), |next| {
+                    next.saturating_duration_since(tokio::time::Instant::now())
+                        .min(Duration::from_secs(60))
+                });
+                tokio::select! {
+                    () = stopping.cancelled() => return Ok(()),
+                    () = self.key.changed() => {}
+                    () = tokio::time::sleep(wait) => {}
+                }
+                continue;
+            }
+            for marked in due {
+                tokio::select! {
+                    () = stopping.cancelled() => return Ok(()),
+                    () = self.probe(&marked) => {}
+                }
+            }
+        }
+    }
+
+    /// One probe request for `marked` (a method, or the whole key), noted under that mark.
+    async fn probe(&self, marked: &str) {
+        let key = self.key.current();
+        if key.is_empty() {
+            return;
+        }
+        let (method, parameters) = last_fm_key::probe_parameters(marked);
+        let mut url = format!("{}?method={method}", self.base_url);
+        for (name, value) in parameters {
+            url.push_str(&format!(
+                "&{}={}",
+                dotnet::escape_data_string(name),
+                dotnet::escape_data_string(value)
+            ));
+        }
+        url.push_str(&format!("&api_key={key}&format=json"));
+        let seq = self.key.begin();
+        let verdict = match self.http.get(&url).send().await {
+            Ok(reply) => match HttpAnswer::read(reply).await {
+                Ok(answer) => last_fm_key::classify(&answer),
+                Err(_) => KeyVerdict::NoAnswer,
+            },
+            Err(_) => KeyVerdict::NoAnswer,
+        };
+        if verdict == KeyVerdict::NoAnswer {
+            self.key.probe_unanswered();
+        } else {
+            self.key.probe_answered();
+        }
+        self.key.note(&key, marked, seq, verdict);
+        // A refusal of the whole key, met while asking one method, moves the whole key's mark: the
+        // method's own mark is stamped too, so it never falls due again at once.
+        if matches!(verdict, KeyVerdict::Refused(_)) {
+            self.key.restamp(&key, marked);
         }
     }
 
@@ -253,9 +359,19 @@ impl LastFmService {
         Utc::now() + TimeDelta::hours(i64::from(self.last_fm().effective_radio_cache_duration_hours()))
     }
 
-    /// One request. A request that got no answer marks the radio build's lookup that made it
-    /// (see [`lookup_trouble`]), when a key is set.
+    /// One request. A request that got no answer, or that Last.fm refused, marks the radio build's
+    /// lookup that made it (see [`lookup_trouble`]), when a key is set. A method Last.fm refuses
+    /// is not sent at all, whichever path asks it.
     async fn get(&self, url: &str) -> anyhow::Result<HttpAnswer> {
+        if let Some(method) = last_fm_key::method_of(url)
+            && !self.key.usable(&method)
+        {
+            if self.key.is_set() {
+                lookup_trouble::note_core();
+            }
+            anyhow::bail!("Last.fm refuses the API key for {method}");
+        }
+        let seq = self.key.begin();
         let answer: anyhow::Result<HttpAnswer> =
             async { Ok(HttpAnswer::read(self.http.get(url).send().await?).await?) }.await;
         let unanswered = match &answer {
@@ -264,6 +380,20 @@ impl LastFmService {
         };
         if unanswered && self.has_api_key() {
             lookup_trouble::note_core();
+        }
+        if let (Some(key), Some(method)) = (
+            last_fm_key::query_value(url, "api_key"),
+            last_fm_key::method_of(url),
+        ) {
+            let verdict = match &answer {
+                Ok(reply) => last_fm_key::classify(reply),
+                Err(_) => KeyVerdict::NoAnswer,
+            };
+            // A refusal met while asking: the station build that asked keeps its station.
+            if matches!(verdict, KeyVerdict::Refused(_)) {
+                lookup_trouble::note_core();
+            }
+            self.key.note(key, &method, seq, verdict);
         }
         answer
     }
@@ -288,8 +418,8 @@ impl LastFmService {
     /// itself from a guess. A seed Last.fm has never heard of, a YouTube upload filed under its
     /// uploader for one, gets similar artists to that uploader's name, which can be anyone (#78).
     pub async fn find_similar_tracks(&self, artist: &str, title: &str, limit: i32) -> SimilarAnswer {
-        // Last.fm answers nothing without a key, so nothing is asked, or kept.
-        if !self.has_api_key() {
+        // Last.fm answers nothing without a key it takes, so nothing is asked, or kept.
+        if !self.may_ask("track.getsimilar") {
             return SimilarAnswer {
                 tracks: Vec::new(),
                 source: SimilarSource::None,
@@ -335,7 +465,19 @@ impl LastFmService {
                 info!("Fetching similar tracks from Last.fm for {artist} - {title}");
                 let (tracks, source) = self.fetch_similar_for_spellings(artist, title, limit).await?;
                 info!("Found {} similar tracks from Last.fm", tracks.len());
-                self.cache.lock().insert(
+                let mut cache = self.cache.lock();
+                let now = Utc::now();
+                cache.retain(|_, kept| kept.expiry > now);
+                if cache.len() >= SIMILAR_CACHE_MOST {
+                    let soonest = cache
+                        .iter()
+                        .min_by_key(|(_, kept)| kept.expiry)
+                        .map(|(key, _)| key.clone());
+                    if let Some(soonest) = soonest {
+                        cache.remove(&soonest);
+                    }
+                }
+                cache.insert(
                     cache_key,
                     CachedSimilar {
                         expiry: self.cache_expiry(),
@@ -522,7 +664,7 @@ impl LastFmService {
     /// Top songs of the artists Last.fm counts as like one artist: a radio for an artist. An
     /// answer is kept as long as the radio cache keeps answers; a failed one is not kept.
     pub async fn get_similar_artist_tracks(&self, artist: &str, limit: i32) -> Vec<SimilarTrack> {
-        if !self.has_api_key() {
+        if !self.may_ask("artist.getsimilar") {
             return Vec::new();
         }
         let name = SongIdentity::known_name(artist).unwrap_or_else(|| artist.to_string());
@@ -649,20 +791,12 @@ impl LastFmService {
         !self.settings.current().last_fm.api_key.is_empty()
     }
 
-    /// Radio specifically is available. EnableRadio is a switch for the radio feature, so
-    /// it belongs here and not on [`has_api_key`](Self::has_api_key): the two used to be one
-    /// property, which meant turning radio off also silently emptied the search bar of
-    /// discovery results, a setting doing something its name does not say.
-    pub fn is_radio_enabled(&self) -> bool {
-        self.has_api_key() && self.settings.current().last_fm.enable_radio
-    }
-
     /// Free-form track search. Used by Search3 hijack so the search bar
     /// returns Last.fm-driven discovery results instead of just local hits.
     /// Last.fm's track.search is a fuzzy match: "drake" returns Drake tracks,
     /// "drake hotline" returns "Hotline Bling" first, etc.
     pub async fn search_tracks(&self, query: &str, limit: i32) -> Vec<SimilarTrack> {
-        if dotnet::is_blank(query) || !self.has_api_key() {
+        if dotnet::is_blank(query) || !self.may_ask("track.search") {
             return Vec::new();
         }
         let url = format!(
@@ -703,8 +837,8 @@ impl LastFmService {
     }
 
     async fn artist_top_tracks(&self, artist: &str, limit: i32, gated: bool) -> Vec<SimilarTrack> {
-        // Without a key Last.fm answers nothing, so nothing is asked, or kept.
-        if dotnet::is_blank(artist) || !self.has_api_key() {
+        // Without a key Last.fm takes, Last.fm answers nothing, so nothing is asked, or kept.
+        if dotnet::is_blank(artist) || !self.may_ask("artist.gettoptracks") {
             return Vec::new();
         }
         let url = format!(
@@ -845,8 +979,10 @@ impl LastFmService {
                 return Ok(Some(Vec::new()));
             };
             take_valid(values, limit, |item| {
+                let seconds = duration_seconds(item)?;
                 let track = SimilarTrack::new(text_in(item, "artist", "name")?, text(item, "name")?, 1.0)
-                    .with_duration(duration_seconds(item)?);
+                    .with_duration(seconds)
+                    .with_catalog(seconds, CatalogSource::LastFm);
                 Ok((!track.artist.is_empty() && !track.title.is_empty()).then_some(track))
             })
             .map(Some)
@@ -935,7 +1071,8 @@ impl LastFmService {
     }
 
     async fn get_document(&self, method: &str, parameters: &[(&str, &str)]) -> Option<Value> {
-        if !self.has_api_key() {
+        let lower = method.to_ascii_lowercase();
+        if !self.may_ask(&lower) {
             return None;
         }
         let _permit = self
@@ -943,6 +1080,10 @@ impl LastFmService {
             .acquire()
             .await
             .expect("the gate is never closed");
+        // Asked again after the wait: a refusal may have come in meanwhile.
+        if !self.may_ask(&lower) {
+            return None;
+        }
         let api_key = self.last_fm().api_key;
         // The caller's parameters, then method, api_key and format, each replacing a parameter
         // of the same name in place.
@@ -1128,7 +1269,11 @@ fn read_similar_tracks(doc: &Value) -> ElementResult<Vec<SimilarTrack>> {
         }
 
         if !track_name.is_empty() && !artist_name.is_empty() {
-            tracks.push(SimilarTrack::new(artist_name, track_name, r#match).with_duration(duration_sec));
+            tracks.push(
+                SimilarTrack::new(artist_name, track_name, r#match)
+                    .with_duration(duration_sec)
+                    .with_catalog(duration_sec, CatalogSource::LastFm),
+            );
         }
     }
     Ok(tracks)

@@ -3,13 +3,12 @@
 
 use std::collections::HashSet;
 
-use chrono::Utc;
 use octo_core::fingerprint::acoust_id_client::{AcoustIdAnswer, AcoustIdOutcome};
 use octo_core::fingerprint::heard_master::HeardMasterVerdict;
 use octo_core::fingerprint::heart_gate::{
-    AcquisitionOrigin, AlbumContext, ClipReading, FileFacts, FileLabels, FileNames, HeardAnswerReading,
-    HeardMaster, HeardReading, HeardRecord, HeardRecording, Judgement, MusicBrainzFact, Need, StandIn,
-    TagClaim, became, heard_codes, is_heard_audio, read_heard_answer, read_stand_in,
+    AcquisitionOrigin, AlbumContext, ClipReading, ExpectedSeconds, FileFacts, FileLabels, FileNames,
+    HeardAnswerReading, HeardMaster, HeardReading, HeardRecord, HeardRecording, Judgement, MusicBrainzFact,
+    Need, TagClaim, became, heard_codes, is_heard_audio, read_heard_answer,
 };
 use octo_core::fingerprint::heart_release::{GroupFacts, HeardIdentity, HeartSong, listened_release};
 use octo_core::fingerprint::verification::{
@@ -17,6 +16,7 @@ use octo_core::fingerprint::verification::{
 };
 use octo_core::fingerprint::{InconclusiveReason, VerificationResult, VerificationVerdict};
 use octo_core::models::domain::explicit_status;
+use octo_core::soulseek::ProvenIds;
 use octo_core::soulseek::SoulseekRouting;
 use octo_media::audio::FingerprintOutcome;
 use octo_media::tags::tag_writer_extras;
@@ -24,18 +24,39 @@ use tracing::{debug, info};
 
 use super::*;
 use crate::services::common::album_gates::{self, AlbumGate, AlbumGateTrack, TrackCheck, TrackFiling};
+use crate::services::common::expected_length::{
+    ExpectedContext, ExpectedOutcome, after_r, as_i32, asks_bulk_first, isrc_of, pre_r_expected,
+    settle_gates, waits_for_catalog,
+};
 use crate::services::common::heart_acquisition_coordinator::{
-    GateStart, HEARD_GONE, HeartGates, waiting_line,
+    GateStart, HeartGates, HolderGate, IMITATION_WAITS, NO_VIDEO_YET, track_base_key, waiting_line,
 };
 use crate::services::common::{HeldAcquisition, Holder};
+use crate::services::fingerprint::catalog_clip::{ClipAsk, ClipLengths, ClipRead, holder_whole};
+use crate::services::fingerprint::checked_videos::{CheckedAnswer, NoteKey};
+use crate::services::fingerprint::heard_length::{HeardLengthContext, heard_seconds};
 use crate::services::fingerprint::heard_master_check::{HeardAudio, RoundGuard};
+use crate::services::fingerprint::imitation_play::{
+    IMITATION_VIDEOS, Imitated, Imitation, LaneWait, add_try, imitate,
+};
 use crate::services::fingerprint::music_brainz_client::{
     HeartBusy, HeartQuestions, Lane, code_question, heart_song, recording_question,
 };
 use crate::services::prefetch::heard_samples::{FpcalcClass, Printer, TopUp, WholePrint, sample_id_of};
+use crate::services::soulseek::other_takes::Takes as TrackTakes;
+use crate::services::soulseek::{PickState, SharedRouting};
 
 /// The downloads line of a heart whose heard lookup has not answered yet.
 pub const HEARD_LOOKUP_BUSY: &str = "Waiting for AcoustID to check what played";
+/// [`HEARD_LOOKUP_BUSY`] for the song's YouTube audio Octo streamed itself.
+pub const HEARD_LOOKUP_BUSY_BY_OCTO: &str = "Waiting for AcoustID to check the song's YouTube audio";
+/// [`COULD_NOT_TELL`] for the song's YouTube audio Octo streamed itself.
+pub const COULD_NOT_TELL_BY_OCTO: &str =
+    "Octo could not tell from its sound whether the song's YouTube audio is this song";
+/// [`SOUND_NOT_READ`] for the song's YouTube audio Octo streamed itself.
+pub const SOUND_NOT_READ_BY_OCTO: &str = "Octo could not read the sound to check it; it tries again later";
+/// Why the song's YouTube audio Octo streamed itself is refused for a heart of the song.
+pub const ANOTHER_SONG_OR_TAKE_BY_OCTO: &str = "The song's YouTube audio is another song or another take";
 /// The downloads line of a heart whose stream stood in with another song.
 pub const ANOTHER_SONG_PLAYED: &str =
     "Octo played another song for this one. Play it once more so Octo can keep the version you hear";
@@ -49,6 +70,16 @@ pub const SOUND_NOT_READ: &str = "Octo could not read the sound to check it; it 
 /// The downloads line of a heart that AcoustID, switched on, could not settle, and the catalog's
 /// clip could not either: what played is not known, and the person may keep it anyway.
 pub const COULD_NOT_TELL: &str = "Octo could not tell what played from its sound";
+/// [`COULD_NOT_TELL`] while a replay of what every holder heard would check it the same way.
+pub const COULD_NOT_TELL_FINAL: &str =
+    "Octo could not tell what played from its sound; a replay won't change that";
+/// [`ANOTHER_SONG_OR_TAKE`] while a replay of what every holder heard would check it the same way.
+pub const ANOTHER_SONG_OR_TAKE_FINAL: &str =
+    "Octo played another song or another take for this one; a replay won't change that";
+/// [`NEVER_PLAYED`] once Octo's own imitation of a play could not prove the version for any of the
+/// people waiting: one play of theirs brings Keep anyway.
+pub const NEVER_PLAYED_OCTO_FINAL: &str =
+    "Octo couldn't prove it; play it once so Octo can keep the version you hear";
 
 /// The most facts one file's judgement asks for before it settles: a bound, never reached by a
 /// gate that asks each fact once.
@@ -62,6 +93,30 @@ enum HeardLookup {
     ShimBusy,
     /// The heard audio is gone and no whole print of it is kept.
     Gone,
+}
+
+/// What one gate's build asks of the catalog's clip, and every clip check it read, in order.
+pub(crate) struct GateClip {
+    ask: ClipAsk,
+    reads: Vec<GateClipRead>,
+}
+
+impl GateClip {
+    fn new(ask: ClipAsk) -> Self {
+        GateClip {
+            ask,
+            reads: Vec::new(),
+        }
+    }
+}
+
+/// One clip check a gate's build read, of Octo's own record of the song (`made`) or of what a
+/// person played, with AcoustID's answer for that record's print.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateClipRead {
+    pub made: bool,
+    pub read: ClipRead,
+    pub answer: Option<CheckedAnswer>,
 }
 
 /// One file's sound as read once: its prints, its length and AcoustID's answer for it.
@@ -138,11 +193,11 @@ impl DownloadVerificationService {
     /// the heard answer alone, else their overlap), then what the heard audio's own AcoustID answer
     /// says of it (R stays, R becomes the recording that played, nothing proves which recording
     /// played, or another song played, whose video is refused for the song), the catalog's clip in
-    /// its place with AcoustID off or unable to read the sample, and for a heart never played the
-    /// pinned video as a stand-in that may only narrow R. Imports, family requests, replacements
-    /// and Find songs picks have no heard audio: their gate carries R alone. A busy answer, an
-    /// unsettled clip check, or nothing left to try holds before any source runs; a family request
-    /// never holds, and goes on with what is known.
+    /// its place with AcoustID off or unable to read the sample. A heart nobody played imitates a
+    /// play first ([`Self::build_heart_gate_for`]). Imports, family requests, replacements and Find
+    /// songs picks have no heard audio: their gate carries R alone. A busy answer, an unsettled
+    /// clip check, or nothing that could prove a copy until a play holds before any source runs;
+    /// a family request never holds, and goes on with what is known.
     pub async fn build_heart_gate(
         &self,
         provider: &str,
@@ -152,12 +207,14 @@ impl DownloadVerificationService {
         heard: Option<HeardRecord>,
         prints: &mut ClipPrints,
     ) -> GateBuild {
-        self.build_heart_gate_with(provider, external_id, user, origin, heard, prints, None)
+        self.build_heart_gate_with(provider, external_id, user, origin, heard, prints, None, None)
             .await
     }
 
     /// [`Self::build_heart_gate`] with R already known (an album track's own recording), so no
-    /// album context is read for it; what was heard is read against that R.
+    /// album context is read for it; what was heard is read against that R. `known_seconds`: the
+    /// length the caller knows the track by (an album track's catalog length, a replacement's
+    /// stated one), the gate's expectation when it is positive.
     #[allow(clippy::too_many_arguments)] // the gate's facts, its prints and the R it is held to
     pub async fn build_heart_gate_with(
         &self,
@@ -168,43 +225,518 @@ impl DownloadVerificationService {
         heard: Option<HeardRecord>,
         prints: &mut ClipPrints,
         known_r: Option<HeardRecording>,
+        known_seconds: Option<i32>,
     ) -> GateBuild {
-        let _ = provider;
+        let known_seconds = known_seconds
+            .filter(|seconds| *seconds > 0)
+            .and_then(|seconds| u32::try_from(seconds).ok());
+        let holder = Holder {
+            user: user.trim().to_string(),
+            heard,
+            ..Default::default()
+        };
+        self.build_heart_gate_for(
+            provider,
+            external_id,
+            &holder,
+            origin,
+            prints,
+            known_r,
+            known_seconds,
+            None,
+            ClipAsk::default(),
+        )
+        .await
+        .0
+    }
+
+    /// One holder's gate, as [`Self::build_heart_gate_with`] builds it, with what its imitation of
+    /// a play left on the holder. A heart (origin `Heart`) whose holder has no record imitates a
+    /// play before R is built, where a real play's record is read: the video a play's start would
+    /// take, its whole stream, its record Octo's own ([`imitate`]). That record is read as a heard
+    /// one is, and kept only on a reading that proves it (R stays, R becomes a recording that
+    /// fits, or a person's chosen video becomes another recording, the clip's "this song");
+    /// another song refuses the video and the next one is imitated, a video proven another take
+    /// of the routing's own catalog track is marked for every routing of it and the next one is
+    /// imitated, and anything else drops it and the heart is judged by R alone. A record Octo
+    /// made that the holder still carries is read again
+    /// while the song plays its video. The videos tried (the holder's, and those of the person in
+    /// every hold of the song) count toward [`IMITATION_VIDEOS`]. A real play's record is read as
+    /// it always was, and clears what an imitation left. `lane_wait` is told when the imitation
+    /// waits for its turn. `known_seconds` is the length the caller knows the track by: the gate's
+    /// expectation, and what its R is asked with. `ask` is what the catalog's clip may ask; every
+    /// clip check the build read comes back with it, in order.
+    #[allow(clippy::too_many_arguments)] // the gate's facts, its prints, its R and the lane's word
+    pub async fn build_heart_gate_for(
+        &self,
+        provider: &str,
+        external_id: &str,
+        holder: &Holder,
+        origin: AcquisitionOrigin,
+        prints: &mut ClipPrints,
+        known_r: Option<HeardRecording>,
+        known_seconds: Option<u32>,
+        lane_wait: Option<&LaneWait>,
+        ask: ClipAsk,
+    ) -> (GateBuild, Imitated, Vec<GateClipRead>) {
+        let mut clip = GateClip::new(ask);
         let personal = matches!(
             origin,
             AcquisitionOrigin::Heart | AcquisitionOrigin::AlbumHeart | AcquisitionOrigin::Play
         );
-        let heard = heard.filter(|_| personal);
+        let heard = holder.heard.clone().filter(|_| personal);
         let mut gate = HeartGate {
-            user: user.trim().to_string(),
+            user: holder.user.trim().to_string(),
             origin,
             r: None,
             heard: heard.clone(),
             heard_seconds: None,
+            expected_seconds: ExpectedSeconds::NotComputed,
+            legacy_heard_seconds: None,
             reading: HeardReading::NotHeard,
-            stand_in: None,
         };
-        let Some(parts) = self.heart.get().cloned() else {
+        let Some(parts) = self.heart.get().cloned().map(Arc::new) else {
             gate.r = known_r;
-            return GateBuild::Ready(gate);
+            return (GateBuild::Ready(gate), Imitated::of(holder), Vec::new());
         };
-        let Some(routing) = parts
-            .registry
-            .resolve_song(external_id, personal)
-            .map(|shared| shared.snapshot())
-        else {
+        // A real play of the song wins over an imitation of one, whoever built the holder (a
+        // saved Lidarr gate's rebuild carries no record).
+        let heard =
+            if origin == AcquisitionOrigin::Heart && heard.as_ref().is_none_or(|record| record.server_made) {
+                parts
+                    .registry
+                    .heard_by(external_id, &holder.user)
+                    .filter(|record| !record.server_made)
+                    .or(heard)
+            } else {
+                heard
+            };
+        gate.heard = heard.clone();
+        let Some(shared) = parts.registry.resolve_song(external_id, personal) else {
             gate.r = known_r;
-            return GateBuild::Ready(gate);
+            return (GateBuild::Ready(gate), Imitated::of(holder), Vec::new());
         };
-        let song = heart_song(&routing);
-        gate.heard_seconds = routing.duration.filter(|seconds| *seconds > 0);
+        let routing = shared.snapshot();
+        // The expectation before R: the heart's catalog search is asked with it. A length the
+        // caller knows the track by stands; else the chain, where a catalog that could not
+        // answer holds a gate whose person would hold for Deezer, and a resume runs it again.
+        let pre_r = match known_seconds {
+            Some(seconds) => ExpectedOutcome::Value(seconds),
+            None => {
+                let lengths = self.length_catalog();
+                pre_r_expected(&ExpectedContext {
+                    routing: &routing,
+                    isrc: isrc_of(None, &routing),
+                    heard_catalog: None,
+                    catalog: lengths.as_deref(),
+                    gated: waits_for_catalog(origin),
+                    bulk_first: asks_bulk_first(origin),
+                })
+                .await
+            }
+        };
+        if pre_r == ExpectedOutcome::Wait {
+            let held = hold(gate, WaitingFor::Deezer, waiting_line(WaitingFor::Deezer), None);
+            return (held, Imitated::of(holder), Vec::new());
+        }
+        let song = heart_song(&routing, pre_r.seconds());
         let min = self.min_score();
+        let imitates =
+            origin == AcquisitionOrigin::Heart && heard.as_ref().is_none_or(|record| record.server_made);
+        if !imitates {
+            // A real play's record clears what an imitation of a play left.
+            let imitated = if origin == AcquisitionOrigin::Heart {
+                Imitated::default()
+            } else {
+                Imitated::of(holder)
+            };
+            let built = self
+                .read_gate(
+                    &parts,
+                    external_id,
+                    &holder.user,
+                    origin,
+                    gate,
+                    heard,
+                    &routing,
+                    &song,
+                    prints,
+                    known_r,
+                    known_seconds,
+                    pre_r,
+                    min,
+                    personal,
+                    &mut clip,
+                )
+                .await;
+            return (built, imitated, clip.reads);
+        }
+        gate.heard = None;
+        let (built, imitated) = self
+            .imitated_gate(
+                &parts,
+                provider,
+                external_id,
+                holder,
+                gate,
+                heard,
+                &shared,
+                &song,
+                prints,
+                known_r,
+                known_seconds,
+                pre_r,
+                min,
+                lane_wait,
+                &mut clip,
+            )
+            .await;
+        (built, imitated, clip.reads)
+    }
+
+    /// A heart nobody played: the record Octo's imitation of a play made (or the one the holder
+    /// still carries, while the song plays its video), read as a heard record is, until one is
+    /// kept, YouTube has nothing more for it, a tried video comes back, or [`IMITATION_VIDEOS`]
+    /// were tried. A video another song refused, or one the take of the song's catalog track now
+    /// marks, moves on to the next.
+    #[allow(clippy::too_many_arguments)] // the gate's facts, its prints, its R and the lane's word
+    async fn imitated_gate(
+        &self,
+        parts: &Arc<HeartParts>,
+        provider: &str,
+        external_id: &str,
+        holder: &Holder,
+        gate: HeartGate,
+        heard: Option<HeardRecord>,
+        shared: &SharedRouting,
+        song: &HeartSong,
+        prints: &mut ClipPrints,
+        known_r: Option<HeardRecording>,
+        known_seconds: Option<u32>,
+        pre_r: ExpectedOutcome,
+        min: f64,
+        lane_wait: Option<&LaneWait>,
+        clip: &mut GateClip,
+    ) -> (GateBuild, Imitated) {
+        let mut imitated = Imitated {
+            tries: tries_of(parts, provider, external_id, holder),
+            ..Default::default()
+        };
+        let mut first = holder.imitation_video.clone();
+        // A record Octo made counts only while it still is the version Octo plays for the song.
+        let snapshot = shared.snapshot();
+        let mut kept = heard.filter(|record| {
+            record
+                .source
+                .video_id()
+                .is_some_and(|video| made_video_holds(parts, external_id, &snapshot, video, &imitated.tries))
+        });
+        loop {
+            let (record, copy) = match kept.take() {
+                Some(record) => (record, None),
+                None => {
+                    if imitated.tries.len() >= IMITATION_VIDEOS {
+                        info!(
+                            "Imitation of {external_id}: {} videos were tried; the heart waits for a play",
+                            imitated.tries.len()
+                        );
+                        let built = self
+                            .alone(
+                                parts,
+                                external_id,
+                                &holder.user,
+                                gate,
+                                shared,
+                                song,
+                                prints,
+                                known_r,
+                                known_seconds,
+                                pre_r,
+                                min,
+                                NEVER_PLAYED,
+                                clip,
+                            )
+                            .await;
+                        return (built, imitated);
+                    }
+                    let asked = first.take();
+                    match imitate(
+                        parts,
+                        provider,
+                        external_id,
+                        &imitated.tries,
+                        asked.clone(),
+                        lane_wait,
+                    )
+                    .await
+                    {
+                        Imitation::Heard { record, copy } => {
+                            // A tried video that comes back (never the one a first gone answer
+                            // waited on, which is read once more) means nothing new was found.
+                            // This bounds the loop whatever the pick's filters do: `add_try`
+                            // never counts a video twice, so a tried video adds no try.
+                            if let Some(video) = record.source.video_id()
+                                && comes_back(&imitated.tries, asked.as_deref(), video)
+                            {
+                                info!(
+                                    "Imitation of {external_id}: video {video} was tried already; the heart waits for a play"
+                                );
+                                drop(copy);
+                                let built = self
+                                    .alone(
+                                        parts,
+                                        external_id,
+                                        &holder.user,
+                                        gate,
+                                        shared,
+                                        song,
+                                        prints,
+                                        known_r,
+                                        known_seconds,
+                                        pre_r,
+                                        min,
+                                        NEVER_PLAYED,
+                                        clip,
+                                    )
+                                    .await;
+                                return (built, imitated);
+                            }
+                            (record, copy)
+                        }
+                        Imitation::NoVideo { skipped } => {
+                            let line = if skipped { NEVER_PLAYED } else { NO_VIDEO_YET };
+                            let built = self
+                                .alone(
+                                    parts,
+                                    external_id,
+                                    &holder.user,
+                                    gate,
+                                    shared,
+                                    song,
+                                    prints,
+                                    known_r,
+                                    known_seconds,
+                                    pre_r,
+                                    min,
+                                    line,
+                                    clip,
+                                )
+                                .await;
+                            return (built, imitated);
+                        }
+                        Imitation::Busy => {
+                            imitated.busy = true;
+                            let built = self
+                                .alone(
+                                    parts,
+                                    external_id,
+                                    &holder.user,
+                                    gate,
+                                    shared,
+                                    song,
+                                    prints,
+                                    known_r,
+                                    known_seconds,
+                                    pre_r,
+                                    min,
+                                    IMITATION_WAITS,
+                                    clip,
+                                )
+                                .await;
+                            return (built, imitated);
+                        }
+                        Imitation::GoneOnce(video) => {
+                            add_try(&mut imitated.tries, &video);
+                            imitated.video = Some(video);
+                            let built = hold(gate, WaitingFor::Shim, waiting_line(WaitingFor::Shim), None);
+                            return (built, imitated);
+                        }
+                        Imitation::Unprinted(video) => {
+                            add_try(&mut imitated.tries, &video);
+                            continue;
+                        }
+                    }
+                }
+            };
+            let video = record.source.video_id().map(str::to_string);
+            let mut made = gate.clone();
+            made.heard = Some(record.clone());
+            let routing = shared.snapshot();
+            let built = self
+                .read_gate(
+                    parts,
+                    external_id,
+                    &holder.user,
+                    AcquisitionOrigin::Heart,
+                    made,
+                    Some(record),
+                    &routing,
+                    song,
+                    prints,
+                    known_r.clone(),
+                    known_seconds,
+                    pre_r,
+                    min,
+                    true,
+                    clip,
+                )
+                .await;
+            match built {
+                // Octo's record proved nothing, or was another song or another take: it is
+                // dropped, and its copy's hold goes.
+                GateBuild::Ready(read) if read.heard.is_none() => {
+                    drop(copy);
+                    if let Some(video) = &video {
+                        add_try(&mut imitated.tries, video);
+                    }
+                    // Another song, or a video the take of the song's catalog track now marks for
+                    // a routing no choice holds: the next video is imitated while tries remain.
+                    if read.reading == HeardReading::AnotherSong
+                        || video
+                            .as_deref()
+                            .is_some_and(|video| now_marked(parts, shared, video))
+                    {
+                        continue;
+                    }
+                    return (self.by_r_alone(read, NEVER_PLAYED), imitated);
+                }
+                built => {
+                    imitated.copy = copy;
+                    return (built, imitated);
+                }
+            }
+        }
+    }
+
+    /// The heart's gate judged by R alone, R built now: [`Self::by_r_alone`] of a ready gate.
+    #[allow(clippy::too_many_arguments)] // the gate's facts, its prints, its R and its line
+    async fn alone(
+        &self,
+        parts: &Arc<HeartParts>,
+        external_id: &str,
+        user: &str,
+        mut gate: HeartGate,
+        shared: &SharedRouting,
+        song: &HeartSong,
+        prints: &mut ClipPrints,
+        known_r: Option<HeardRecording>,
+        known_seconds: Option<u32>,
+        pre_r: ExpectedOutcome,
+        min: f64,
+        line: &str,
+        clip: &mut GateClip,
+    ) -> GateBuild {
+        gate.heard = None;
+        let routing = shared.snapshot();
+        match self
+            .read_gate(
+                parts,
+                external_id,
+                user,
+                AcquisitionOrigin::Heart,
+                gate,
+                None,
+                &routing,
+                song,
+                prints,
+                known_r,
+                known_seconds,
+                pre_r,
+                min,
+                true,
+                clip,
+            )
+            .await
+        {
+            GateBuild::Ready(gate) => self.by_r_alone(gate, line),
+            held => held,
+        }
+    }
+
+    /// A heart judged by R alone, nothing heard: ready while something can accept a file (R names
+    /// a recording and AcoustID is usable now, not only switched on), else held "not yet proven"
+    /// with `line` until a play, or until AcoustID is usable again.
+    fn by_r_alone(&self, mut gate: HeartGate, line: &str) -> GateBuild {
+        gate.heard = None;
+        gate.reading = HeardReading::NotHeard;
+        let nothing_accepts = gate.r.as_ref().is_none_or(|r| r.ids.is_empty()) || !self.client.is_on();
+        if nothing_accepts {
+            return hold(gate, WaitingFor::NotYetProven, line, None);
+        }
+        GateBuild::Ready(gate)
+    }
+
+    /// Whether the record Octo made of `video` for `user` is still the version Octo plays for the
+    /// song under `external_id`: the video a play's start takes now, or, while that video is one
+    /// this person's imitation may not take (by the videos they tried in every hold of the song
+    /// and in the chain that runs for them), any video it may take.
+    pub(crate) fn still_made_video(
+        &self,
+        provider: &str,
+        external_id: &str,
+        user: &str,
+        video: &str,
+    ) -> bool {
+        let Some(parts) = self.heart.get() else {
+            return false;
+        };
+        let Some(shared) = parts.registry.resolve_song(external_id, false) else {
+            return false;
+        };
+        let holder = Holder {
+            user: user.trim().to_string(),
+            ..Default::default()
+        };
+        let tried = tries_of(parts, provider, external_id, &holder);
+        made_video_holds(parts, external_id, &shared.snapshot(), video, &tried)
+    }
+
+    /// What a record of the song (`heard`, the person's own or Octo's) says of R, read before
+    /// any source runs, R built from the catalog unless `known_r` gives it.
+    #[allow(clippy::too_many_arguments)] // the gate's facts, its record, its song and its prints
+    async fn read_gate(
+        &self,
+        parts: &Arc<HeartParts>,
+        external_id: &str,
+        user: &str,
+        origin: AcquisitionOrigin,
+        mut gate: HeartGate,
+        heard: Option<HeardRecord>,
+        routing: &SoulseekRouting,
+        song: &HeartSong,
+        prints: &mut ClipPrints,
+        known_r: Option<HeardRecording>,
+        known_seconds: Option<u32>,
+        pre_r: ExpectedOutcome,
+        min: f64,
+        personal: bool,
+        clip: &mut GateClip,
+    ) -> GateBuild {
+        // The reading below takes its parts, routing and song as its own.
+        let parts = Arc::clone(parts);
+        let routing = routing.clone();
+        let song = song.clone();
+        let made = heard.as_ref().is_some_and(|record| record.server_made);
 
         // What was heard is read first: its answer is what picks between album contexts that
         // disagree on the ISRC.
         let mut heard_answer = None;
         if let Some(record) = &heard {
-            match self.heard_lookup(&parts, record, &routing, prints).await {
+            // The heard audio's own length as soon as the record is known: its record's, the
+            // video's, the shim's facts of it. No samples here: the heard print the lookup below
+            // reads may name it, so the whole song is never printed twice for one gate.
+            let lengths = HeardLengthContext {
+                registry: &parts.registry,
+                facts: self.resolver(),
+                samples: None,
+            };
+            gate.heard_seconds = heard_seconds(&lengths, external_id, &record.source, Some(record))
+                .await
+                .and_then(|seconds| i32::try_from(seconds).ok());
+            match self
+                .heard_lookup(&parts, gate.heard_seconds, record, prints)
+                .await
+            {
                 HeardLookup::Read(outcome, seconds) => {
                     gate.heard_seconds = gate.heard_seconds.or(seconds);
                     heard_answer = Some(outcome);
@@ -217,20 +749,37 @@ impl DownloadVerificationService {
         }
         if heard_answer == Some(AcoustIdOutcome::Busy) {
             gate.reading = HeardReading::Busy;
-            return hold(gate, WaitingFor::AcoustId, HEARD_LOOKUP_BUSY, None);
+            let line = if made {
+                HEARD_LOOKUP_BUSY_BY_OCTO
+            } else {
+                HEARD_LOOKUP_BUSY
+            };
+            return hold(gate, WaitingFor::AcoustId, line, None);
         }
 
         let known = match known_r {
             Some(r) => Ok(r),
             None => {
-                self.catalog_r(&parts, external_id, user, &song, heard_answer.as_ref(), min)
-                    .await
+                self.catalog_r(
+                    &parts,
+                    external_id,
+                    user,
+                    &song,
+                    heard_answer.as_ref(),
+                    min,
+                    origin,
+                )
+                .await
             }
         };
         let catalog = match known {
             Ok(catalog) => catalog,
-            // A family request never holds: it goes on with the routing's names alone.
-            Err(_) if origin == AcquisitionOrigin::Request => named_r(&song),
+            // A family request never holds: it goes on with the routing's names alone, marked as
+            // checked by names only.
+            Err(_) if origin == AcquisitionOrigin::Request => HeardRecording {
+                names_only: true,
+                ..named_r(&song)
+            },
             Err(HeartBusy::MusicBrainz(question)) => {
                 return hold(
                     gate,
@@ -244,55 +793,109 @@ impl DownloadVerificationService {
             }
         };
         gate.r = Some(catalog.clone());
+        // The gate's own expectation: a length the caller knows the track by, else the routing's
+        // catalog length, else R's catalog track's, else the chain before R.
+        gate.expected_seconds = match known_seconds {
+            Some(seconds) => ExpectedSeconds::Some(seconds),
+            None => after_r(&routing, pre_r, catalog.catalog_seconds).stored(),
+        };
         if !personal {
             return GateBuild::Ready(gate);
         }
 
         let (Some(record), Some(outcome)) = (heard, heard_answer) else {
-            if gate.heard.is_some() {
+            if let Some(record) = gate.heard.clone() {
+                if record.server_made {
+                    // The song's YouTube audio Octo streamed is gone with no whole print kept:
+                    // only the catalog's clip can say what it is.
+                    return self
+                        .made_clip(
+                            &parts,
+                            external_id,
+                            gate,
+                            &record,
+                            &routing,
+                            &catalog,
+                            prints,
+                            None,
+                            clip,
+                        )
+                        .await;
+                }
                 // The heard audio is gone with no whole print kept: nothing can prove which
                 // recording played.
                 gate.reading = HeardReading::OnlyHeardOrMaster;
                 return GateBuild::Ready(gate);
             }
-            // A play, and a hearted album's track, are judged against R alone: an album track is
-            // never helped by a stand-in, and one nothing proves waits for a play or the person.
-            if matches!(origin, AcquisitionOrigin::Play | AcquisitionOrigin::AlbumHeart) {
-                return GateBuild::Ready(gate);
-            }
-            self.stand_in(&parts, external_id, &routing, &mut gate, &catalog, min)
-                .await;
-            if gate.r.as_ref().is_none_or(|r| r.ids.is_empty()) {
-                // With no video to stand in and no recording named, nothing could ever prove a
-                // copy: the heart ends with the plain line rather than waiting.
-                let no_video = parts
-                    .registry
-                    .song_video(&routing)
-                    .is_none_or(|video| video.trim().is_empty());
-                if no_video {
-                    return GateBuild::End {
-                        gate,
-                        line: HEARD_GONE.to_string(),
-                    };
-                }
-                return hold(gate, WaitingFor::NotYetProven, NEVER_PLAYED, None);
-            }
+            // A play, a hearted album's track and a heart with nothing heard are judged against R
+            // alone; the heart's chain settles what waits for a play.
             return GateBuild::Ready(gate);
         };
 
-        match read_heard_answer(&outcome, &catalog, min) {
+        let reading = read_heard_answer(&outcome, &catalog, min);
+        // The take of the routing's own catalog track, by a re-read of this record's answer alone
+        // (Octo's record or a person's real play; nothing is asked): a marked video proven one of
+        // the track's own recordings is unmarked, then pinned where the take marks the pin.
+        reread_takes(
+            &parts,
+            external_id,
+            &record,
+            &routing,
+            &catalog,
+            &outcome,
+            &reading,
+            min,
+        );
+        match reading {
             HeardAnswerReading::Busy => {
                 gate.reading = HeardReading::Busy;
                 hold(gate, WaitingFor::AcoustId, HEARD_LOOKUP_BUSY, None)
             }
+            HeardAnswerReading::NeedsClip if record.server_made => {
+                self.made_clip(
+                    &parts,
+                    external_id,
+                    gate,
+                    &record,
+                    &routing,
+                    &catalog,
+                    prints,
+                    Some(&outcome),
+                    clip,
+                )
+                .await
+            }
             HeardAnswerReading::NeedsClip => {
-                let reading = parts.clip.read(&routing, &record, prints).await;
+                let lengths = ClipLengths {
+                    heard: gate.heard_seconds,
+                    expected: as_i32(&gate.expected_seconds),
+                };
+                let read = parts
+                    .clip
+                    .read_with(
+                        &routing,
+                        &catalog,
+                        &record,
+                        prints,
+                        lengths,
+                        clip.ask,
+                        Some(&outcome),
+                    )
+                    .await;
+                let reading = read.reading;
+                let (video, question) = (read.video.clone(), read.question.clone());
+                clip.reads.push(GateClipRead {
+                    made: false,
+                    read,
+                    answer: CheckedAnswer::of(&outcome),
+                });
                 gate.reading = HeardReading::Clip(reading);
                 match reading {
                     ClipReading::ThisSong => GateBuild::Ready(gate),
                     ClipReading::AnotherSongOrTake => {
-                        // Never for every user: a live take of this song reads the same.
-                        if let Some(video) = record.source.video_id() {
+                        // Never for every user: a live take of this song reads the same. A copy
+                        // fetched ahead is refused by the video it was made from.
+                        if let Some(video) = &video {
                             parts.rejected.deny_for_heart(
                                 external_id,
                                 &catalog,
@@ -303,21 +906,36 @@ impl DownloadVerificationService {
                         }
                         hold(gate, WaitingFor::AcoustIdOff, ANOTHER_SONG_OR_TAKE, None)
                     }
-                    // Keep anyway is offered either way; the line says AcoustID is off only when
-                    // it is.
+                    // Keep anyway is offered either way; the line says AcoustID is off only while
+                    // it is, whatever this lookup's own outcome was.
                     ClipReading::Unclear | ClipReading::NoClip => {
-                        let line = if matches!(outcome, AcoustIdOutcome::Off) {
+                        let line = if !self.client.is_on() {
                             waiting_line(WaitingFor::AcoustIdOff)
                         } else {
                             COULD_NOT_TELL
                         };
                         hold(gate, WaitingFor::AcoustIdOff, line, None)
                     }
-                    ClipReading::Busy(waiting) => hold(gate, waiting, waiting_line(waiting), None),
+                    // A busy MusicBrainz holds on its question, whose answer resumes the hold.
+                    ClipReading::Busy(waiting) => hold(gate, waiting, waiting_line(waiting), question),
                     ClipReading::Unprinted => {
                         hold(gate, ClipReading::UNPRINTED_WAITS_FOR, SOUND_NOT_READ, None)
                     }
                 }
+            }
+            HeardAnswerReading::AnotherSong if record.server_made => {
+                // The video Octo imitated is another song: refused for the song (unpinned), and
+                // the next video is imitated.
+                if let Some(video) = record.source.video_id() {
+                    info!(
+                        "Imitation of {external_id}: video {video} is another song; it is refused for the song"
+                    );
+                    parts.registry.refuse_video(external_id, video);
+                    parts.registry.refuse_song_video(&song.artist, &song.title, video);
+                }
+                gate.heard = None;
+                gate.reading = HeardReading::AnotherSong;
+                GateBuild::Ready(gate)
             }
             HeardAnswerReading::AnotherSong => {
                 if let Some(video) = record.source.video_id() {
@@ -341,13 +959,50 @@ impl DownloadVerificationService {
                 {
                     r.tag_isrcs = heard_codes(answer, id);
                 }
+                // The catalog's own recording, proven by the sound of this very video.
+                if !catalog.ids.is_empty()
+                    && let (Some(id), AcoustIdOutcome::Answered(answer)) = (&tag, &outcome)
+                {
+                    let isrcs = gate.r.as_ref().map(|r| r.tag_isrcs.clone()).unwrap_or_default();
+                    prove(&parts, external_id, &record, id, credit_ids(answer, id), isrcs);
+                }
                 gate.reading = HeardReading::RStays { tag };
                 GateBuild::Ready(gate)
             }
             HeardAnswerReading::Becomes(dominant) => {
+                // Octo's own pick of a video that is another recording than the catalog's is not
+                // the song asked for: its record is dropped, and the heart goes by R alone, once
+                // the proof that the video is another take of the routing's own catalog track has
+                // run (a busy proof holds with the record). A person's choice of that video is
+                // followed, as a play follows it.
+                if record.server_made && !catalog.ids.is_empty() && !chosen_video(&parts, &routing, &record) {
+                    if let Some(held) = self
+                        .other_take(
+                            &parts,
+                            external_id,
+                            &gate,
+                            &record,
+                            &routing,
+                            &catalog,
+                            &outcome,
+                            min,
+                            prints,
+                        )
+                        .await
+                    {
+                        return held;
+                    }
+                    info!(
+                        "Imitation of {external_id}: the video is the recording {}, not the catalog's; it is not kept",
+                        dominant.id
+                    );
+                    gate.heard = None;
+                    gate.reading = HeardReading::NotHeard;
+                    return GateBuild::Ready(gate);
+                }
                 // With no catalog identity the recording that played becomes R only when its
                 // length fits the song's.
-                let fits = match (dominant.duration_seconds, gate.heard_seconds) {
+                let fits = match (dominant.duration_seconds, as_i32(&gate.expected_seconds)) {
                     (Some(length), Some(heard)) if catalog.ids.is_empty() => {
                         length_fits(length, f64::from(heard))
                     }
@@ -358,6 +1013,21 @@ impl DownloadVerificationService {
                     return GateBuild::Ready(gate);
                 };
                 if !fits {
+                    if record.server_made {
+                        return self
+                            .made_clip(
+                                &parts,
+                                external_id,
+                                gate,
+                                &record,
+                                &routing,
+                                &catalog,
+                                prints,
+                                Some(&outcome),
+                                clip,
+                            )
+                            .await;
+                    }
                     gate.reading = HeardReading::OnlyHeardOrMaster;
                     return GateBuild::Ready(gate);
                 }
@@ -367,6 +1037,19 @@ impl DownloadVerificationService {
                             "What played for {external_id} was the recording {}; it is what the heart keeps",
                             dominant.id
                         );
+                        // Only a real play proves its recording for the song's rows.
+                        if !record.server_made
+                            && let Some(id) = &tag
+                        {
+                            prove(
+                                &parts,
+                                external_id,
+                                &record,
+                                id,
+                                r.artist_ids.clone(),
+                                r.tag_isrcs.clone(),
+                            );
+                        }
                         gate.r = Some(r);
                         gate.reading = HeardReading::RBecame { tag };
                         GateBuild::Ready(gate)
@@ -382,11 +1065,198 @@ impl DownloadVerificationService {
                     }
                 }
             }
+            HeardAnswerReading::OnlyHeardOrMaster if record.server_made => {
+                self.made_clip(
+                    &parts,
+                    external_id,
+                    gate,
+                    &record,
+                    &routing,
+                    &catalog,
+                    prints,
+                    Some(&outcome),
+                    clip,
+                )
+                .await
+            }
             HeardAnswerReading::OnlyHeardOrMaster => {
                 gate.reading = HeardReading::OnlyHeardOrMaster;
                 GateBuild::Ready(gate)
             }
         }
+    }
+
+    /// The catalog's clip on a record Octo made: its "this song" keeps the record; another song
+    /// or take refuses the video for this heart and drops the record, which stops the imitation;
+    /// a clip that could not tell, or no clip, drops it; a busy clip holds with it, on the
+    /// MusicBrainz question it waits on when that is what it waits for. `acoust_id` is AcoustID's
+    /// answer for the record's print, when one was read.
+    #[allow(clippy::too_many_arguments)] // the gate, the record and what the clip reads
+    async fn made_clip(
+        &self,
+        parts: &HeartParts,
+        external_id: &str,
+        mut gate: HeartGate,
+        record: &HeardRecord,
+        routing: &SoulseekRouting,
+        catalog: &HeardRecording,
+        prints: &mut ClipPrints,
+        acoust_id: Option<&AcoustIdOutcome>,
+        clip: &mut GateClip,
+    ) -> GateBuild {
+        let lengths = ClipLengths {
+            heard: gate.heard_seconds,
+            expected: as_i32(&gate.expected_seconds),
+        };
+        let read = parts
+            .clip
+            .read_with(routing, catalog, record, prints, lengths, clip.ask, acoust_id)
+            .await;
+        let reading = read.reading;
+        let (video, question) = (read.video.clone(), read.question.clone());
+        clip.reads.push(GateClipRead {
+            made: true,
+            read,
+            answer: acoust_id.and_then(CheckedAnswer::of),
+        });
+        match reading {
+            ClipReading::ThisSong => {
+                gate.reading = HeardReading::Clip(reading);
+                GateBuild::Ready(gate)
+            }
+            ClipReading::AnotherSongOrTake => {
+                // Never for every user: a live take of this song reads the same. A copy is
+                // refused by the video it was made from.
+                if let Some(video) = &video {
+                    info!(
+                        "Imitation of {external_id}: video {video} is another song or take by the catalog's clip"
+                    );
+                    parts.rejected.deny_for_heart(
+                        external_id,
+                        catalog,
+                        Some(YOUTUBE_PEER),
+                        Some(video),
+                        ANOTHER_SONG_OR_TAKE_BY_OCTO,
+                    );
+                }
+                gate.heard = None;
+                gate.reading = HeardReading::Clip(ClipReading::AnotherSongOrTake);
+                GateBuild::Ready(gate)
+            }
+            ClipReading::Busy(waiting) => {
+                gate.reading = HeardReading::Clip(reading);
+                hold(gate, waiting, waiting_line(waiting), question)
+            }
+            ClipReading::Unclear | ClipReading::NoClip | ClipReading::Unprinted => {
+                info!("Imitation of {external_id}: the catalog's clip proves nothing of it; it is not kept");
+                gate.heard = None;
+                gate.reading = HeardReading::NotHeard;
+                GateBuild::Ready(gate)
+            }
+        }
+    }
+
+    /// Whether Octo's own video of `record` is another take of the routing's own catalog track,
+    /// on a reading whose dominant recording is not the catalog R's (`outcome`, read against
+    /// `catalog`). Two proofs, both about the routing's own ISRC and never about R: AcoustID's
+    /// answer, read against every recording MusicBrainz files under that ISRC, makes R a
+    /// recording outside them that carries no copy of the code; and the clip of the catalog track
+    /// carrying the code reads the video's whole audio as another song or take. Both mark the
+    /// video on the take of the track, which every routing of it reads. Never for a routing a
+    /// choice holds, a routing with no ISRC, or a video the take already marks. Some(hold) while
+    /// MusicBrainz, Deezer or the shim does not answer: the gate holds with the record, and its
+    /// resume reads the record again and runs the proof again. None otherwise: the record is
+    /// dropped.
+    #[allow(clippy::too_many_arguments)] // the gate, the record, what it was read against and the prints
+    async fn other_take(
+        &self,
+        parts: &HeartParts,
+        external_id: &str,
+        gate: &HeartGate,
+        record: &HeardRecord,
+        routing: &SoulseekRouting,
+        catalog: &HeardRecording,
+        outcome: &AcoustIdOutcome,
+        min: f64,
+        prints: &mut ClipPrints,
+    ) -> Option<GateBuild> {
+        let video = record.source.video_id()?;
+        if parts.registry.pin_guarded(routing) {
+            return None;
+        }
+        let isrc = routing.isrc.as_deref().and_then(SongIdentity::normalize_isrc)?;
+        // A video the take already marks is never proven again.
+        if parts.registry.takes_for(routing).marks(video) {
+            return None;
+        }
+        let music_brainz = self.music_brainz.clone()?;
+        let questions = HeartQuestions::new(music_brainz, Arc::clone(&parts.catalog), Lane::Heart);
+        let recordings: Vec<String> = match questions.code_recordings(&isrc).await {
+            Ok(listed) => listed.into_iter().map(|recording| recording.id).collect(),
+            Err(busy) => {
+                let mut held = gate.clone();
+                held.heard = Some(record.clone());
+                return Some(match busy {
+                    HeartBusy::MusicBrainz(question) => hold(
+                        held,
+                        WaitingFor::MusicBrainz,
+                        waiting_line(WaitingFor::MusicBrainz),
+                        Some(question),
+                    ),
+                    HeartBusy::Deezer => {
+                        hold(held, WaitingFor::Deezer, waiting_line(WaitingFor::Deezer), None)
+                    }
+                });
+            }
+        };
+        if recordings.is_empty() {
+            return None;
+        }
+        // Proof 1: the recording AcoustID names is none MusicBrainz files under the code, and
+        // carries no copy of the code.
+        let by_code = isrc_r(Some(isrc.as_str()), &recordings, catalog);
+        let HeardAnswerReading::Becomes(dominant) = read_heard_answer(outcome, &by_code, min) else {
+            return None;
+        };
+        if holds_id(&recordings, &dominant.id) || carries_isrc(&dominant, &isrc) {
+            return None;
+        }
+        // Proof 2: the clip of the track carrying the code reads the video's whole audio as
+        // another song or take.
+        let lengths = ClipLengths {
+            heard: gate.heard_seconds,
+            expected: as_i32(&gate.expected_seconds),
+        };
+        let clip = match parts
+            .clip
+            .isrc_clip(routing, catalog, &isrc, lengths, prints)
+            .await
+        {
+            Ok(Some(clip)) => clip,
+            Err(ClipReading::Busy(waiting)) => return Some(clip_wait(gate, record, waiting)),
+            Ok(None) | Err(_) => return None,
+        };
+        let heard = match parts.clip.whole_heard(record, gate.heard_seconds, prints).await {
+            // A print that stops short of the song never says another take: the clip may lie past
+            // it.
+            Ok((items, true)) => items,
+            Err(ClipReading::Busy(waiting)) => return Some(clip_wait(gate, record, waiting)),
+            Ok((_, false)) | Err(_) => return None,
+        };
+        let check = octo_core::fingerprint::clip_check::check(&clip, &heard);
+        if !matches!(
+            check.reading,
+            octo_core::fingerprint::clip_check::ClipReading::OtherSongOrTake
+        ) {
+            return None;
+        }
+        if parts.registry.mark_take(external_id, video, &recordings) {
+            info!(
+                "Imitation of {external_id}: video {video} is another take of the catalog track {isrc} (AcoustID names the recording {}, and the track's clip reads another take); every routing of the track passes it over",
+                dominant.id
+            );
+        }
+        None
     }
 
     /// The heard audio's own AcoustID answer, from its whole print (topped up from the heard audio
@@ -398,11 +1268,13 @@ impl DownloadVerificationService {
     async fn heard_lookup(
         &self,
         parts: &HeartParts,
+        known: Option<i32>,
         record: &HeardRecord,
-        routing: &SoulseekRouting,
         prints_taken: &mut ClipPrints,
     ) -> HeardLookup {
-        let song_seconds = routing.duration.filter(|seconds| *seconds > 0);
+        // The heard audio's own length the gate already knows; the print's and the whole-song
+        // print's follow below. Never the catalog's.
+        let song_seconds = known.filter(|seconds| *seconds > 0);
         let sample_id = record
             .sample_id
             .clone()
@@ -425,7 +1297,10 @@ impl DownloadVerificationService {
             // says how long it is.
             match parts.samples.whole_song_print(record).await {
                 WholePrint::Ready(items, length) => {
-                    prints_taken.whole_heard.get_or_insert(items);
+                    // Kept for this very sample: a whole print of another sample is replaced.
+                    if prints_taken.whole_for(&sample_id).is_none() {
+                        prints_taken.keep_whole(&sample_id, items);
+                    }
                     seconds = length;
                 }
                 WholePrint::Busy => return HeardLookup::ShimBusy,
@@ -446,7 +1321,11 @@ impl DownloadVerificationService {
     /// R from the album contexts: the person's most recent played one, else their most recent
     /// listed one, else every context, the first by the kind of its release. Contexts that disagree
     /// on the ISRC give the one the heard answer reads clear against alone, else the overlap of
-    /// their R sets. With no context, the catalog album is found from the album title.
+    /// their R sets. With no context, the catalog album is found from the album title. The
+    /// questions go on the lane of `origin` (an import's and a replacement's on the background
+    /// lane); a family request whose search by the artist's name MusicBrainz does not answer goes
+    /// on with what the code lookup gave, marked as checked by names only. Each R carries its
+    /// decisive artists' MusicBrainz names and aliases.
     async fn catalog_r(
         &self,
         parts: &HeartParts,
@@ -455,16 +1334,22 @@ impl DownloadVerificationService {
         song: &HeartSong,
         heard_answer: Option<&AcoustIdOutcome>,
         min: f64,
+        origin: AcquisitionOrigin,
     ) -> Result<HeardRecording, HeartBusy> {
         let Some(music_brainz) = self.music_brainz.clone() else {
             return Ok(named_r(song));
         };
-        let questions = HeartQuestions::new(music_brainz, Arc::clone(&parts.catalog), Lane::Heart);
+        let questions = HeartQuestions::new(music_brainz, Arc::clone(&parts.catalog), Lane::for_gate(origin));
+        let questions = if origin == AcquisitionOrigin::Request {
+            questions.names_when_busy()
+        } else {
+            questions
+        };
         let contexts = parts.registry.contexts(external_id);
         let candidates = pick_contexts(&contexts, user);
         if candidates.is_empty() {
             let identity = questions.identity(song, None).await?;
-            return Ok(r_of(song, &identity));
+            return Ok(r_of(song, &with_names(&questions, identity).await));
         }
         let mut ranked = Vec::with_capacity(candidates.len());
         for context in &candidates {
@@ -477,7 +1362,7 @@ impl DownloadVerificationService {
             } else {
                 0
             };
-            ranked.push((kind, r_of(&listed, &identity)));
+            ranked.push((kind, r_of(&listed, &with_names(&questions, identity).await)));
         }
         // A stable sort: contexts of one kind keep their order.
         ranked.sort_by_key(|(kind, _)| *kind);
@@ -500,73 +1385,6 @@ impl DownloadVerificationService {
             .clone()
             .map(|music_brainz| HeartQuestions::new(music_brainz, Arc::clone(&parts.catalog), Lane::Heart));
         became_with_duplicates(questions.as_ref(), answer, dominant, catalog, min).await
-    }
-
-    /// A heart never played: the song's pinned video, fetched and printed only to help find R. With
-    /// a catalog R it may only narrow R to the one recording its answer gives that is already R's;
-    /// with none, the one recording its answer gives that fits the song's length becomes R. Its
-    /// print is what downloads are compared with only when its answer reads clear or ambiguous
-    /// against R (or, with no catalog R, when it gave R). A busy shim or AcoustID leaves it out.
-    async fn stand_in(
-        &self,
-        parts: &HeartParts,
-        external_id: &str,
-        routing: &SoulseekRouting,
-        gate: &mut HeartGate,
-        catalog: &HeardRecording,
-        min: f64,
-    ) {
-        let Some(record) = stand_in_record(&parts.registry, external_id, routing, Utc::now()) else {
-            return;
-        };
-        let Some(video) = record.source.video_id().map(str::to_string) else {
-            return;
-        };
-        let answer = match self
-            .heard_lookup(parts, &record, routing, &mut ClipPrints::default())
-            .await
-        {
-            HeardLookup::Read(AcoustIdOutcome::Answered(answer), _) => answer,
-            other => {
-                let why = match other {
-                    HeardLookup::ShimBusy => "the shim did not answer".to_string(),
-                    HeardLookup::Gone => "its audio is gone".to_string(),
-                    HeardLookup::Read(outcome, _) => format!("AcoustID did not read it: {outcome:?}"),
-                };
-                info!("Stand-in {video} for {external_id}: not the reference ({why})");
-                return;
-            }
-        };
-        let reading = read_stand_in(&answer, catalog, gate.heard_seconds, min);
-        if reading.is_reference {
-            info!("Stand-in {video} for {external_id}: reference");
-        } else {
-            let why = if catalog.ids.is_empty() {
-                "no one recording of the song in its answer fits the song's length".to_string()
-            } else {
-                format!(
-                    "its answer reads {:?} against the catalog's recording",
-                    read_answer(&answer, catalog, min).reading
-                )
-            };
-            info!("Stand-in {video} for {external_id}: not the reference ({why})");
-        }
-        if let Some(recording) = &reading.recording {
-            if catalog.ids.is_empty() {
-                if let Ok((r, _)) = self.became_r(parts, &answer, recording, catalog, min).await {
-                    gate.r = Some(r);
-                }
-            } else {
-                let mut narrowed = catalog.clone();
-                narrowed.ids = vec![recording.id.clone()];
-                gate.r = Some(narrowed);
-            }
-        }
-        gate.stand_in = Some(StandIn {
-            video_id: video,
-            sample_id: Some(sample_id_of(&record.source)),
-            is_reference: reading.is_reference,
-        });
     }
 
     /// Judges one downloaded file with one gate: its print at the length downloads are
@@ -718,6 +1536,9 @@ impl DownloadVerificationService {
                 .map(|comparison| comparison.bit_error);
         }
         facts.identical = match (&gate.heard, &candidate.identity) {
+            // Nobody heard particular bytes of the stream Octo made its record of: any copy of
+            // that very video is it.
+            (Some(heard), Some(identity)) if heard.server_made => same_video(&heard.source, identity),
             (Some(heard), Some(identity)) => is_heard_audio(&heard.source, identity),
             _ => false,
         };
@@ -767,13 +1588,7 @@ impl DownloadVerificationService {
             match gate.judge(facts, min) {
                 Judgement::Verdict(verdict) => return verdict,
                 Judgement::Needs(Need::HeardMaster) => {
-                    let (master, measured) = heard_master(parts, gate, candidate, path).await;
-                    if gate.heard.is_none() {
-                        info!(
-                            "{}",
-                            stand_in_master_line(candidate, path, master, measured.as_ref())
-                        );
-                    }
+                    let (master, _) = heard_master(parts, gate, candidate, path).await;
                     facts.heard_master = Some(master);
                 }
                 Judgement::Needs(Need::CurrentRecording(id)) => {
@@ -864,6 +1679,7 @@ impl DownloadVerificationService {
                         .as_ref()
                         .and_then(|heard| heard.source.video_id())
                         .map(str::to_string),
+                    by_octo: gate.heard.as_ref().is_some_and(|heard| heard.server_made),
                 };
             }
         }
@@ -907,19 +1723,16 @@ pub async fn became_with_duplicates(
     Ok(became(answer, dominant, &duplicates, catalog, min))
 }
 
-/// The print a file is compared with for proof 2: what the person heard, or for a heart never
-/// played its stand-in when that is the reference. A file that is itself the heard audio (a kept
+/// The print a file is compared with for proof 2: what the person heard, or the song's YouTube
+/// audio Octo streamed for a heart nobody played. A file that is itself the heard audio (a kept
 /// file, a library song played) whose print is not stored is printed now, `seconds` of it, in a
 /// heart's `fpcalc` place.
 async fn reference_print(parts: &HeartParts, gate: &HeartGate, seconds: i32) -> Option<Vec<u32>> {
-    let sample = match (&gate.heard, &gate.stand_in) {
-        (Some(heard), _) => heard
-            .sample_id
-            .clone()
-            .unwrap_or_else(|| sample_id_of(&heard.source)),
-        (None, Some(stand_in)) if stand_in.is_reference => stand_in.sample_id.clone()?,
-        _ => return None,
-    };
+    let heard = gate.heard.as_ref()?;
+    let sample = heard
+        .sample_id
+        .clone()
+        .unwrap_or_else(|| sample_id_of(&heard.source));
     let stored = parts
         .samples
         .prints(&sample)
@@ -961,54 +1774,10 @@ async fn heard_master(
     }
 }
 
-/// The log line of one file checked against a never-played heart's stand-in: the song, the file,
-/// the verdict and, when both were decoded, the 1 s windows' median and worst residual and the
-/// 0.25 s windows' worst, in dB, with why it passed or failed.
-fn stand_in_master_line(
-    candidate: &HeartCandidate,
-    path: &Path,
-    master: HeardMaster,
-    measured: Option<&HeardMasterVerdict>,
-) -> String {
-    let song = candidate
-        .acquisition_key
-        .strip_suffix(":flac")
-        .unwrap_or(&candidate.acquisition_key);
-    let song = song.split_once(':').map_or(song, |(_, id)| id);
-    let db = |value: Option<f64>| value.map_or_else(|| "none".to_string(), |db| format!("{db:.1} dB"));
-    let numbers = measured.map_or_else(String::new, |measured| {
-        format!(
-            " (1 s median {}, 1 s worst {}, 0.25 s worst {}: {})",
-            db(measured.long_median()),
-            db(measured.long_worst()),
-            db(measured.short_worst()),
-            measured.reason.as_str()
-        )
-    });
-    format!(
-        "Stand-in master for {song} against {}: {master:?}{numbers}",
-        path.display()
-    )
-}
-
-/// The audio a gate's heard-master check compares a file with: what the person heard, else, for
-/// a heart never played, its stand-in's audio when the stand-in is the reference, fetched through
-/// the shim as heard audio is.
+/// The audio a gate's heard-master check compares a file with: what the person heard, or the
+/// song's YouTube audio Octo streamed for a heart nobody played.
 fn master_audio(gate: &HeartGate) -> Option<HeardRecord> {
-    if let Some(heard) = &gate.heard {
-        return Some(heard.clone());
-    }
-    let stand_in = gate.stand_in.as_ref().filter(|stand_in| stand_in.is_reference)?;
-    Some(HeardRecord {
-        heard_at: Utc::now(),
-        source: HeardSource::Video {
-            id: stand_in.video_id.clone(),
-            size: None,
-            content_type: "audio/mp4".to_string(),
-            itag: None,
-        },
-        sample_id: stand_in.sample_id.clone(),
-    })
+    gate.heard.clone()
 }
 
 /// A file's own ISRC tags and `MUSICBRAINZ_TRACKID`, as read from it, the title and album its
@@ -1043,32 +1812,225 @@ fn advisory_of(path: &str) -> Option<i32> {
         .or_else(|| tag_writer_extras::read_text(&file, RATING).and_then(|text| text.trim().parse().ok()))
 }
 
-/// What a heart that never played stands in with: the song's video for new work (a person's
-/// chosen version included), with what is known of its stream only while the song plays that
-/// very video. None when the song has no video.
-pub(crate) fn stand_in_record(
-    registry: &crate::services::soulseek::ExternalIdRegistry,
+/// Whether two sources are copies of one video, whatever their size and format.
+fn same_video(a: &HeardSource, b: &HeardSource) -> bool {
+    matches!((a.video_id(), b.video_id()), (Some(a), Some(b)) if a == b)
+}
+
+/// Whether the video of `record` is the one a person chose for the song.
+fn chosen_video(parts: &HeartParts, routing: &SoulseekRouting, record: &HeardRecord) -> bool {
+    matches!(
+        parts.registry.pick_for(routing),
+        PickState::Person(chosen) if record.source.video_id() == Some(chosen.video.as_str())
+    )
+}
+
+/// The MusicBrainz artist ids an answer credits the recording `id` with, each once.
+fn credit_ids(answer: &AcoustIdAnswer, id: &str) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for artist in answer
+        .results
+        .iter()
+        .flat_map(|result| &result.recordings)
+        .filter(|recording| recording.id.eq_ignore_ascii_case(id))
+        .flat_map(|recording| &recording.artists)
+    {
+        if let Some(artist_id) = &artist.id
+            && !ids.contains(artist_id)
+        {
+            ids.push(artist_id.clone());
+        }
+    }
+    ids
+}
+
+/// The video of `record` is proven by its sound to be the recording `recording`: its ids are
+/// written on the song while the song still plays that video.
+fn prove(
+    parts: &HeartParts,
+    external_id: &str,
+    record: &HeardRecord,
+    recording: &str,
+    artist_ids: Vec<String>,
+    isrcs: Vec<String>,
+) {
+    let Some(video) = record.source.video_id() else {
+        return;
+    };
+    let proven = ProvenIds {
+        video: video.to_string(),
+        recording: Some(recording.to_string()),
+        artist_ids,
+        isrcs,
+    };
+    if parts.registry.set_proven(external_id, proven) {
+        info!("The video {video} of {external_id} is proven by its sound to be the recording {recording}");
+    }
+}
+
+/// Whether a record Octo made of `video` stands for the song: `video` is what a play's start takes
+/// now, or that video is one the person's imitation may not take (refused, denied for the song's
+/// hearts, gone, or in `tried`) while `video` is not.
+fn made_video_holds(
+    parts: &HeartParts,
     external_id: &str,
     routing: &SoulseekRouting,
-    heard_at: chrono::DateTime<Utc>,
-) -> Option<HeardRecord> {
-    let video = registry
-        .song_video(routing)
-        .filter(|video| !video.trim().is_empty())?;
-    let facts = registry.song_stream_facts(external_id).unwrap_or_default();
-    Some(HeardRecord {
-        heard_at,
-        source: HeardSource::Video {
-            id: video,
-            size: facts.size.filter(|_| facts.size_confirmed),
-            content_type: match facts.ext.as_deref() {
-                Some("webm") => "audio/webm".to_string(),
-                _ => "audio/mp4".to_string(),
-            },
-            itag: facts.itag.as_deref().and_then(|itag| itag.trim().parse().ok()),
-        },
-        sample_id: None,
-    })
+    video: &str,
+    tried: &[String],
+) -> bool {
+    let song = parts.picker.song_video(routing);
+    if song.as_deref() == Some(video) {
+        return true;
+    }
+    let skip = parts
+        .picker
+        .imitation_skip(external_id, routing, YOUTUBE_PEER, tried);
+    song.is_none_or(|song| skip.contains(&song)) && !skip.iter().any(|known| known == video)
+}
+
+/// What a record's answer says of the take of the routing's own catalog track, read again against
+/// the recordings the take saved with its code (nothing is asked, so a real play is never
+/// delayed): a marked video it proves one of them is unmarked; then, for a record Octo made whose
+/// reading keeps R or makes R the recording that played, that video is pinned on the take's
+/// routings whose pin the take marks or that have none, when the take marked any video as the
+/// record was read and this routing's pin was one of them or none.
+#[allow(clippy::too_many_arguments)] // the record, what it was read against, and its reading
+fn reread_takes(
+    parts: &HeartParts,
+    external_id: &str,
+    record: &HeardRecord,
+    routing: &SoulseekRouting,
+    catalog: &HeardRecording,
+    outcome: &AcoustIdOutcome,
+    reading: &HeardAnswerReading,
+    min: f64,
+) {
+    let Some(video) = record.source.video_id() else {
+        return;
+    };
+    let takes = parts.registry.takes_for(routing);
+    if takes.is_empty() {
+        return;
+    }
+    let Some(recording) = one_of_the_take(&takes, outcome, catalog, min) else {
+        return;
+    };
+    // Unmarked first: a marked video is never the take's proven video.
+    if takes.marks(video) && parts.registry.unmark_take(external_id, video) {
+        info!(
+            "The video {video} of {external_id} is the recording {recording} of its catalog track; it is no other take of it"
+        );
+    }
+    let kept = matches!(
+        reading,
+        HeardAnswerReading::RStays { tag: Some(_) } | HeardAnswerReading::Becomes(_)
+    );
+    if record.server_made && kept && pin_open(routing, &takes) {
+        let pinned = parts.registry.pin_proven(external_id, video);
+        info!(
+            "Imitation of {external_id}: video {video} is the recording {recording} of its catalog track; {pinned} routings of the track play it now"
+        );
+    }
+}
+
+/// The recording of the take's own code an answer proves the heard audio is: the answer, read
+/// against the recordings the take saved for its code with the catalog R's names, keeps R with one
+/// of them as its tag. A pure re-read: nothing is asked.
+fn one_of_the_take(
+    takes: &TrackTakes,
+    outcome: &AcoustIdOutcome,
+    catalog: &HeardRecording,
+    min: f64,
+) -> Option<String> {
+    if takes.recordings.is_empty() {
+        return None;
+    }
+    let by_code = isrc_r(takes.isrc.as_deref(), &takes.recordings, catalog);
+    match read_heard_answer(outcome, &by_code, min) {
+        HeardAnswerReading::RStays { tag: Some(id) } if holds_id(&takes.recordings, &id) => Some(id),
+        _ => None,
+    }
+}
+
+/// R as the routing's own ISRC gives it: every recording MusicBrainz files under the code
+/// (`recordings`, uncapped, so each is held), the code, and the catalog R's names, titles,
+/// artists, words and length, which say what the same song is.
+fn isrc_r(isrc: Option<&str>, recordings: &[String], catalog: &HeardRecording) -> HeardRecording {
+    HeardRecording {
+        ids: recordings.to_vec(),
+        duplicates: recordings.to_vec(),
+        isrcs: isrc.map(str::to_string).into_iter().collect(),
+        from_unclear: false,
+        tag_isrcs: Vec::new(),
+        names_only: false,
+        isrc_unlisted: false,
+        ..catalog.clone()
+    }
+}
+
+/// Whether `ids` holds `id`, ignoring case.
+fn holds_id(ids: &[String], id: &str) -> bool {
+    ids.iter().any(|known| known.eq_ignore_ascii_case(id))
+}
+
+/// Whether a recording an answer names carries the normalized ISRC `isrc`.
+fn carries_isrc(recording: &WeighedRecording, isrc: &str) -> bool {
+    recording
+        .isrcs
+        .iter()
+        .any(|code| SongIdentity::normalize_isrc(code).as_deref() == Some(isrc))
+}
+
+/// Whether `routing` plays no pin, or a pin `takes` marks.
+fn pin_open(routing: &SoulseekRouting, takes: &TrackTakes) -> bool {
+    routing
+        .you_tube_id
+        .as_deref()
+        .filter(|pin| !pin.is_empty())
+        .is_none_or(|pin| takes.marks(pin))
+}
+
+/// Whether the take of the song's catalog track now marks `video`, for a routing no choice holds.
+fn now_marked(parts: &HeartParts, shared: &SharedRouting, video: &str) -> bool {
+    let routing = shared.snapshot();
+    !parts.registry.pin_guarded(&routing) && parts.registry.takes_for(&routing).marks(video)
+}
+
+/// Whether `video`, which an imitation answered, is one tried already (`tries`) other than the one
+/// a first gone answer waited on (`asked`), which is read once more.
+fn comes_back(tries: &[String], asked: Option<&str>, video: &str) -> bool {
+    asked != Some(video) && tries.iter().any(|tried| tried == video)
+}
+
+/// A gate held with Octo's record on it while the ISRC clip or the video's whole print waits for
+/// `waiting`, as a busy clip check holds.
+fn clip_wait(gate: &HeartGate, record: &HeardRecord, waiting: WaitingFor) -> GateBuild {
+    let mut gate = gate.clone();
+    gate.heard = Some(record.clone());
+    gate.reading = HeardReading::Clip(ClipReading::Busy(waiting));
+    hold(gate, waiting, waiting_line(waiting), None)
+}
+
+/// The videos the person of `holder` tried for the song: theirs, with those the chain running for
+/// them noted and those they carry in every hold of the song, each once.
+fn tries_of(parts: &HeartParts, provider: &str, external_id: &str, holder: &Holder) -> Vec<String> {
+    let base = track_base_key(provider, external_id);
+    let mut tries = holder.imitation_tries.clone();
+    for video in parts.samples.imitation_tries(&base, &holder.user) {
+        add_try(&mut tries, &video);
+    }
+    for record in parts.holds.records_for(&base) {
+        for known in record
+            .holders
+            .iter()
+            .filter(|known| known.user.trim().eq_ignore_ascii_case(holder.user.trim()))
+        {
+            for video in &known.imitation_tries {
+                add_try(&mut tries, video);
+            }
+        }
+    }
+    tries
 }
 
 fn hold(gate: HeartGate, waiting_for: WaitingFor, line: &str, question: Option<String>) -> GateBuild {
@@ -1095,14 +2057,27 @@ fn named_r(song: &HeartSong) -> HeardRecording {
 }
 
 /// R as an identity gives it: the heard recordings, every one of them as R's duplicates, the
-/// song's own ISRC and the credited artists.
+/// song's own ISRC, the credited artists with their MusicBrainz names, the recordings' titles, and
+/// whether it was checked by names only.
 fn r_of(song: &HeartSong, identity: &HeardIdentity) -> HeardRecording {
     HeardRecording {
         ids: identity.recordings.clone(),
         duplicates: identity.recordings_uncapped.clone(),
         artist_ids: identity.artist_ids.clone(),
+        artist_names: identity.artist_names.clone(),
+        mb_titles: identity.mb_titles.clone(),
+        names_only: identity.names_only,
+        isrc_unlisted: identity.isrc_unlisted,
+        catalog_seconds: identity.catalog_seconds,
         ..named_r(song)
     }
+}
+
+/// The identity with its decisive artists' MusicBrainz names and aliases, as MusicBrainz answers
+/// them: an artist it does not answer for gives none, and nothing holds for them.
+async fn with_names(questions: &HeartQuestions, mut identity: HeardIdentity) -> HeardIdentity {
+    identity.artist_names = questions.artist_names(&identity.artist_ids).await;
+    identity
 }
 
 /// R from the candidate contexts' R sets, the first by kind first: the first when they agree on
@@ -1133,8 +2108,9 @@ fn settle_candidates(
     overlap(song, &rs)
 }
 
-/// The R every candidate shares: the recordings in all of them, and every candidate's ISRC, since
-/// any of them may be the one heard. None shared gives no identity.
+/// The R every candidate shares: the recordings in all of them, and every candidate's ISRC, artist
+/// ids, MusicBrainz names and recording titles, since any of them may be the one heard. None
+/// shared gives no identity.
 fn overlap(song: &HeartSong, rs: &[HeardRecording]) -> HeardRecording {
     let Some((first, rest)) = rs.split_first() else {
         return named_r(song);
@@ -1160,17 +2136,42 @@ fn overlap(song: &HeartSong, rs: &[HeardRecording]) -> HeardRecording {
             artist_ids.push(id.clone());
         }
     }
+    let mut artist_names: Vec<String> = Vec::new();
+    for name in rs.iter().flat_map(|r| &r.artist_names) {
+        if !artist_names.contains(name) {
+            artist_names.push(name.clone());
+        }
+    }
+    let mut mb_titles: Vec<String> = Vec::new();
+    for title in rs.iter().flat_map(|r| &r.mb_titles) {
+        if !mb_titles.contains(title) {
+            mb_titles.push(title.clone());
+        }
+    }
     // Any candidate marked explicit or the clean edit may be the one heard.
     let marked = rs.iter().find_map(|r| {
         r.explicit
             .filter(|explicit| *explicit != explicit_status::NOT_EXPLICIT)
+    });
+    // A catalog length stands only when every candidate names one and they all fit the first's:
+    // candidates whose tracks run differently leave the expectation to the chain.
+    let catalog_seconds = first.catalog_seconds.filter(|seconds| {
+        rs.iter().all(|r| {
+            r.catalog_seconds
+                .is_some_and(|other| length_fits(f64::from(other), f64::from(*seconds)))
+        })
     });
     HeardRecording {
         ids: shared(&first.ids, |r| &r.ids),
         duplicates: shared(&first.duplicates, |r| &r.duplicates),
         isrcs,
         artist_ids,
+        artist_names,
+        mb_titles,
+        names_only: rs.iter().any(|r| r.names_only),
+        isrc_unlisted: rs.iter().all(|r| r.isrc_unlisted),
         explicit: marked.or(song.explicit),
+        catalog_seconds,
         ..named_r(song)
     }
 }
@@ -1270,6 +2271,10 @@ fn kind_of_group(group: &GroupFacts) -> u8 {
 /// round per person per pass of the chain.
 #[async_trait]
 impl HeartGates for DownloadVerificationService {
+    fn searched_names(&self, artist: &str) -> Vec<String> {
+        self.known_names(artist, &[]).searched_names
+    }
+
     async fn build(
         &self,
         provider: &str,
@@ -1294,6 +2299,62 @@ impl HeartGates for DownloadVerificationService {
         start_of(built)
     }
 
+    async fn build_imitating(
+        &self,
+        provider: &str,
+        external_id: &str,
+        holder: &Holder,
+        origin: AcquisitionOrigin,
+        lane_wait: LaneWait,
+        ask: ClipAsk,
+    ) -> HolderGate {
+        let mut prints = self.prints_for(provider, external_id, holder);
+        let (built, imitated, reads) = AcoustIdRateLimiter::with_class(
+            LookupClass::for_origin(origin),
+            self.build_heart_gate_for(
+                provider,
+                external_id,
+                holder,
+                origin,
+                &mut prints,
+                None,
+                None,
+                Some(&lane_wait),
+                ask,
+            ),
+        )
+        .await;
+        self.keep_prints(provider, external_id, &holder.user, prints);
+        // Only a song heart's gate notes its checks: every one of its builds clears the person's
+        // older notes, and only one whose clip could ask everything writes.
+        if origin == AcquisitionOrigin::Heart {
+            self.note_checks(external_id, &holder.user, &reads, ask.music_brainz);
+        }
+        HolderGate {
+            start: start_of(built),
+            imitated,
+        }
+    }
+
+    fn keep_tries(&self, provider: &str, external_id: &str, user: &str, tries: &[String]) {
+        let Some(parts) = self.heart.get() else {
+            return;
+        };
+        for record in parts.holds.records_for(&track_base_key(provider, external_id)) {
+            parts.holds.update(&record.key(), |kept| {
+                for holder in kept
+                    .holders
+                    .iter_mut()
+                    .filter(|holder| holder.user.trim().eq_ignore_ascii_case(user.trim()))
+                {
+                    for video in tries {
+                        add_try(&mut holder.imitation_tries, video);
+                    }
+                }
+            });
+        }
+    }
+
     async fn build_for_track(
         &self,
         provider: &str,
@@ -1301,6 +2362,7 @@ impl HeartGates for DownloadVerificationService {
         holder: &Holder,
         origin: AcquisitionOrigin,
         r: &HeardRecording,
+        track_seconds: Option<i32>,
     ) -> GateStart {
         let mut prints = self.prints_for(provider, external_id, holder);
         let built = AcoustIdRateLimiter::with_class(
@@ -1313,6 +2375,7 @@ impl HeartGates for DownloadVerificationService {
                 holder.heard.clone(),
                 &mut prints,
                 Some(r.clone()),
+                track_seconds,
             ),
         )
         .await;
@@ -1355,7 +2418,7 @@ impl HeartGates for DownloadVerificationService {
                 let r = gate.r.clone().unwrap_or_default();
                 let track = AlbumGateTrack {
                     title: r.title.clone(),
-                    duration_seconds: gate.heard_seconds,
+                    duration_seconds: as_i32(&gate.expected_seconds),
                     ..Default::default()
                 };
                 album_gates::album_verdict(TrackCheck {
@@ -1403,11 +2466,31 @@ impl HeartGates for DownloadVerificationService {
         let Some(waiting) = record.waiting_for else {
             return;
         };
-        let heard = record
+        let holder = record
             .holders
             .iter()
-            .find(|holder| holder.user.trim().eq_ignore_ascii_case(user.trim()))
-            .and_then(|holder| holder.heard.clone());
+            .find(|holder| holder.user.trim().eq_ignore_ascii_case(user.trim()));
+        let heard = holder.and_then(|holder| holder.heard.clone());
+        // A hold that waits on the shim keeps, with its holder, the video their wait asks about
+        // (the video they heard, the video a copy they heard was made from, or the one their
+        // imitation waits on), and joins the shim's rounds with it; with no video known it joins
+        // with none.
+        if waiting == WaitingFor::Shim {
+            let video = holder.and_then(|holder| parts.samples.shim_video_of(holder));
+            if let Some(video) = &video {
+                parts.holds.update(&key, |kept| {
+                    for known in kept
+                        .holders
+                        .iter_mut()
+                        .filter(|known| known.user.trim().eq_ignore_ascii_case(user.trim()))
+                    {
+                        known.shim_video = Some(video.clone());
+                    }
+                });
+            }
+            parts.samples.wait_for_shim_video(&key, user, video.as_deref());
+            return;
+        }
         // A hold a file's label check left: its question is asked again until it answers, as a
         // gate's own question is.
         let question = (waiting == WaitingFor::MusicBrainz)
@@ -1436,9 +2519,26 @@ impl HeartGates for DownloadVerificationService {
         let key = key.to_string();
         match waiting_for {
             WaitingFor::Shim => {
-                if let Some(video) = heard.and_then(|heard| heard.source.video_id()) {
-                    parts.samples.wait_for_shim(&key, user, video);
+                // The holder as the hold keeps them, with the record the caller read in place of
+                // theirs: the stored video, the heard video, a copy's video, or the imitation's.
+                let mut holder = parts
+                    .holds
+                    .get(&key)
+                    .and_then(|record| {
+                        record
+                            .holders
+                            .into_iter()
+                            .find(|known| known.user.trim().eq_ignore_ascii_case(user.trim()))
+                    })
+                    .unwrap_or_else(|| Holder {
+                        user: user.to_string(),
+                        ..Default::default()
+                    });
+                if let Some(heard) = heard {
+                    holder.heard = Some(heard.clone());
                 }
+                let video = parts.samples.shim_video_of(&holder);
+                parts.samples.wait_for_shim_video(&key, user, video.as_deref());
             }
             WaitingFor::AcoustId => {
                 let resume = self.resume.lock().clone();
@@ -1481,12 +2581,22 @@ impl HeartGates for DownloadVerificationService {
         )
     }
 
+    async fn settle_expectations(&self, external_id: &str, gates: &mut [HeartGate]) {
+        let routing = self
+            .heart
+            .get()
+            .and_then(|parts| parts.registry.peek_song(external_id))
+            .map(|shared| shared.snapshot());
+        let lengths = self.length_catalog();
+        settle_gates(gates, routing.as_ref(), lengths.as_deref(), false).await;
+    }
+
     fn open_rounds(&self, acquisition_key: &str, gates: &[HeartGate]) -> Box<dyn Send> {
         let Some(parts) = self.heart.get() else {
             return Box::new(());
         };
-        // A heart never played checks its files against its stand-in's audio, kept for the round
-        // as heard audio is.
+        // A heart nobody played checks its files against the song's YouTube audio Octo streamed,
+        // kept for the round as heard audio is.
         let rounds: Vec<RoundGuard> = gates
             .iter()
             .filter_map(|gate| {
@@ -1511,6 +2621,52 @@ impl HeartGates for DownloadVerificationService {
 }
 
 impl DownloadVerificationService {
+    /// What a song heart's gate build for `user` leaves noted: only its own final checks. Every
+    /// note of the person's song goes first, of their play and of Octo's imitation, so a build
+    /// that settled without the clip (AcoustID now proves the play, the heard audio is gone, a
+    /// busy answer held it) leaves no older reading standing. Then each clip check it read, in
+    /// order: a final one is noted as the last check of its video, one that was not final notes
+    /// nothing. A check of no known video, or with no AcoustID answer to note, notes nothing, and
+    /// nothing is written by a build that could not `write` (one whose clip may not ask MusicBrainz:
+    /// it still clears, since a later check of the person's song, even one asking less, leaves the
+    /// older reading in doubt).
+    fn note_checks(&self, external_id: &str, user: &str, reads: &[GateClipRead], write: bool) {
+        let Some(parts) = self.heart.get() else {
+            return;
+        };
+        for made in [false, true] {
+            parts.checked.forget(&NoteKey::new(external_id, user, made));
+        }
+        if !write {
+            return;
+        }
+        for read in reads {
+            let key = NoteKey::new(external_id, user, read.made);
+            let Some(video) = read.read.video.clone() else {
+                continue;
+            };
+            match read.answer.filter(|_| read.read.final_check) {
+                Some(answer) => {
+                    info!(
+                        "{user}'s check of video {video} for {external_id} is final: a replay of it is not checked again for {} days",
+                        crate::services::fingerprint::checked_videos::NOTE_DAYS
+                    );
+                    parts.checked.note(
+                        key,
+                        crate::services::fingerprint::checked_videos::CheckedVideo {
+                            video,
+                            reading: read.read.reading,
+                            answer,
+                            shim_channels: read.read.shim_channels,
+                            at: parts.checked.now(),
+                        },
+                    );
+                }
+                None => parts.checked.forget(&key),
+            }
+        }
+    }
+
     /// The clip prints a holder's hold already keeps, or that their last gate took.
     fn prints_for(&self, provider: &str, external_id: &str, holder: &Holder) -> ClipPrints {
         let base =
@@ -1525,14 +2681,21 @@ impl DownloadVerificationService {
         let Some(parts) = self.heart.get() else {
             return ClipPrints::default();
         };
+        // A whole heard print is read only while the sample stored beside it is the sample of
+        // the record its holder carries.
+        let (whole_heard, whole_of) = holder_whole(holder).unzip();
         let mut prints = ClipPrints {
-            whole_heard: holder.whole_heard_print.clone(),
+            whole_heard,
+            whole_of,
             ..Default::default()
         };
         for record in parts.holds.records_for(&base) {
             let held = ClipPrints::of_hold(&record, &holder.user);
             prints.clip = prints.clip.or(held.clip);
-            prints.whole_heard = prints.whole_heard.or(held.whole_heard);
+            if prints.whole_heard.is_none() {
+                prints.whole_heard = held.whole_heard;
+                prints.whole_of = held.whole_of;
+            }
         }
         prints
     }
@@ -1580,9 +2743,12 @@ fn start_of(built: GateBuild) -> GateStart {
             line,
             question,
         },
-        GateBuild::End { gate, line } => GateStart::End { gate, line },
     }
 }
+
+#[cfg(test)]
+#[path = "download_verification_imitation_tests.rs"]
+mod imitation_tests;
 
 impl DownloadVerificationService {
     /// Files one file of a hearted album (one of a whole album's import) among its `unfilled`

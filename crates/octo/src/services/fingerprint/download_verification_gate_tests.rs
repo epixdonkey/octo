@@ -1,13 +1,14 @@
-//! The heart gate in Octo, end to end over its own fetches and lookups: a never-played heart's
-//! stand-in fetched from its pinned video, a short heard print topped up before proof 2 runs, the
-//! shim holding a heart, proof 2 refusing what AcoustID or nothing would let through, a label
+//! The heart gate in Octo, end to end over its own fetches and lookups: a short heard print topped
+//! up before proof 2 runs, the shim holding a heart, a file of the version Octo plays checked
+//! against its audio, proof 2 refusing what AcoustID or nothing would let through, a label
 //! checked through MusicBrainz while AcoustID is busy, the catalog's clip deciding with AcoustID
 //! off, and a label question MusicBrainz did not answer asked again until it resumes the hold.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use octo_core::fingerprint::heart_gate::{Acceptance, Refusal};
+use chrono::Utc;
+use octo_core::fingerprint::heart_gate::{Acceptance, ExpectedSeconds, Refusal};
 use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
 use parking_lot::Mutex;
 use wiremock::matchers::{path, query_param};
@@ -24,7 +25,6 @@ use crate::services::prefetch::heard_samples::tests::items_of;
 const VIDEO: &str = "AAAAAAAAAA1";
 const BEATLES: &str = "b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d";
 const HELP_2009: &str = "4416d38e-0f68-4c75-93b9-c1a793fccb49";
-const HELP_2009_TWIN: &str = "be4ce82b-1f7a-4f41-a7c3-0d6b6e1a2a01";
 const HELP_2015: &str = "01b6e4de-ff48-4ec0-862e-cd623c924d7b";
 const HELP_CODE: &str = "GBAYE0601465";
 
@@ -80,6 +80,8 @@ fn heard_with(rig: &GateRig, video: &str, raw: Vec<u32>, whole: bool, compressed
         heard_at: Utc::now(),
         source,
         sample_id: Some(sample_id),
+        seconds: None,
+        server_made: false,
     }
 }
 
@@ -101,13 +103,13 @@ fn waits(built: &GateBuild) -> Option<(WaitingFor, String)> {
         GateBuild::Hold {
             waiting_for, line, ..
         } => Some((*waiting_for, line.clone())),
-        GateBuild::Ready(_) | GateBuild::End { .. } => None,
+        GateBuild::Ready(_) => None,
     }
 }
 
 fn gate_of(built: GateBuild) -> HeartGate {
     match built {
-        GateBuild::Ready(gate) | GateBuild::Hold { gate, .. } | GateBuild::End { gate, .. } => gate,
+        GateBuild::Ready(gate) | GateBuild::Hold { gate, .. } => gate,
     }
 }
 
@@ -130,151 +132,6 @@ fn candidate(id: &str) -> HeartCandidate {
         labels: LabelSource::TheFile,
         identity: None,
         acquisition_key: acquisition_key("soulseek", id, false),
-    }
-}
-
-// ---- A heart never played: the pinned video's stand-in ----------------------------------------
-
-/// A search heart nobody played has no catalog R: Octo fetches the routing's pinned video once,
-/// prints it, and the one recording its answer gives that fits the song's length becomes R. The
-/// stand-in was not heard: the gate reads nothing heard, and its print is what proof 2 compares
-/// with, so a file AcoustID reads clear for R is kept only when it sounds like it.
-#[tokio::test]
-async fn a_search_heart_never_played_takes_r_from_its_pinned_videos_stand_in() {
-    let (logs, _guard) = crate::services::test_support::LogCapture::start();
-    let rig = gate_rig(GateSetup {
-        music_brainz: false,
-        ..Default::default()
-    })
-    .await;
-    rig.shim_streams(VIDEO, sound_bytes("stand-in", "stand-in-master", "stand-in"))
-        .await;
-    let clear_2015 = answer(&[(HELP_2015, "Help!", "The Beatles", 139, 40, "GBUM71505900")]);
-    rig.answers.answer("stand-in", &clear_2015);
-    let id = rig.rig.registry.register(help(Some(139), None));
-
-    let GateBuild::Ready(gate) = build(&rig, &id, None).await else {
-        panic!("the stand-in gave R");
-    };
-    let read = format!("Stand-in {VIDEO} for {id}: reference");
-    let infos = logs.at(tracing::Level::INFO);
-    assert!(infos.contains(&read), "{infos:?}");
-    assert_eq!(
-        rig.streams_of(VIDEO).await,
-        1,
-        "the pinned video was fetched once"
-    );
-    assert_eq!(gate.r.as_ref().expect("R").ids, [HELP_2015]);
-    assert_eq!(gate.reading, HeardReading::NotHeard, "a stand-in is never heard");
-    assert!(gate.heard.is_none());
-    let stand_in = gate.stand_in.clone().expect("the stand-in");
-    assert_eq!(stand_in.video_id, VIDEO);
-    assert!(stand_in.is_reference);
-
-    rig.answers.answer("file", &clear_2015);
-    let like_it = file(&rig, "like", "stand-in", "a", "file", None);
-    let check = rig
-        .service
-        .verify_for_heart(&like_it, &candidate(&id), &gate)
-        .await;
-    assert!(
-        matches!(
-            check.verdict,
-            GateVerdict::Accept {
-                by: Acceptance::Sound,
-                ..
-            }
-        ),
-        "{:?}",
-        check.verdict
-    );
-    let unlike = file(&rig, "unlike", "another-take", "b", "file", None);
-    let check = rig
-        .service
-        .verify_for_heart(&unlike, &candidate(&id), &gate)
-        .await;
-    assert_eq!(check.verdict, GateVerdict::Refuse(Refusal::DiffersFromHeard));
-}
-
-/// A search heart whose stand-in names nothing that fits the song's length, or that AcoustID does
-/// not know, has no R: it downloads nothing and holds until the person plays it once.
-#[tokio::test]
-async fn a_search_hearts_stand_in_with_nothing_that_fits_holds_until_a_play() {
-    for (body, why) in [
-        (
-            answer(&[(HELP_2015, "Help!", "The Beatles", 300, 40, "GBUM71505900")]),
-            "another length",
-        ),
-        (r#"{"status":"ok","results":[]}"#.to_string(), "no entry"),
-    ] {
-        let (logs, _guard) = crate::services::test_support::LogCapture::start();
-        let rig = gate_rig(GateSetup {
-            music_brainz: false,
-            ..Default::default()
-        })
-        .await;
-        rig.shim_streams(VIDEO, sound_bytes("stand-in", "m", "stand-in"))
-            .await;
-        rig.answers.answer("stand-in", &body);
-        let id = rig.rig.registry.register(help(Some(139), None));
-        let built = build(&rig, &id, None).await;
-        assert_eq!(
-            waits(&built),
-            Some((WaitingFor::NotYetProven, NEVER_PLAYED.to_string())),
-            "{why}"
-        );
-        let not_read = format!(
-            "Stand-in {VIDEO} for {id}: not the reference (no one recording of the song in its \
-             answer fits the song's length)"
-        );
-        let infos = logs.at(tracing::Level::INFO);
-        assert!(infos.contains(&not_read), "{why}: {infos:?}");
-        assert_eq!(rig.streams_of(VIDEO).await, 1, "{why}: the stand-in was fetched");
-        assert_eq!(rig.answers.asked(), ["stand-in"], "{why}");
-    }
-}
-
-/// A list heart's catalog R (here the song's code's two recordings) is only narrowed by its
-/// stand-in, to the one recording of R its answer gives; a stand-in that names another recording
-/// of the song leaves R as it is and is no reference for proof 2. R never becomes what a stand-in
-/// played.
-#[tokio::test]
-async fn a_list_hearts_stand_in_only_narrows_its_catalog_r() {
-    let listed: Vec<serde_json::Value> = [HELP_2009, HELP_2009_TWIN]
-        .iter()
-        .map(|id| {
-            serde_json::json!({
-                "id": id, "title": "Help!", "length": 139_000, "disambiguation": "", "isrcs": [],
-                "first-release-date": "1965-07-19",
-                "artist-credit": [{"name": "The Beatles", "artist": {"id": BEATLES, "name": "The Beatles"}}],
-            })
-        })
-        .collect();
-    let code = serde_json::json!({ "recordings": listed }).to_string();
-    for (named, narrowed, reference) in [
-        (HELP_2009, vec![HELP_2009], true),
-        (HELP_2015, vec![HELP_2009, HELP_2009_TWIN], false),
-    ] {
-        let rig = gate_rig(GateSetup::default()).await;
-        rig.music_brainz().code(HELP_CODE, &code);
-        rig.shim_streams(VIDEO, sound_bytes("stand-in", "m", "stand-in"))
-            .await;
-        rig.answers.answer(
-            "stand-in",
-            &answer(&[(named, "Help!", "The Beatles", 139, 40, HELP_CODE)]),
-        );
-        let id = rig.rig.registry.register(help(Some(139), Some(HELP_CODE)));
-        let GateBuild::Ready(gate) = build(&rig, &id, None).await else {
-            panic!("a list heart with R is ready");
-        };
-        let r = gate.r.expect("R");
-        assert_eq!(r.ids, narrowed, "a stand-in naming {named}");
-        assert_eq!(
-            gate.stand_in.expect("the stand-in").is_reference,
-            reference,
-            "{named}"
-        );
-        assert_eq!(rig.streams_of(VIDEO).await, 1);
     }
 }
 
@@ -372,8 +229,9 @@ fn heard_gate(r: HeardRecording, record: HeardRecord, reading: HeardReading) -> 
         r: Some(r),
         heard: Some(record),
         heard_seconds: None,
+        expected_seconds: ExpectedSeconds::NotComputed,
+        legacy_heard_seconds: None,
         reading,
-        stand_in: None,
     }
 }
 
@@ -530,6 +388,43 @@ async fn a_file_fpcalc_could_not_print_is_judged_without_acoust_id() {
     assert!(rig.answers.asked().is_empty(), "nothing was sent to AcoustID");
 }
 
+/// A heart's file whose lookup meets code 21 (a user key needed, none connected) is never refused
+/// as unreadable: it is judged as with AcoustID off. Another master is no refusal and keeps the
+/// heard copy; the master that played is kept as heard.
+#[tokio::test]
+async fn a_file_whose_lookup_needs_a_user_key_is_judged_without_acoust_id() {
+    let rig = gate_rig(GateSetup {
+        user_key_required: true,
+        ..Default::default()
+    })
+    .await;
+    rig.shim_streams(VIDEO, sound_bytes("-", "help-2009-master", "-"))
+        .await;
+    let gate = help_heard(&rig);
+    let other = file(&rig, "other", "help-2009", "another-master", "help", None);
+    let check = rig.service.verify_for_heart(&other, &candidate("x"), &gate).await;
+    assert_eq!(
+        check.verdict,
+        GateVerdict::Undecided(octo_core::fingerprint::heart_gate::Undecided::KeepHeardCopy)
+    );
+    let master = file(&rig, "master", "help-2009", "help-2009-master", "help", None);
+    let check = rig
+        .service
+        .verify_for_heart(&master, &candidate("x"), &gate)
+        .await;
+    assert!(
+        matches!(
+            check.verdict,
+            GateVerdict::Accept {
+                by: Acceptance::HeardMaster,
+                ..
+            }
+        ),
+        "{:?}",
+        check.verdict
+    );
+}
+
 /// Octo's own file check reads a file's length and its names for the same take: another master
 /// of the take heard, which AcoustID cannot tell from the other mix, is kept as the same take
 /// when it is as long as the song; named live, or 30 s off the song's length, the heard copy is
@@ -546,8 +441,9 @@ async fn another_master_as_long_as_the_song_is_kept_as_the_same_take() {
             (HELP_2015, "Help!", "The Beatles", 139, 300, "GBUM71505900"),
         ]),
     );
-    let lasting = |seconds: i32| HeartGate {
-        heard_seconds: Some(seconds),
+    let lasting = |seconds: u32| HeartGate {
+        heard_seconds: None,
+        expected_seconds: ExpectedSeconds::Some(seconds),
         ..help_heard(&rig)
     };
     let keep = GateVerdict::Undecided(octo_core::fingerprint::heart_gate::Undecided::KeepHeardCopy);
@@ -586,13 +482,12 @@ async fn another_master_as_long_as_the_song_is_kept_as_the_same_take() {
     assert_eq!(check.verdict, keep);
 }
 
-/// An explicit song hearted without a play, whose pinned video is the reference: a FLAC that is
-/// the pinned video's master is kept as the same recording, checked against the video's own audio
-/// fetched through the shim; another master of the song is kept as the same take, unless its own
-/// advisory tag says it is the clean edit.
+/// An explicit song hearted without a play, whose gate carries the record Octo made of the song's
+/// video: a FLAC that is that video's master is kept as the same recording, checked against the
+/// video's own audio fetched through the shim; another master of the song is kept as the same
+/// take; a clean edit, by its own advisory tag, is not provably the version Octo plays.
 #[tokio::test]
-async fn an_explicit_never_played_hearts_flac_of_the_stand_ins_master_is_kept() {
-    let (logs, _guard) = crate::services::test_support::LogCapture::start();
+async fn an_explicit_hearts_flac_of_the_version_octo_plays_is_kept() {
     let rig = gate_rig(GateSetup::default()).await;
     rig.shim_streams(VIDEO, sound_bytes("-", "help-2009-master", "-"))
         .await;
@@ -603,7 +498,7 @@ async fn an_explicit_never_played_hearts_flac_of_the_stand_ins_master_is_kept() 
             (HELP_2015, "Help!", "The Beatles", 139, 300, "GBUM71505900"),
         ]),
     );
-    let stored = heard_with(&rig, VIDEO, print_items("help-2009", 240.0), true, "stand-in");
+    let stored = heard_with(&rig, VIDEO, print_items("help-2009", 240.0), true, "made");
     let gate = HeartGate {
         user: "brandon".into(),
         origin: AcquisitionOrigin::Heart,
@@ -611,14 +506,16 @@ async fn an_explicit_never_played_hearts_flac_of_the_stand_ins_master_is_kept() 
             explicit: Some(1),
             ..r_of(HELP_2009, HELP_CODE, "Help!", "The Beatles")
         }),
-        heard: None,
-        heard_seconds: Some(200),
-        reading: HeardReading::NotHeard,
-        stand_in: Some(StandIn {
-            video_id: VIDEO.into(),
-            sample_id: stored.sample_id.clone(),
-            is_reference: true,
+        heard: Some(HeardRecord {
+            server_made: true,
+            ..stored
         }),
+        heard_seconds: None,
+        expected_seconds: ExpectedSeconds::Some(200),
+        legacy_heard_seconds: None,
+        reading: HeardReading::RStays {
+            tag: Some(HELP_2009.into()),
+        },
     };
     // Audio after the header, so the file's container gives its 200 s.
     let flac = |name: &str, master: &str| {
@@ -635,24 +532,32 @@ async fn an_explicit_never_played_hearts_flac_of_the_stand_ins_master_is_kept() 
         .service
         .verify_for_heart(&master, &candidate("help"), &gate)
         .await;
-    assert_eq!(
-        check.verdict,
-        GateVerdict::Accept {
-            by: Acceptance::HeardMaster,
-            tags: TagClaim::AsHeard,
-        }
+    assert!(
+        matches!(
+            &check.verdict,
+            GateVerdict::Accept {
+                by: Acceptance::HeardMaster,
+                tags: TagClaim::Recording { id, .. },
+            } if id == HELP_2009
+        ),
+        "{:?}",
+        check.verdict
     );
     let other = flac("other", "another-master");
     let check = rig
         .service
         .verify_for_heart(&other, &candidate("help"), &gate)
         .await;
-    assert_eq!(
-        check.verdict,
-        GateVerdict::Accept {
-            by: Acceptance::SameTake,
-            tags: TagClaim::AsHeard,
-        }
+    assert!(
+        matches!(
+            &check.verdict,
+            GateVerdict::Accept {
+                by: Acceptance::SameTake,
+                tags: TagClaim::Recording { id, .. },
+            } if id == HELP_2009
+        ),
+        "{:?}",
+        check.verdict
     );
     let clean = flac("clean", "clean-master");
     {
@@ -666,23 +571,8 @@ async fn an_explicit_never_played_hearts_flac_of_the_stand_ins_master_is_kept() 
         .await;
     assert_eq!(
         check.verdict,
-        GateVerdict::Undecided(octo_core::fingerprint::heart_gate::Undecided::NotYetProven)
+        GateVerdict::Undecided(octo_core::fingerprint::heart_gate::Undecided::KeepHeardCopy)
     );
-    // Each check against the stand-in leaves its verdict and its numbers in the log.
-    let infos = logs.at(tracing::Level::INFO);
-    let same = format!(
-        "Stand-in master for help against {}: Same (1 s median ",
-        master.display()
-    );
-    assert!(
-        infos.iter().any(|line| line.starts_with(&same)
-            && line.contains(" dB, 1 s worst ")
-            && line.contains(" dB, 0.25 s worst ")
-            && line.ends_with(" dB: the heard master)")),
-        "{infos:?}"
-    );
-    let differs = format!("Stand-in master for help against {}: Differs (", other.display());
-    assert!(infos.iter().any(|line| line.starts_with(&differs)), "{infos:?}");
 }
 
 /// With AcoustID busy for the file itself, a file that is the very master that played (A2) lands
@@ -984,7 +874,11 @@ async fn with_acoust_id_off_a_clip_fpcalc_cannot_print_holds_saying_the_sound_wa
         .respond_with(ResponseTemplate::new(200).set_body_raw(b"ab".to_vec(), "audio/mpeg"))
         .mount(&rig.shim)
         .await;
-    let record = heard_with(&rig, VIDEO, frozen_print("help-2009-240"), true, "heard");
+    // The play's stream answer said the video runs 139 s.
+    let record = HeardRecord {
+        seconds: Some(139),
+        ..heard_with(&rig, VIDEO, frozen_print("help-2009-240"), true, "heard")
+    };
     let built = build(&rig, &id, Some(record)).await;
     assert_eq!(
         waits(&built),
@@ -1007,7 +901,11 @@ async fn with_acoust_id_off_a_mrs_robinson_stream_for_help_is_refused_for_this_h
     let id = rig.rig.registry.register(help(Some(139), Some(HELP_CODE)));
     on_deezer(&rig, HELP_CODE, "Help! (Remastered 2009)", 139, "help-2009").await;
     channel(&rig, "Simon & Garfunkel - Topic").await;
-    let record = heard_with(&rig, VIDEO, frozen_print("mrsrobinson-studio-240"), true, "heard");
+    // The play's stream answer said the video runs 139 s.
+    let record = HeardRecord {
+        seconds: Some(139),
+        ..heard_with(&rig, VIDEO, frozen_print("mrsrobinson-studio-240"), true, "heard")
+    };
     let built = build(&rig, &id, Some(record)).await;
     assert_eq!(
         waits(&built),
@@ -1027,4 +925,435 @@ async fn with_acoust_id_off_a_mrs_robinson_stream_for_help_is_refused_for_this_h
         .expect("registered")
         .snapshot();
     assert!(!routing.refuses_video(VIDEO), "never for every user");
+}
+
+// ---- The channel's links, and the notes of final checks ---------------------------------------
+
+/// The walrus row with AcoustID off (on with `acoust_id_on`), the clip asking its own MusicBrainz,
+/// which keeps a channel's answers `ttl`, the heard video on a channel that does not name the
+/// Beatles, from a shim answering `features`.
+async fn walrus_rig(
+    ttl: Duration,
+    features: &str,
+    acoust_id_on: bool,
+) -> (GateRig, wiremock::MockServer, String, HeardRecord) {
+    let (music_brainz, client) =
+        crate::services::fingerprint::heart_test_support::clip_music_brainz(ttl).await;
+    let rig = gate_rig(GateSetup {
+        acoust_id_off: !acoust_id_on,
+        music_brainz: false,
+        clip_music_brainz: Some(client),
+        ..Default::default()
+    })
+    .await;
+    let (id, record) =
+        crate::services::fingerprint::heart_test_support::walrus_on_a_channel(&rig, features).await;
+    (rig, music_brainz, id, record)
+}
+
+/// [`walrus_rig`] with AcoustID off and a shim that names the channel's links.
+async fn linked_walrus(ttl: Duration) -> (GateRig, wiremock::MockServer, String, HeardRecord) {
+    walrus_rig(
+        ttl,
+        crate::services::fingerprint::heart_test_support::LINKED_SHIM,
+        false,
+    )
+    .await
+}
+
+/// `brandon`'s song heart gate, built as a hold's run builds it, letting the clip ask `ask`.
+async fn song_heart_build(
+    rig: &GateRig,
+    id: &str,
+    record: &HeardRecord,
+    ask: crate::services::fingerprint::catalog_clip::ClipAsk,
+) -> HolderGate {
+    let holder = Holder {
+        user: "brandon".into(),
+        heard: Some(record.clone()),
+        ..Default::default()
+    };
+    rig.service
+        .build_imitating(
+            "soulseek",
+            id,
+            &holder,
+            AcquisitionOrigin::Heart,
+            Arc::new(|| {}),
+            ask,
+        )
+        .await
+}
+
+/// A note of `brandon`'s own check of `video`, read unclear with AcoustID's answer `answer`, asserted
+/// fresh as the rig's notes read it.
+fn seed_note(
+    rig: &GateRig,
+    id: &str,
+    video: &str,
+    answer: crate::services::fingerprint::checked_videos::CheckedAnswer,
+) {
+    use crate::services::fingerprint::checked_videos::{CheckedVideo, NoteKey};
+    let key = NoteKey::new(id, "brandon", false);
+    rig.checked.note(
+        key.clone(),
+        CheckedVideo {
+            video: video.into(),
+            reading: ClipReading::Unclear,
+            answer,
+            shim_channels: true,
+            at: rig.checked.now(),
+        },
+    );
+    assert!(rig.checked.fresh(&key).is_some(), "the seeded note stands");
+}
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// A channel that does not name the artist passes when MusicBrainz links it to an artist with the
+/// song. While MusicBrainz does not answer, the heart holds for it on the very question, which once
+/// answered gives the reading.
+#[tokio::test]
+async fn a_linked_channel_passes_and_a_busy_musicbrainz_holds_on_its_question() {
+    let (rig, music_brainz, id, record) = linked_walrus(DAY).await;
+    Mock::given(path("/ws/2/url"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(4)
+        .with_priority(1)
+        .mount(&music_brainz)
+        .await;
+    crate::services::fingerprint::heart_test_support::links_to_artist_with(
+        &music_brainz,
+        "I Am The Walrus (Remastered 2009)",
+        276_000,
+    )
+    .await;
+    let held = build(&rig, &id, Some(record.clone())).await;
+    let GateBuild::Hold {
+        waiting_for: WaitingFor::MusicBrainz,
+        question: Some(question),
+        ..
+    } = held
+    else {
+        panic!("held for MusicBrainz on its question: {held:?}");
+    };
+    assert!(question.starts_with("url?resource="), "{question}");
+    let GateBuild::Ready(gate) = build(&rig, &id, Some(record)).await else {
+        panic!("MusicBrainz answered: this song");
+    };
+    assert_eq!(gate.reading, HeardReading::Clip(ClipReading::ThisSong));
+}
+
+/// A song heart's final check is noted by its gate's build, of the heard video; a check that comes
+/// out unclear but could change forgets it. Every other build notes nothing: a play's, an album
+/// heart's, a hearted album's track, and a rebuild that may not ask MusicBrainz, which asks nothing.
+#[tokio::test]
+async fn only_a_song_hearts_build_notes_its_final_check() {
+    use crate::services::common::HeartGates;
+    use crate::services::fingerprint::catalog_clip::ClipAsk;
+    use crate::services::fingerprint::checked_videos::{CheckedAnswer, NoteKey};
+    use crate::services::fingerprint::heart_test_support::asked_at_path;
+
+    // Nothing is kept of the channel's answers, so the second check asks again.
+    let (rig, music_brainz, id, record) = linked_walrus(Duration::ZERO).await;
+    // MusicBrainz knows no link of the channel: unclear, for good.
+    Mock::given(path("/ws/2/url"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&music_brainz)
+        .await;
+    let holder = Holder {
+        user: "brandon".into(),
+        heard: Some(record.clone()),
+        ..Default::default()
+    };
+    let key = NoteKey::new(&id, "brandon", false);
+    let builds = |origin: AcquisitionOrigin, ask: ClipAsk| {
+        let (service, holder, id) = (rig.service.clone(), holder.clone(), id.clone());
+        async move {
+            service
+                .build_imitating("soulseek", &id, &holder, origin, Arc::new(|| {}), ask)
+                .await
+        }
+    };
+
+    builds(AcquisitionOrigin::Play, ClipAsk::default()).await;
+    builds(AcquisitionOrigin::AlbumHeart, ClipAsk::default()).await;
+    HeartGates::build(
+        rig.service.as_ref(),
+        "soulseek",
+        &id,
+        &holder,
+        AcquisitionOrigin::Heart,
+    )
+    .await;
+    HeartGates::build_for_track(
+        rig.service.as_ref(),
+        "soulseek",
+        &id,
+        &holder,
+        AcquisitionOrigin::AlbumHeart,
+        &HeardRecording::default(),
+        Some(276),
+    )
+    .await;
+    assert_eq!(rig.checked.fresh(&key), None, "nothing noted yet");
+    let asked = asked_at_path(&music_brainz, "/ws/2/url").await;
+    builds(AcquisitionOrigin::Heart, ClipAsk { music_brainz: false }).await;
+    assert_eq!(rig.checked.fresh(&key), None, "a rebuild that may not ask");
+    assert_eq!(
+        asked_at_path(&music_brainz, "/ws/2/url").await,
+        asked,
+        "and it asked nothing"
+    );
+
+    let HolderGate { start, .. } = builds(AcquisitionOrigin::Heart, ClipAsk::default()).await;
+    assert!(
+        matches!(
+            start,
+            GateStart::Hold {
+                waiting_for: WaitingFor::AcoustIdOff,
+                ..
+            }
+        ),
+        "{start:?}"
+    );
+    let note = rig.checked.fresh(&key).expect("noted");
+    assert_eq!(note.video, VIDEO);
+    assert_eq!(note.reading, ClipReading::Unclear);
+    assert_eq!(note.answer, CheckedAnswer::Off);
+    assert!(note.shim_channels);
+    // A Soulseek rebuild of the heart's gate leaves the note standing.
+    HeartGates::build(
+        rig.service.as_ref(),
+        "soulseek",
+        &id,
+        &holder,
+        AcquisitionOrigin::Heart,
+    )
+    .await;
+    assert!(rig.checked.fresh(&key).is_some(), "a Soulseek rebuild keeps it");
+
+    // MusicBrainz now refuses the question: the check learns nothing, and the note goes.
+    music_brainz.reset().await;
+    Mock::given(path("/ws/2/url"))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&music_brainz)
+        .await;
+    rig.service
+        .build_imitating(
+            "soulseek",
+            &id,
+            &holder,
+            AcquisitionOrigin::Heart,
+            Arc::new(|| {}),
+            ClipAsk::default(),
+        )
+        .await;
+    assert_eq!(
+        rig.checked.fresh(&key),
+        None,
+        "a later check that could change forgets it"
+    );
+}
+
+/// A rebuild that may not ask MusicBrainz clears the person's older note, as every later check of
+/// their song does, and writes none, even where its own read is final (a shim too old to name
+/// links); the same builds that may ask write.
+#[tokio::test]
+async fn a_rebuild_that_may_not_ask_clears_and_never_writes() {
+    use crate::services::fingerprint::catalog_clip::ClipAsk;
+    use crate::services::fingerprint::checked_videos::{CheckedAnswer, NoteKey};
+    use crate::services::fingerprint::heart_test_support::OLD_SHIM;
+
+    // A rebuild whose read is not final clears the older note.
+    let (rig, music_brainz, id, record) = linked_walrus(Duration::ZERO).await;
+    Mock::given(path("/ws/2/url"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&music_brainz)
+        .await;
+    let key = NoteKey::new(&id, "brandon", false);
+    seed_note(&rig, &id, "an-earlier1", CheckedAnswer::Off);
+    song_heart_build(&rig, &id, &record, ClipAsk { music_brainz: false }).await;
+    assert_eq!(rig.checked.count(), 0, "cleared, nothing written");
+    song_heart_build(&rig, &id, &record, ClipAsk::default()).await;
+    assert_eq!(
+        rig.checked.fresh(&key).map(|note| note.video).as_deref(),
+        Some(VIDEO),
+        "a build that may ask writes"
+    );
+
+    // A shim too old to name links: the read is final either way; only a build that may ask notes.
+    let (old, _music_brainz, id, record) = walrus_rig(Duration::ZERO, OLD_SHIM, false).await;
+    let key = NoteKey::new(&id, "brandon", false);
+    song_heart_build(&old, &id, &record, ClipAsk { music_brainz: false }).await;
+    assert_eq!(old.checked.count(), 0, "not written");
+    song_heart_build(&old, &id, &record, ClipAsk::default()).await;
+    assert_eq!(old.checked.count(), 1, "written");
+    let note = old
+        .checked
+        .fresh(&key)
+        .expect("fresh while the shim still names no links");
+    assert!(!note.shim_channels);
+}
+
+/// A song heart build that settles without reading the clip leaves no older note of the person's
+/// standing: AcoustID does not answer, so it holds for AcoustID; or AcoustID names the recording
+/// that played, so the gate is ready.
+#[tokio::test]
+async fn a_build_that_never_reads_the_clip_forgets_the_old_note() {
+    use crate::services::fingerprint::catalog_clip::ClipAsk;
+    use crate::services::fingerprint::checked_videos::{CheckedAnswer, NoteKey};
+
+    for proves in [false, true] {
+        let (rig, music_brainz, id, record) = walrus_rig(
+            Duration::ZERO,
+            crate::services::fingerprint::heart_test_support::LINKED_SHIM,
+            true,
+        )
+        .await;
+        if proves {
+            rig.answers.answer(
+                "heard",
+                &answer(&[(
+                    "c0ffee00-0000-4000-8000-000000000001",
+                    "I Am the Walrus",
+                    "The Beatles",
+                    276,
+                    40,
+                    WALRUS_CODE,
+                )]),
+            );
+        } else {
+            rig.answers.status("heard", 503);
+        }
+        seed_note(&rig, &id, VIDEO, CheckedAnswer::Answered);
+        let HolderGate { start, .. } = song_heart_build(&rig, &id, &record, ClipAsk::default()).await;
+        match (&start, proves) {
+            (GateStart::Ready(gate), true) => {
+                assert!(
+                    !matches!(gate.reading, HeardReading::Clip(_)),
+                    "{:?}",
+                    gate.reading
+                )
+            }
+            (
+                GateStart::Hold {
+                    waiting_for: WaitingFor::AcoustId,
+                    ..
+                },
+                false,
+            ) => {}
+            other => panic!("proves {proves}: {other:?}"),
+        }
+        assert_eq!(
+            music_brainz.received_requests().await.unwrap_or_default().len(),
+            0,
+            "the clip was never read"
+        );
+        assert_eq!(
+            rig.checked.fresh(&NoteKey::new(&id, "brandon", false)),
+            None,
+            "proves {proves}"
+        );
+    }
+}
+
+/// Another song or take read from a copy fetched ahead refuses the video the copy was made from,
+/// for this heart: the copy's own source names none.
+#[tokio::test]
+async fn another_take_from_a_copy_refuses_the_video_it_was_made_from() {
+    use crate::services::prefetch::{AheadSidecar, file_name, prepare_folder, write_sidecar};
+
+    let rig = gate_rig(GateSetup {
+        acoust_id_off: true,
+        music_brainz: false,
+        ..Default::default()
+    })
+    .await;
+    let id = rig.rig.registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("The Beatles".into()),
+        title: Some("I Am The Walrus (Remastered 2009)".into()),
+        duration: Some(276),
+        isrc: Some(WALRUS_CODE.into()),
+        you_tube_id: Some(VIDEO.into()),
+        ..Default::default()
+    });
+    on_deezer(
+        &rig,
+        WALRUS_CODE,
+        "I Am The Walrus (Remastered 2009)",
+        276,
+        "walrus-2009",
+    )
+    .await;
+    let folder = rig.dir.path().join("prefetch");
+    prepare_folder(&folder).expect("made");
+    let copy_file = folder.join(file_name("soulseek", &id, "m4a"));
+    std::fs::write(&copy_file, b"x").expect("written");
+    let ready_at = Utc::now();
+    write_sidecar(
+        &copy_file,
+        &AheadSidecar {
+            provider: "soulseek".into(),
+            external_id: id.clone(),
+            ready_at: Some(ready_at),
+            video_id: Some(VIDEO.into()),
+            ..Default::default()
+        },
+    )
+    .expect("written");
+    let source = HeardSource::Copy {
+        key: format!("soulseek:{id}"),
+        ready_at: Some(ready_at),
+        source_file: None,
+    };
+    assert_eq!(rig.rig.samples.copy_video(&source).as_deref(), Some(VIDEO));
+    let sample_id = sample_id_of(&source);
+    rig.rig.samples.store(
+        &sample_id,
+        &HeardPrints {
+            raw: frozen_print("mrsrobinson-studio-240"),
+            compressed: "heard".into(),
+            seconds: 240,
+            whole: true,
+            reaches_end: true,
+        },
+        None,
+    );
+    let record = HeardRecord {
+        heard_at: Utc::now(),
+        source,
+        sample_id: Some(sample_id),
+        seconds: Some(276),
+        server_made: false,
+    };
+    let built = build(&rig, &id, Some(record.clone())).await;
+    assert_eq!(
+        waits(&built),
+        Some((WaitingFor::AcoustIdOff, ANOTHER_SONG_OR_TAKE.to_string()))
+    );
+    let gate = gate_of(built);
+    let r = gate.r.clone().expect("R");
+    assert!(
+        rig.rejected
+            .is_denied_for_heart(&id, &r, Some(YOUTUBE_PEER), Some(VIDEO)),
+        "the copy's video is refused for this heart"
+    );
+    // The song heart's build notes the check, fresh while the refusals themselves hold the video.
+    song_heart_build(
+        &rig,
+        &id,
+        &record,
+        crate::services::fingerprint::catalog_clip::ClipAsk::default(),
+    )
+    .await;
+    let note = rig
+        .checked
+        .fresh(&crate::services::fingerprint::checked_videos::NoteKey::new(
+            &id, "brandon", false,
+        ))
+        .expect("fresh while the video is refused");
+    assert_eq!(note.reading, ClipReading::AnotherSongOrTake);
+    assert_eq!(note.video, VIDEO);
 }

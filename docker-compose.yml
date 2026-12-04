@@ -69,11 +69,16 @@ services:
       Subsonic__FolderTemplateSingles: ${FOLDER_TEMPLATE_SINGLES:-}
       Subsonic__FolderTemplateCompilations: ${FOLDER_TEMPLATE_COMPILATIONS:-}
       Subsonic__DownloadSource: ${DOWNLOAD_SOURCE:-Soulseek}
+      # The file every YouTube download lands as: Opus or M4A (YouTube's own audio, kept as it
+      # comes), or MP3 (encoded again, a little worse).
+      Subsonic__YouTubeDownloadFormat: ${YOUTUBE_DOWNLOAD_FORMAT:-Opus}
       Subsonic__UseLocalStaging: ${USE_LOCAL_STAGING:-false}
       Subsonic__ExplicitFilter: ${EXPLICIT_FILTER:-All}
       Subsonic__CacheDurationHours: ${CACHE_DURATION_HOURS:-1}
       Subsonic__EnableExternalPlaylists: ${ENABLE_EXTERNAL_PLAYLISTS:-false}
       Subsonic__EnableSearchDiscovery: ${ENABLE_SEARCH_DISCOVERY:-true}
+      # Wait for exact song lengths: search, and getSong when a song starts, wait up to
+      # SEARCH_DURATION_WAIT_MS for the length of the audio that plays. false: getSong never waits.
       Subsonic__WaitForSearchDurations: ${WAIT_FOR_SEARCH_DURATIONS:-true}
       Subsonic__SearchDurationWaitMs: ${SEARCH_DURATION_WAIT_MS:-1000}
       Subsonic__SearchLastFmWaitMs: ${SEARCH_LASTFM_WAIT_MS:-1000}
@@ -122,7 +127,9 @@ services:
       Soulseek__DownloadTimeoutSeconds: ${SLSKD_DOWNLOAD_TIMEOUT_SECONDS:-180}
       # Fingerprint every finished download and identify it before it joins the
       # library. A peer that sends a different recording gets that file remembered
-      # and never tried again. On by default; Octo brings its own AcoustID key.
+      # and never tried again. On by default; Octo brings its own AcoustID application
+      # key, and from January 1, 2027 needs your free AcoustID account, connected once
+      # on the dashboard (Soulseek, Verify downloads).
       Soulseek__VerifyDownloads: ${SLSKD_VERIFY_DOWNLOADS:-true}
       # Never download a cover, a karaoke backing track or an instrumental, even
       # when a title asks for one, and leave such outside songs out of search,
@@ -148,8 +155,9 @@ services:
       # by song only for what it lacks. false is the old song by song walk.
       Soulseek__AlbumFolders: ${SLSKD_ALBUM_FOLDERS:-true}
       # Send AcoustID the fingerprints you confirmed with Keep, so the next person gets a
-      # confident match. Needs your personal AcoustID key (acoustid.org, after signing in).
+      # confident match. Needs your connected AcoustID account, or a pasted user key.
       Soulseek__SubmitConfirmedFingerprints: ${ACOUSTID_SUBMIT:-false}
+      # A user key used in place of a connected AcoustID account. Usually left blank.
       Soulseek__AcoustIdUserApiKey: ${ACOUSTID_USER_KEY:-}
 
       # ----- existing Lidarr (optional heart-download source) -----
@@ -472,7 +480,7 @@ services:
       - ytdlp-cache:/root/.cache/yt-dlp
       # Persistent duration cache DB (see META_DB_PATH above).
       - ytshim-cache:/var/lib/ytshim
-      # Shared music root so YouTube-MP3 downloads (DownloadSource=YouTube) land
+      # Shared music root so the shim's own downloads (DownloadSource=YouTube) land
       # where Navidrome scans; same host dir Octo and slskd mount, so dest paths
       # line up across containers.
       - ${DOWNLOAD_PATH:-./downloads}:/music
@@ -607,6 +615,11 @@ services:
       ND_MUSICFOLDER: /music
       ND_DATAFOLDER: /data
       ND_LOGLEVEL: info
+      # Navidrome answers an error when its song list sorted by id is read past
+      # 50,000 songs, and Octo reads that list to check the library. This raises
+      # that limit (Navidrome's own setting for it), so a library of 51,000
+      # songs or more reads whole.
+      ND_DEVOFFSETOPTIMIZE: "1073741824"
       # Creates the user "admin" with this password the first time Navidrome
       # starts, so there is no setup page to click through. Navidrome runs this
       # only once, on an empty data folder, and never changes an existing
@@ -640,10 +653,10 @@ services:
     # VERSION (CI checks it), so every release gets its own Mornye image ready.
     # SPOTIFLAC_BUILD_CONTEXT builds it from somewhere else, such as ./mornye in a checkout
     # that is not a release yet.
-    image: octo-mornye:2026.11.15
+    image: octo-mornye:2026.12.02
     pull_policy: never
     build:
-      context: ${SPOTIFLAC_BUILD_CONTEXT:-https://github.com/winters27/octo.git#2026.11.15:mornye}
+      context: ${SPOTIFLAC_BUILD_CONTEXT:-https://github.com/winters27/octo.git#2026.12.02:mornye}
       args:
         # Blank: the Mornye image mornye/Dockerfile pins.
         MORNYE_IMAGE: ${SPOTIFLAC_IMAGE:-}

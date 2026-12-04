@@ -1,6 +1,6 @@
 //! Tests for the pure heart gate over answers built in the recorded shape: the heard answer's
-//! branches, R becoming the heard recording, a never-played heart's stand-in, A0's identity, the
-//! label rules, the import rule, and the gate's order with the facts it asks for.
+//! branches, R becoming the heard recording, A0's identity, the label rules, the import rule, and
+//! the gate's order with the facts it asks for.
 
 use std::path::Path;
 
@@ -99,10 +99,13 @@ fn gate(reading: HeardReading) -> HeartGate {
             heard_at: Utc.with_ymd_and_hms(2026, 10, 28, 12, 0, 0).unwrap(),
             source: heard_video(),
             sample_id: Some("sample-1".into()),
+            seconds: Some(139),
+            server_made: false,
         }),
         heard_seconds: Some(139),
+        expected_seconds: ExpectedSeconds::Some(139),
+        legacy_heard_seconds: None,
         reading,
-        stand_in: None,
     }
 }
 
@@ -379,51 +382,6 @@ fn r_becomes_d_and_its_duplicates_and_tags_d_only_on_a_clear_reading() {
     let (r, tag) = became(&lone, &dominant, &[], &catalog, MATCH_SCORE);
     assert_eq!(tag, None);
     assert!(r.from_unclear);
-}
-
-#[test]
-fn a_stand_in_narrows_a_catalog_r_only_to_its_own_recordings() {
-    let r = help_r();
-    let read = |recordings| read_stand_in(&answer(recordings), &r, Some(139), MATCH_SCORE);
-    let inside = read(vec![
-        help(HELP_2009, &[ISRC_2009], 60),
-        help(HELP_2015, &[ISRC_2015], 40),
-    ]);
-    assert_eq!(
-        inside.recording.map(|found| found.id),
-        Some(HELP_2009.to_string())
-    );
-    assert!(inside.is_reference);
-    let outside = read(vec![
-        help(HELP_2015, &[ISRC_2015], 60),
-        help(HELP_2009, &[ISRC_2009], 40),
-    ]);
-    assert_eq!(outside.recording, None);
-    assert!(outside.is_reference);
-    let another = read(vec![wonderwall(900), help(HELP_2009, &[ISRC_2009], 5)]);
-    assert_eq!(another.recording, None);
-    assert!(!another.is_reference);
-}
-
-#[test]
-fn a_stand_in_gives_a_search_heart_its_r_when_the_length_fits() {
-    let r = HeardRecording {
-        title: "Help!".into(),
-        artist: "The Beatles".into(),
-        ..Default::default()
-    };
-    let timed = AnswerRecording {
-        duration_seconds: Some(140.5),
-        ..help(HELP_2015, &[ISRC_2015], 60)
-    };
-    let stand_in = answer(vec![timed, help(HELP_2009, &[ISRC_2009], 40)]);
-    let fits = read_stand_in(&stand_in, &r, Some(139), MATCH_SCORE);
-    assert_eq!(fits.recording.map(|found| found.id), Some(HELP_2015.to_string()));
-    assert!(fits.is_reference);
-    let too_long = read_stand_in(&stand_in, &r, Some(200), MATCH_SCORE);
-    assert_eq!(too_long.recording, None);
-    assert!(!too_long.is_reference);
-    assert!(read_stand_in(&stand_in, &r, None, MATCH_SCORE).is_reference);
 }
 
 #[test]
@@ -1128,16 +1086,6 @@ fn proof_two_refuses_only_against_a_reference_that_is_the_song() {
         }
     );
     assert!(asked.is_empty());
-    let stood_in = |is_reference| HeartGate {
-        stand_in: Some(StandIn {
-            video_id: "pinned".into(),
-            sample_id: None,
-            is_reference,
-        }),
-        ..never_played()
-    };
-    assert_eq!(verdict_of(&stood_in(true), at(0.30), None), differs);
-    assert_ne!(verdict_of(&stood_in(false), at(0.30), None), differs);
     assert_eq!(
         verdict_of(
             &gate(HeardReading::Clip(ClipReading::AnotherSongOrTake)),
@@ -1480,6 +1428,7 @@ fn an_edit_is_not_the_same_take() {
     assert_eq!(verdict_of(&gate, long(None), Some(HeardMaster::Differs)), KEEP);
     let unknown_song = HeartGate {
         heard_seconds: None,
+        expected_seconds: ExpectedSeconds::None,
         ..r_stays()
     };
     assert_eq!(
@@ -1729,15 +1678,6 @@ fn the_exact_acceptances_and_acoustid_off_are_unchanged() {
     let (verdict, asked) = settle(&never_played(), off(), None);
     assert_eq!(verdict, NOT_YET);
     assert!(asked.is_empty());
-    let stood_in = HeartGate {
-        stand_in: Some(StandIn {
-            video_id: "pinned".into(),
-            sample_id: None,
-            is_reference: true,
-        }),
-        ..never_played()
-    };
-    assert_eq!(verdict_of(&stood_in, off(), None), NOT_YET);
     assert_eq!(verdict_of(&heard, off(), Some(HeardMaster::Differs)), KEEP);
     assert_eq!(
         verdict_of(
@@ -1766,56 +1706,6 @@ fn the_exact_acceptances_and_acoustid_off_are_unchanged() {
 }
 
 // ---- The same take of a heart never played ----------------------------------------------------
-
-fn stood_in(is_reference: bool) -> HeartGate {
-    HeartGate {
-        stand_in: Some(StandIn {
-            video_id: "pinned".into(),
-            sample_id: Some("pinned-sample".into()),
-            is_reference,
-        }),
-        ..never_played()
-    }
-}
-
-/// Another master of the song for a heart never played, its print `distance` from the stand-in's,
-/// as long as the catalog's track, with no version named.
-fn near_the_stand_in(distance: f64) -> FileFacts {
-    FileFacts {
-        heard_distance: Some(distance),
-        ..another_master()
-    }
-}
-
-/// A heart never played whose pinned video is the reference: a file up to the match line from the
-/// stand-in's print, AcoustID unable to tell the masters apart, is the same take; over it (0.27)
-/// proof 2 refuses it as before, and with no distance it is still not yet proven. The stand-in
-/// decides alone, once its master was asked.
-#[test]
-fn a_never_played_hearts_file_near_its_reference_stand_in_is_the_same_take() {
-    let differs = Some(HeardMaster::Differs);
-    let (verdict, asked) = settle(&stood_in(true), near_the_stand_in(0.15), differs);
-    assert_eq!(verdict, same_take());
-    assert_eq!(asked, [Need::HeardMaster]);
-    assert_eq!(
-        verdict_of(&stood_in(true), near_the_stand_in(0.27), None),
-        GateVerdict::Refuse(Refusal::DiffersFromHeard)
-    );
-    assert_eq!(
-        verdict_of(&stood_in(true), near_the_stand_in(0.23), differs),
-        same_take()
-    );
-    let no_distance = FileFacts {
-        heard_distance: None,
-        ..another_master()
-    };
-    assert_eq!(verdict_of(&stood_in(true), no_distance, differs), NOT_YET);
-    // A stand-in that is not the reference leaves it to the file's own reading.
-    assert_eq!(
-        verdict_of(&stood_in(false), near_the_stand_in(0.30), None),
-        same_take()
-    );
-}
 
 /// A heart never played with no reference stand-in: a file AcoustID reads ambiguous with one of
 /// R's recordings among it, or clear against an R built on a reading that was not clear, is the
@@ -1919,7 +1809,6 @@ fn a_never_played_heart_is_not_yet_proven_without_the_same_take() {
         ..listed()
     };
     assert_eq!(verdict_of(&never_played(), off.clone(), None), NOT_YET);
-    assert_eq!(verdict_of(&stood_in(true), off, None), NOT_YET);
 }
 
 /// The never-played fallback keeps the lone-submission rule: R's recording among the file's
@@ -1944,161 +1833,218 @@ fn a_never_played_hearts_fallback_needs_two_submissions_for_r() {
     assert_eq!(verdict_of(&never_played(), lone, None), NOT_YET);
 }
 
-// ---- The stand-in's master for a heart never played -------------------------------------------
+/// Help! as AcoustID may name it in Japanese, under The Beatles' own MusicBrainz id.
+fn help_in_japanese(sources: i64) -> AnswerRecording {
+    recording("hp-jp", "ヘルプ", (BEATLES.0, "ビートルズ"), &[], sources)
+}
 
-/// A never-played heart of an explicit song with a reference stand-in.
-fn explicit_stood_in() -> HeartGate {
-    HeartGate {
-        r: Some(HeardRecording {
-            explicit: Some(explicit_status::EXPLICIT),
-            ..help_r()
-        }),
-        ..stood_in(true)
+/// A heard answer led by a recording outside R whose names are in another script than R's song
+/// cannot say whether another song played, even at most of the weight: the catalog's clip
+/// decides. R never becomes such a recording, and becomes it once R's MusicBrainz names and
+/// recording titles say it is the song.
+#[test]
+fn cant_tell_goes_to_the_clip() {
+    let r = help_r();
+    assert_eq!(
+        read_heard_answer(
+            &answered(vec![help_in_japanese(995), help(HELP_2009, &[ISRC_2009], 5)]),
+            &r,
+            MATCH_SCORE
+        ),
+        HeardAnswerReading::NeedsClip
+    );
+    let named = HeardRecording {
+        ids: Vec::new(),
+        duplicates: Vec::new(),
+        title: "Help!".into(),
+        ..help_r()
+    };
+    assert_eq!(
+        read_heard_answer(&answered(vec![help_in_japanese(995)]), &named, MATCH_SCORE),
+        HeardAnswerReading::NeedsClip
+    );
+    let told = HeardRecording {
+        artist_names: vec!["ビートルズ".into()],
+        mb_titles: vec!["ヘルプ".into()],
+        ..named
+    };
+    let became_to = read_heard_answer(&answered(vec![help_in_japanese(995)]), &told, MATCH_SCORE);
+    assert!(
+        matches!(&became_to, HeardAnswerReading::Becomes(recording) if recording.id == "hp-jp"),
+        "{became_to:?}"
+    );
+}
+
+/// A label naming another recording whose names are in another script than R's song still
+/// refuses: it names another recording, never another song, so the heard master is asked first
+/// and a file it does not pass is refused by its label. A label naming another song in R's own
+/// script refuses at once.
+#[test]
+fn a_cross_script_label_still_refuses() {
+    let r = help_r();
+    let code = "JPTO09912345";
+    let japanese = recording("hp-jp", "ヘルプ", (BEATLES.0, "ビートルズ"), &[code], 3);
+    let mut recordings = clustered();
+    recordings.push(japanese.clone());
+    recordings.push(recording("y1", "Yesterday", BEATLES, &[], 2));
+    let file = |id: &str| with_recording_id(answered(recordings.clone()), id);
+    let reading = read_answer(&answer(recordings.clone()), &r, MATCH_SCORE);
+    let mut known = file("hp-jp");
+    known
+        .current_recordings
+        .push(("hp-jp".into(), MusicBrainzFact::Known("hp-jp".into())));
+    assert_eq!(
+        check_labels(Some(&reading), &known, &r),
+        LabelCheck::NamesAnother { other_song: false }
+    );
+    assert_eq!(
+        check_labels(Some(&reading), &with_isrc(AcoustIdOutcome::Busy, code), &r),
+        LabelCheck::NamesAnother { other_song: false },
+        "a code only the Japanese recording carries"
+    );
+    let mut listed = with_isrc(AcoustIdOutcome::Busy, code);
+    listed
+        .isrc_recordings
+        .push((code.into(), MusicBrainzFact::Known(vec![japanese])));
+    assert_eq!(
+        check_labels(None, &listed, &r),
+        LabelCheck::NamesAnother { other_song: false },
+        "the code's recording as MusicBrainz lists it"
+    );
+    let (verdict, asked) = settle(&r_stays(), file("hp-jp"), Some(HeardMaster::Differs));
+    assert_eq!(verdict, GateVerdict::Refuse(Refusal::Label));
+    assert_eq!(asked, [Need::CurrentRecording("hp-jp".into()), Need::HeardMaster]);
+    let (verdict, asked) = settle(&r_stays(), file("y1"), None);
+    assert_eq!(verdict, GateVerdict::Refuse(Refusal::Label));
+    assert_eq!(asked, [Need::CurrentRecording("y1".into())]);
+}
+
+/// AcoustID never follows MusicBrainz's merges, so a file whose answer is led by a recording
+/// outside R whose names cannot tell whether it is R's song is asked about first, as another
+/// recording of R's song is: merged into R's recording it passes A1. A file led by another song is
+/// never asked about.
+#[test]
+fn a_cant_tell_dominant_is_asked_about_merges() {
+    let gate = r_stays();
+    let native = || vec![help_in_japanese(995), help(HELP_2009, &[ISRC_2009], 5)];
+    assert_eq!(
+        gate.judge(&facts(answered(native())), MATCH_SCORE),
+        Judgement::Needs(Need::CurrentRecording("hp-jp".into()))
+    );
+    let mut merged = facts(answered(native()));
+    merged
+        .current_recordings
+        .push(("hp-jp".into(), MusicBrainzFact::Known(HELP_2009.into())));
+    assert_eq!(
+        verdict_of(&gate, merged, Some(HeardMaster::Differs)),
+        GateVerdict::Accept {
+            by: Acceptance::Sound,
+            tags: TagClaim::Recording {
+                id: HELP_2009.into(),
+                isrcs: vec![ISRC_2009.into()],
+            },
+        }
+    );
+    let led_by_another_song = vec![wonderwall(995), help(HELP_2009, &[ISRC_2009], 5)];
+    let (verdict, asked) = settle(&gate, facts(answered(led_by_another_song)), None);
+    assert_eq!(verdict, GateVerdict::Refuse(Refusal::AnotherRecording));
+    assert!(asked.is_empty());
+}
+
+const BTS: (&str, &str) = ("0d79fe8e-ba27-4859-bb8c-2f255f346853", "BTS");
+const DYNAMITE: &str = "dynamite-0001";
+
+/// R for a heart of BTS's Dynamite.
+fn dynamite_r() -> HeardRecording {
+    HeardRecording {
+        ids: vec![DYNAMITE.into()],
+        title: "Dynamite".into(),
+        artist: "BTS".into(),
+        artist_ids: vec![BTS.0.into()],
+        ..Default::default()
     }
 }
 
-/// An explicit song hearted without a play: its file that is the stand-in's master is kept as
-/// the same recording, asked once; another master of the song near the stand-in is the same take;
-/// a clean copy, by its advisory tag or its names, is neither.
+/// Spring Day (봄날) as AcoustID names it, under BTS's own id and its Korean name.
+fn spring_day(sources: i64) -> AnswerRecording {
+    recording("spring-day", "봄날", (BTS.0, "방탄소년단"), &[], sources)
+}
+
+/// Spring Day leading the heard answer of a Dynamite heart: its names cannot tell whether it is
+/// Dynamite, so the catalog's clip decides, never the heard copy kept because R holds a tenth of
+/// the weight. The same answer led by another song named in R's own script keeps R, as before.
 #[test]
-fn an_explicit_never_played_hearts_file_that_is_the_stand_ins_master_is_kept() {
+fn a_cant_tell_dominant_goes_to_the_clip() {
+    let r = dynamite_r();
+    let led_by_spring_day = answered(vec![
+        spring_day(45),
+        wonderwall(45),
+        recording(DYNAMITE, "Dynamite", BTS, &[], 10),
+    ]);
+    assert_eq!(
+        read_heard_answer(&led_by_spring_day, &r, MATCH_SCORE),
+        HeardAnswerReading::NeedsClip
+    );
+    let butter = answered(vec![
+        recording("butter", "Butter", BTS, &[], 45),
+        wonderwall(45),
+        recording(DYNAMITE, "Dynamite", BTS, &[], 10),
+    ]);
+    assert_eq!(
+        read_heard_answer(&butter, &r, MATCH_SCORE),
+        HeardAnswerReading::RStays { tag: None }
+    );
+}
+
+/// A heart never played has no heard print to prove a take by: its file whose answer is led by
+/// Spring Day, with Dynamite's own recording beside it, holds "not yet proven" and is never kept as
+/// the same take. A file led by R's own recording, beside another mix of it, is the same take.
+#[test]
+fn a_never_played_file_led_by_a_cant_tell_recording_is_not_the_same_take() {
+    let gate = HeartGate {
+        r: Some(dynamite_r()),
+        ..never_played()
+    };
+    let file = |recordings: Vec<AnswerRecording>| FileFacts {
+        seconds: Some(SONG_SECONDS),
+        ..facts(answered(recordings))
+    };
+    let led_by_spring_day = file(vec![spring_day(50), recording(DYNAMITE, "Dynamite", BTS, &[], 3)]);
+    let (verdict, asked) = settle(&gate, led_by_spring_day, None);
+    assert_eq!(verdict, NOT_YET);
+    assert!(asked.is_empty());
+    let led_by_r = file(vec![
+        recording(DYNAMITE, "Dynamite", BTS, &[], 50),
+        recording("dynamite-mix", "Dynamite", BTS, &["KRA402000123"], 30),
+    ]);
+    assert_eq!(verdict_of(&gate, led_by_r, None), same_take());
+}
+
+/// A played heart's file whose answer is led by a recording outside R whose names cannot tell is
+/// still the same take when its print is near the heard print: only another song is refused by
+/// its names. The same file led by another song is refused.
+#[test]
+fn a_heard_file_led_by_a_cant_tell_recording_is_the_same_take() {
+    let near = |recordings: Vec<AnswerRecording>| FileFacts {
+        heard_distance: Some(0.15),
+        seconds: Some(SONG_SECONDS),
+        ..facts(answered(recordings))
+    };
     let (verdict, asked) = settle(
-        &explicit_stood_in(),
-        near_the_stand_in(0.05),
-        Some(HeardMaster::Same),
+        &r_stays(),
+        near(vec![help_in_japanese(995), help(HELP_2009, &[ISRC_2009], 5)]),
+        None,
     );
-    assert_eq!(verdict, as_heard(Acceptance::HeardMaster));
-    assert_eq!(asked, [Need::HeardMaster]);
+    assert_eq!(verdict, same_take());
+    assert_eq!(asked, [Need::CurrentRecording("hp-jp".into())]);
     assert_eq!(
         verdict_of(
-            &explicit_stood_in(),
-            near_the_stand_in(0.15),
-            Some(HeardMaster::Differs)
+            &r_stays(),
+            near(vec![wonderwall(995), help(HELP_2009, &[ISRC_2009], 5)]),
+            None
         ),
-        same_take()
-    );
-    let tagged_clean = FileFacts {
-        advisory: Some(ADVISORY_CLEAN),
-        ..near_the_stand_in(0.08)
-    };
-    assert_eq!(
-        verdict_of(&explicit_stood_in(), tagged_clean, Some(HeardMaster::Differs)),
-        NOT_YET
-    );
-    let folder_clean = FileFacts {
-        heard_distance: Some(0.08),
-        ..named("Help!", "Help! (Clean)")
-    };
-    assert_eq!(
-        verdict_of(&explicit_stood_in(), folder_clean, Some(HeardMaster::Differs)),
-        NOT_YET
-    );
-    // The stand-in's master accepts what AcoustID has no entry for, as a played heart's does.
-    let empty = FileFacts {
-        answer: AcoustIdOutcome::Answered(AcoustIdAnswer::default()),
-        ..near_the_stand_in(0.05)
-    };
-    assert_eq!(
-        verdict_of(&explicit_stood_in(), empty.clone(), Some(HeardMaster::Same)),
-        as_heard(Acceptance::HeardMaster)
-    );
-    assert_eq!(
-        verdict_of(&explicit_stood_in(), empty, Some(HeardMaster::Differs)),
-        GateVerdict::Refuse(Refusal::NoEntry)
-    );
-    // A shim that did not answer for the stand-in's audio holds for it.
-    assert_eq!(
-        verdict_of(
-            &explicit_stood_in(),
-            near_the_stand_in(0.05),
-            Some(HeardMaster::Busy)
-        ),
-        GateVerdict::Hold(WaitingFor::Shim)
-    );
-}
-
-/// A song not marked explicit: the stand-in's master accepts ahead of the same take, and when it
-/// is another master the same take still keeps a file near the stand-in.
-#[test]
-fn the_stand_ins_master_runs_ahead_of_the_same_take() {
-    assert_eq!(
-        verdict_of(&stood_in(true), near_the_stand_in(0.15), Some(HeardMaster::Same)),
-        as_heard(Acceptance::HeardMaster)
-    );
-    assert_eq!(
-        verdict_of(
-            &stood_in(true),
-            near_the_stand_in(0.15),
-            Some(HeardMaster::Differs)
-        ),
-        same_take()
-    );
-    for gone in [HeardMaster::Undecided, HeardMaster::HeardGone] {
-        assert_eq!(
-            verdict_of(&stood_in(true), near_the_stand_in(0.15), Some(gone)),
-            same_take(),
-            "{gone:?}"
-        );
-    }
-}
-
-/// The stand-in's master is never asked for without a reference stand-in, for a file AcoustID did
-/// not read, for another song, a label naming another recording, a length off the song's or a
-/// version word: each is judged as before.
-#[test]
-fn the_stand_ins_master_is_asked_only_where_it_could_keep_the_file() {
-    let never_asked = |gate: &HeartGate, facts: FileFacts| {
-        let (verdict, asked) = settle(gate, facts, None);
-        assert!(!asked.contains(&Need::HeardMaster), "{asked:?}");
-        verdict
-    };
-    assert_eq!(never_asked(&never_played(), near_the_stand_in(0.15)), same_take());
-    assert_eq!(
-        never_asked(&stood_in(false), near_the_stand_in(0.15)),
-        same_take()
-    );
-    let explicit_unstood = HeartGate {
-        stand_in: None,
-        ..explicit_stood_in()
-    };
-    assert_eq!(
-        never_asked(&explicit_unstood, near_the_stand_in(0.05)),
-        same_take()
-    );
-    let off = FileFacts {
-        answer: AcoustIdOutcome::Off,
-        ..near_the_stand_in(0.05)
-    };
-    assert_eq!(never_asked(&explicit_stood_in(), off), NOT_YET);
-    let another_song = FileFacts {
-        answer: answered(vec![wonderwall(900), help(HELP_2009, &[ISRC_2009], 5)]),
-        ..near_the_stand_in(0.05)
-    };
-    assert_eq!(
-        never_asked(&explicit_stood_in(), another_song),
         GateVerdict::Refuse(Refusal::AnotherRecording)
     );
-    let labeled = FileFacts {
-        labels: FileLabels {
-            isrcs: vec![ISRC_2015.into()],
-            recording_id: None,
-        },
-        ..near_the_stand_in(0.05)
-    };
-    assert_eq!(
-        never_asked(&explicit_stood_in(), labeled),
-        GateVerdict::Refuse(Refusal::Label)
-    );
-    let long = FileFacts {
-        seconds: Some(SONG_SECONDS + 30.0),
-        ..near_the_stand_in(0.05)
-    };
-    assert_eq!(never_asked(&explicit_stood_in(), long), NOT_YET);
-    let live = FileFacts {
-        heard_distance: Some(0.05),
-        ..named("Help! (Live)", "Help!")
-    };
-    assert_eq!(never_asked(&explicit_stood_in(), live), NOT_YET);
 }
 
 /// R carries the song's explicit mark, and keeps it when it becomes the recording that played.
@@ -2112,4 +2058,77 @@ fn r_keeps_the_songs_explicit_mark_when_it_becomes_what_played() {
     let dominant = weighed(&answer, HELP_2009);
     let (r, _) = became(&answer, &dominant, &[], &catalog, MATCH_SCORE);
     assert_eq!(r.explicit, Some(explicit_status::EXPLICIT));
+}
+
+/// A file the heard print proves is held to the heard audio's own length: a radio edit heard at
+/// 139 s keeps its same take though the catalog's track runs 200 s. While the heard length is
+/// unknown, the expectation stands in.
+#[test]
+fn a_file_proven_by_the_heard_print_is_held_to_the_heard_length() {
+    let edit = HeartGate {
+        heard_seconds: Some(139),
+        expected_seconds: ExpectedSeconds::Some(200),
+        ..r_stays()
+    };
+    assert_eq!(
+        verdict_of(&edit, another_master(), Some(HeardMaster::Differs)),
+        same_take()
+    );
+    let unknown_heard = HeartGate {
+        heard_seconds: None,
+        ..edit.clone()
+    };
+    assert_eq!(
+        verdict_of(&unknown_heard, another_master(), Some(HeardMaster::Differs)),
+        KEEP
+    );
+    let expected_only = HeartGate {
+        heard_seconds: None,
+        expected_seconds: ExpectedSeconds::Some(139),
+        ..r_stays()
+    };
+    assert_eq!(
+        verdict_of(&expected_only, another_master(), Some(HeardMaster::Differs)),
+        same_take()
+    );
+}
+
+/// A heart never played is held to the expectation alone: the catalog's track is what the person
+/// chose.
+#[test]
+fn a_never_played_heart_is_held_to_the_expectation() {
+    let listed = || FileFacts {
+        heard_distance: None,
+        ..another_master()
+    };
+    let expected = HeartGate {
+        heard_seconds: Some(200),
+        expected_seconds: ExpectedSeconds::Some(139),
+        ..never_played()
+    };
+    assert_eq!(verdict_of(&expected, listed(), None), same_take());
+    let other = HeartGate {
+        heard_seconds: Some(139),
+        expected_seconds: ExpectedSeconds::Some(200),
+        ..never_played()
+    };
+    assert_eq!(verdict_of(&other, listed(), None), NOT_YET);
+    let unknown = HeartGate {
+        expected_seconds: ExpectedSeconds::NotComputed,
+        ..never_played()
+    };
+    assert_eq!(verdict_of(&unknown, listed(), None), NOT_YET);
+}
+
+/// R keeps the catalog track's length when it becomes the recording that played.
+#[test]
+fn r_keeps_the_catalog_tracks_length_when_it_becomes_what_played() {
+    let catalog = HeardRecording {
+        catalog_seconds: Some(526),
+        ..help_r()
+    };
+    let answer = answer(clustered());
+    let dominant = weighed(&answer, HELP_2009);
+    let (r, _) = became(&answer, &dominant, &[], &catalog, MATCH_SCORE);
+    assert_eq!(r.catalog_seconds, Some(526));
 }

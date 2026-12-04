@@ -1025,7 +1025,7 @@ impl RequestService {
         if request.state != RequestState::Failed || request.quality != RequestQuality::Flac {
             return Err(RequestError::new(
                 50,
-                "Only a FLAC request that failed can be tried as MP3.",
+                "Only a FLAC request that failed can be tried from YouTube.",
             ));
         }
         let facts = RequestFacts {
@@ -1565,6 +1565,7 @@ impl RequestFetcher for LiveRequestFetcher {
                         Fetched::Failed("Lidarr took the song for the shared library.".into())
                     }
                     Ok(TrackOutcome::Failed(reason)) => Fetched::Failed(reason),
+                    Ok(TrackOutcome::TakenBack) => Fetched::Failed("The heart on it was taken back.".into()),
                     // A request never holds: what it would wait for is why it could not be got.
                     Ok(TrackOutcome::Held(waiting)) => Fetched::Failed(
                         crate::services::common::heart_acquisition_coordinator::waiting_line(waiting)
@@ -1598,7 +1599,9 @@ impl RequestFetcher for LiveRequestFetcher {
             Ok(path) => Fetched::Landed(path),
             Err(e) => {
                 let reason = e.to_string();
-                self.tracker.fail(provider, external_id, Some(&reason));
+                // The requester misses the song; another person's want of it stays open.
+                self.tracker
+                    .fail_wants(provider, external_id, &[user.to_string()], Some(&reason));
                 fetched_failure(&e)
             }
         }

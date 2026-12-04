@@ -36,12 +36,14 @@ use super::rejections::RejectionStore;
 use super::replacement_handoff::{
     BeforeReveal, OnRevealed, ReplacementHandoff, ReplacementRejectedException,
 };
+use super::stamp_written::{StampTarget, Stamper, same_second, time_of};
 use super::upgrade_queue::{KEPT_BUSY, KeptFor, KeptRechecks, MornyeHold, OriginalSound};
 use super::upgrade_sources::{SourcesOut, UpgradeSources};
-use super::{NavidromeSongPathResolver, ResolvedSongFile};
+use super::{EditWritten, NavidromeSongPathResolver, ResolvedSongFile};
 use crate::services::common::download_picks::AnywaySong;
 use crate::services::common::{SoundDeny, StarOnArrival, TrackAcquisitionQueue};
 use crate::services::cover_art::{CoverUpgradeWorker, RejectedCovers};
+use crate::services::family::store_file;
 use crate::services::fingerprint::acoust_id_rate_limiter::LookupClass;
 use crate::services::fingerprint::heard_master_check::{HeardAudio, HeardMasterCheck};
 use crate::services::library::library_tag_edits::{self, song_tag_fields};
@@ -52,7 +54,125 @@ use crate::services::soulseek::soulseek_link::{OFFLINE_TEXT, SoulseekLinkState};
 use crate::services::soulseek::{
     ExternalIdRegistry, ISoulseekLink, RejectedPeerRegistry, SoulseekMetadataService,
 };
+use octo_core::common::SongIdentity;
 use octo_core::fingerprint::heart_gate::HeardMaster;
+use octo_core::fingerprint::heart_gate::{
+    AcquisitionOrigin, ExpectedSeconds, HeardReading, HeardRecording, HeartGate,
+};
+
+use crate::services::fingerprint::DownloadVerificationService;
+use crate::services::fingerprint::catalog_clip::ClipPrints;
+use crate::services::fingerprint::download_verification_service::GateBuild;
+use crate::services::soulseek::rejected_peer_registry::SongScope;
+
+/// What the catalog says a replacement's song is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogR {
+    /// R, as a gate builds it from the catalog and MusicBrainz.
+    Known(HeardRecording),
+    /// MusicBrainz or the catalog did not answer.
+    Busy,
+    /// Nothing builds R here: the song is not known, or no gate is built.
+    Unknown,
+}
+
+/// Where a replacement's R comes from: the catalog's identity of its song.
+#[async_trait::async_trait]
+pub trait ReplacementIdentity: Send + Sync {
+    /// R of the song `external_id` of `provider`, for `user`, asked on the replacement's lane.
+    /// `seconds`: the length the action states, the heart song's expectation when it is positive.
+    async fn catalog_r(
+        &self,
+        provider: &str,
+        external_id: &str,
+        user: &str,
+        seconds: Option<u32>,
+    ) -> CatalogR;
+}
+
+#[async_trait::async_trait]
+impl ReplacementIdentity for DownloadVerificationService {
+    async fn catalog_r(
+        &self,
+        provider: &str,
+        external_id: &str,
+        user: &str,
+        seconds: Option<u32>,
+    ) -> CatalogR {
+        let mut prints = ClipPrints::default();
+        match self
+            .build_heart_gate_with(
+                provider,
+                external_id,
+                user,
+                AcquisitionOrigin::Replacement,
+                None,
+                &mut prints,
+                None,
+                seconds.and_then(|seconds| i32::try_from(seconds).ok()),
+            )
+            .await
+        {
+            GateBuild::Ready(gate) => gate.r.map_or(CatalogR::Unknown, CatalogR::Known),
+            GateBuild::Hold { .. } => CatalogR::Busy,
+        }
+    }
+}
+
+/// R of a replacement's own gate, and whether the import rule holds its file to it. None when a
+/// heart's kept gate judges the copy (`kept`), or nothing builds R. Better quality takes the
+/// original's own recording when its sound reads clear (`original_clear`, with its MusicBrainz
+/// duplicates), held by the import rule; every other replacement the catalog's R, held by the
+/// import rule only for a Wrong version. With MusicBrainz or the catalog not answering, R is the
+/// routing's names (`named`), marked as names only.
+pub(crate) fn replacement_r(
+    action: LibraryAction,
+    kept: bool,
+    original_clear: Option<&HeardRecording>,
+    catalog: CatalogR,
+    named: HeardRecording,
+) -> Option<(HeardRecording, bool)> {
+    if kept {
+        return None;
+    }
+    if action == LibraryAction::BetterQuality
+        && let Some(original) = original_clear
+    {
+        return Some((original.clone(), true));
+    }
+    let import_rule = action == LibraryAction::WrongVersion;
+    match catalog {
+        CatalogR::Known(r) => Some((r, import_rule)),
+        CatalogR::Busy => Some((
+            HeardRecording {
+                names_only: true,
+                ..named
+            },
+            import_rule,
+        )),
+        CatalogR::Unknown => None,
+    }
+}
+
+/// Refuses `peer`'s `file` for the song `scope` names, and says which refusal this action made
+/// for Put back to lift. None when the file was refused for that song already, so this action
+/// refused nothing.
+pub(crate) fn denied_source(
+    rejected: &RejectedPeerRegistry,
+    scope: &SongScope,
+    peer: String,
+    file: String,
+    reason: &str,
+    track: &str,
+) -> Option<DeniedSource> {
+    let already = rejected.is_denied_for_song(Some(scope), Some(&peer), Some(&file));
+    rejected.deny_for_song(scope, Some(&peer), Some(&file), reason, track);
+    (!already).then(|| DeniedSource {
+        username: peer,
+        filename: file,
+        scope: Some(scope.heart()),
+    })
+}
 
 /// Told the provider and external id of the replacement download the moment it is queued, so the
 /// upgrade queue can follow that download's progress.
@@ -80,6 +200,10 @@ pub struct LibraryActionRequest {
     /// song's version apart by sound: the copy is fetched as it is, and refused only when it is
     /// the very master of the song's file.
     pub picked: bool,
+    /// The name the action's record is written under (Library actions history, the dashboard's
+    /// trash and the apps' getLibraryTrash read it). The allowlist and every other gate still
+    /// read `username`.
+    pub journal_name: JournalName,
 }
 
 impl LibraryActionRequest {
@@ -94,6 +218,7 @@ impl LibraryActionRequest {
             only_source: None,
             anyway: None,
             picked: false,
+            journal_name: JournalName::Asker,
         }
     }
 
@@ -106,6 +231,30 @@ impl LibraryActionRequest {
     pub fn with_credential(mut self, credential: Option<SubsonicCredential>) -> Self {
         self.credential = credential;
         self
+    }
+}
+
+/// The name a library action's record is written under.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum JournalName {
+    /// The person the request acts as, as every record was written before.
+    #[default]
+    Asker,
+    /// The name given, or nobody: a replacement Octo started after someone's download, whose
+    /// asker is shown only while Show who asked is on, so a record written while it is off stays
+    /// unnamed.
+    Shown(Option<String>),
+}
+
+impl JournalName {
+    /// The record's username for a request acting as `asker`: nobody is "", as a record that
+    /// names nobody always read.
+    fn username(&self, asker: &str) -> String {
+        match self {
+            JournalName::Asker => asker.to_string(),
+            JournalName::Shown(Some(name)) => name.clone(),
+            JournalName::Shown(None) => String::new(),
+        }
     }
 }
 
@@ -208,13 +357,18 @@ pub type ShowsAt = Arc<dyn Fn(String, String) -> BoxFuture<'static, bool> + Send
 /// Asks Navidrome for a forced scan. Tests set it; otherwise the library service.
 pub type ForceScan = Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>;
 
-/// The executor's seams, which tests change: the history poll, its attempts, `ShowsAt` and
-/// `ForceScan`.
+/// What Navidrome answered for this id at this file: Some(true) shown, Some(false) answered and
+/// not shown, None no readable answer. Tests set it; otherwise the resolver.
+pub type AnswersAt = Arc<dyn Fn(String, String) -> BoxFuture<'static, Option<bool>> + Send + Sync>;
+
+/// The executor's seams, which tests change: the history poll, its attempts, `ShowsAt`,
+/// `AnswersAt` and `ForceScan`.
 #[derive(Clone)]
 pub struct ExecutorSeams {
     pub history_poll: Duration,
     pub history_attempts: i32,
     pub shows_at: Option<ShowsAt>,
+    pub answers_at: Option<AnswersAt>,
     pub force_scan: Option<ForceScan>,
 }
 
@@ -224,6 +378,7 @@ impl Default for ExecutorSeams {
             history_poll: Duration::from_secs(15),
             history_attempts: 40,
             shows_at: None,
+            answers_at: None,
             force_scan: None,
         }
     }
@@ -324,6 +479,10 @@ pub struct LibraryActionExecutor {
     master: OnceLock<Arc<HeardMasterCheck>>,
     /// The library's version check, which Check version hands each request to.
     version_checker: OnceLock<Arc<dyn super::version_check::VersionChecker>>,
+    /// Where a replacement's R comes from.
+    identities: OnceLock<Arc<dyn ReplacementIdentity>>,
+    /// Told of each file whose title is written in place.
+    edit_written: OnceLock<Arc<EditWritten>>,
     /// What the last Check version requests found, newest first.
     version_checks: Mutex<std::collections::VecDeque<String>>,
 }
@@ -435,6 +594,24 @@ fn describe(action: LibraryAction) -> &'static str {
     }
 }
 
+/// The length a replacement is checked against, as the action states it: the picked song's for
+/// Replace anyway (`anyway` is `Some` with that song's length, which may be unknown), the
+/// original file's for Better quality; none for Wrong song and Wrong version, which the catalog
+/// chain answers. A Replace anyway with no known length states none: the original's is another
+/// take's.
+pub(crate) fn carried_length(
+    action: LibraryAction,
+    anyway: Option<Option<i32>>,
+    original: Option<i32>,
+) -> Option<u32> {
+    let stated = match (anyway, action) {
+        (Some(stated), _) => stated,
+        (None, LibraryAction::BetterQuality) => original,
+        _ => None,
+    };
+    stated.filter(|s| *s > 0).and_then(|s| u32::try_from(s).ok())
+}
+
 impl LibraryActionExecutor {
     /// Marks the files at `paths` busy for a fix made outside the executor, so no library action
     /// runs on them meanwhile, and none of them twice. None, and nothing marked, when one is
@@ -468,6 +645,11 @@ impl LibraryActionExecutor {
     /// A copy picked for a Wrong version that is the very master of the file it was to replace.
     pub const SAME_AS_REJECTED: &'static str =
         "This copy is the same recording as the one you said is the wrong version";
+    /// The allowlist skip of a request whose record names nobody ([`JournalName::Shown`] with no
+    /// name), as the dashboard's Better quality page shows it.
+    pub const ASKER_NOT_ALLOWED: &'static str = "The person who asked is not on the allowlist.";
+    /// [`Self::ASKER_NOT_ALLOWED`] as the apps' getUpgrades shows it, to the person whose job it is.
+    pub const YOU_NOT_ALLOWED: &'static str = "You are not on the allowlist.";
 
     pub fn new(parts: LibraryActionExecutorParts) -> Self {
         LibraryActionExecutor {
@@ -491,6 +673,8 @@ impl LibraryActionExecutor {
             kept: OnceLock::new(),
             master: OnceLock::new(),
             version_checker: OnceLock::new(),
+            identities: OnceLock::new(),
+            edit_written: OnceLock::new(),
             version_checks: Mutex::new(std::collections::VecDeque::new()),
             seams: Mutex::new(ExecutorSeams::default()),
         }
@@ -510,6 +694,11 @@ impl LibraryActionExecutor {
         let _ = self.fixer.set(fixer);
     }
 
+    /// Notes every file whose title is written in place in `written`. Once only.
+    pub fn use_edit_written(&self, written: Arc<EditWritten>) {
+        let _ = self.edit_written.set(written);
+    }
+
     /// Judges every Better quality of a file a heart kept by that heart's own gate, and reads what
     /// a Wrong song's or Wrong version's original sounds like. Once only.
     pub fn use_kept_rechecks(&self, kept: Arc<KeptRechecks>) {
@@ -520,6 +709,11 @@ impl LibraryActionExecutor {
     /// Once only.
     pub fn use_master(&self, master: Arc<HeardMasterCheck>) {
         let _ = self.master.set(master);
+    }
+
+    /// Builds every replacement's own gate R from `identities`. Once only.
+    pub fn use_replacement_r(&self, identities: Arc<dyn ReplacementIdentity>) {
+        let _ = self.identities.set(identities);
     }
 
     /// Hands every Check version request to the library's version check.
@@ -631,10 +825,13 @@ impl LibraryActionExecutor {
                 .reconcile(Some(&move |path: &str| quarantine.restore(path, None).moved));
         }
         if !settings.is_allowed(Some(&request.username)) {
-            return Ok(LibraryActionOutcome::said(
-                LibraryActionState::Skipped,
-                format!("{} is not on the allowlist.", request.username),
-            ));
+            // The skip reaches the job's detail on the Better quality page, so a name the record
+            // keeps back stays out of it too.
+            let detail = match &request.journal_name {
+                JournalName::Shown(None) => Self::ASKER_NOT_ALLOWED.to_string(),
+                _ => format!("{} is not on the allowlist.", request.username),
+            };
+            return Ok(LibraryActionOutcome::said(LibraryActionState::Skipped, detail));
         }
 
         let enabled = settings
@@ -1278,60 +1475,6 @@ impl LibraryActionExecutor {
         key: &str,
         music_root: &str,
     ) -> Replaced {
-        // A Wrong song or a Wrong version is decided by what the original's own sound says, read
-        // once before anything is downloaded: what it clearly is, or for a Wrong song the song it
-        // is, is refused again. A Wrong version AcoustID cannot tell apart from another mix, or
-        // does not know at all, downloads nothing; the person picks the copy they want in Find
-        // songs.
-        let mut deny = None;
-        if matches!(
-            request.action,
-            LibraryAction::WrongSong | LibraryAction::WrongVersion
-        ) && !request.picked
-        {
-            match self.original_sound(request, original).await {
-                OriginalSound::Clear(recording) => deny = Some(SoundDeny::Recordings(recording)),
-                OriginalSound::Ambiguous(song) if request.action == LibraryAction::WrongSong => {
-                    deny = Some(SoundDeny::Song(song));
-                }
-                OriginalSound::Ambiguous(_) | OriginalSound::Unknown | OriginalSound::Empty
-                    if request.action == LibraryAction::WrongVersion =>
-                {
-                    info!(
-                        "Library action {}: AcoustID cannot tell '{} - {}' apart from another version; nothing is downloaded",
-                        action_name(request.action),
-                        original.artist,
-                        original.title
-                    );
-                    return Replaced {
-                        outcome: LibraryActionOutcome::said(
-                            LibraryActionState::Skipped,
-                            Self::WRONG_VERSION_FIND_SONGS,
-                        ),
-                        quarantine_path: None,
-                        new_path: None,
-                        arrived: None,
-                    };
-                }
-                // Not answered is not an answer: the action stays open for its next try.
-                OriginalSound::Busy => {
-                    return Replaced {
-                        outcome: LibraryActionOutcome::said(LibraryActionState::Failed, KEPT_BUSY),
-                        quarantine_path: None,
-                        new_path: None,
-                        arrived: None,
-                    };
-                }
-                _ => {}
-            }
-        }
-        if request.action == LibraryAction::WrongSong
-            && let Some(denied) = self.blacklist_source(original, request).await
-        {
-            // Kept on the action's entry, so Put back lifts exactly this denial.
-            self.journal.set_denied_source(key, denied);
-        }
-
         // A file a heart kept (as heard, or anyway) is replaced only by a copy proven against it:
         // its own gate, from what it remembers of that heart, is the one every candidate meets.
         let kept = match (request.action, self.kept.get()) {
@@ -1363,6 +1506,128 @@ impl LibraryActionExecutor {
                 };
             }
         };
+
+        // A Wrong song or a Wrong version is decided by what the original's own sound says, read
+        // once before anything is downloaded: what it clearly is, or for a Wrong song the song it
+        // is, is refused again. A Wrong version AcoustID cannot tell apart from another mix, or
+        // does not know at all, downloads nothing; the person picks the copy they want in Find
+        // songs.
+        let mut deny = None;
+        if matches!(
+            request.action,
+            LibraryAction::WrongSong | LibraryAction::WrongVersion
+        ) && !request.picked
+        {
+            match self.original_sound(request, original).await {
+                OriginalSound::Clear(recording) => deny = Some(SoundDeny::Recordings(recording)),
+                OriginalSound::Ambiguous { song, recordings }
+                    if request.action == LibraryAction::WrongSong =>
+                {
+                    deny = Some(SoundDeny::Song { recordings, song });
+                }
+                OriginalSound::Ambiguous { .. } | OriginalSound::Unknown | OriginalSound::Empty
+                    if request.action == LibraryAction::WrongVersion =>
+                {
+                    info!(
+                        "Library action {}: AcoustID cannot tell '{} - {}' apart from another version; nothing is downloaded",
+                        action_name(request.action),
+                        original.artist,
+                        original.title
+                    );
+                    return Replaced {
+                        outcome: LibraryActionOutcome::said(
+                            LibraryActionState::Skipped,
+                            Self::WRONG_VERSION_FIND_SONGS,
+                        ),
+                        quarantine_path: None,
+                        new_path: None,
+                        arrived: None,
+                    };
+                }
+                // Not answered is not an answer: the action stays open for its next try.
+                OriginalSound::Busy => {
+                    return Replaced {
+                        outcome: LibraryActionOutcome::said(LibraryActionState::Failed, KEPT_BUSY),
+                        quarantine_path: None,
+                        new_path: None,
+                        arrived: None,
+                    };
+                }
+                _ => {}
+            }
+        }
+        // Better quality is held to the original's own recording when its sound reads clear.
+        let original_clear = if request.action == LibraryAction::BetterQuality && kept_gate.is_none() {
+            match self.original_sound(request, original).await {
+                OriginalSound::Clear(recording) => Some(recording),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        // The replacement's song, minted before anything is refused for it or judged: its id is
+        // what a refusal of the original's source and every candidate's check are for. Replaced
+        // anyway, the download looks for, and checks the copy against, the song the person picked
+        // it as, which is the plain song when the library file is another take.
+        let routing = match &request.anyway {
+            Some(song) => {
+                info!(
+                    "Library action {}: replacing '{} - {}' anyway for {}, held to '{}'{} and to no quality check",
+                    action_name(request.action),
+                    original.artist,
+                    original.title,
+                    request.username,
+                    song.title,
+                    song.length
+                        .map_or_else(String::new, |length| format!(", {length} s long")),
+                );
+                SoulseekRouting {
+                    kind: RoutingKind::Song,
+                    artist: Some(original.artist.clone()),
+                    title: Some(song.title.clone()),
+                    album: song.album.clone(),
+                    duration: song.length,
+                    replaces_library_file: true,
+                    ..Default::default()
+                }
+            }
+            None => SoulseekRouting {
+                kind: RoutingKind::Song,
+                artist: Some(original.artist.clone()),
+                title: Some(original.title.clone()),
+                album: Some(original.album.clone()),
+                duration: original.duration_seconds,
+                replaces_library_file: true,
+                ..Default::default()
+            },
+        };
+        let external_id = self.ids.register(routing.clone());
+        let scope = SongScope::of_routing(SoulseekMetadataService::PROVIDER_NAME, &external_id, &routing);
+        // The length this action states, worked out once: the replacement's own gate and the
+        // request carry the same value.
+        let carried = carried_length(
+            request.action,
+            request.anyway.as_ref().map(|song| song.length),
+            original.duration_seconds,
+        );
+        let own_gate = self
+            .replacement_gate(
+                request,
+                &external_id,
+                kept_gate.is_some(),
+                original_clear.as_ref(),
+                &routing,
+                carried,
+            )
+            .await;
+
+        if request.action == LibraryAction::WrongSong
+            && let Some(denied) = self.blacklist_source(original, request, &scope).await
+        {
+            // Kept on the action's entry, so Put back lifts exactly this denial.
+            self.journal.set_denied_source(key, denied);
+        }
 
         // Read while the original is in place: Navidrome built this song's ids from these tags.
         let identity = KeptIdentityTags::read(
@@ -1399,41 +1664,6 @@ impl LibraryActionExecutor {
 
         let mut handoff: Option<Arc<ReplacementHandoff>> = None;
         let attempt: Result<Option<String>, Arc<anyhow::Error>> = async {
-            // Replaced anyway: the download looks for, and checks the copy against, the song the
-            // person picked it as, which is the plain song when the library file is another take.
-            let routing = match &request.anyway {
-                Some(song) => {
-                    info!(
-                        "Library action {}: replacing '{} - {}' anyway for {}, held to '{}'{} and to no quality check",
-                        action_name(request.action),
-                        original.artist,
-                        original.title,
-                        request.username,
-                        song.title,
-                        song.length
-                            .map_or_else(String::new, |length| format!(", {length} s long")),
-                    );
-                    SoulseekRouting {
-                        kind: RoutingKind::Song,
-                        artist: Some(original.artist.clone()),
-                        title: Some(song.title.clone()),
-                        album: song.album.clone(),
-                        duration: song.length,
-                        replaces_library_file: true,
-                        ..Default::default()
-                    }
-                }
-                None => SoulseekRouting {
-                    kind: RoutingKind::Song,
-                    artist: Some(original.artist.clone()),
-                    title: Some(original.title.clone()),
-                    album: Some(original.album.clone()),
-                    duration: original.duration_seconds,
-                    replaces_library_file: true,
-                    ..Default::default()
-                },
-            };
-            let external_id = self.ids.register(routing);
             if let Some(listener) = &request.on_replacement_queued {
                 let told = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     listener(SoulseekMetadataService::PROVIDER_NAME, &external_id)
@@ -1467,11 +1697,7 @@ impl LibraryActionExecutor {
             // Soulseek first, then Lidarr, for Better quality with both set up.
             let sources = self.sources_for(request.action, request.only_source).await;
             let upgrade_search = request.action == LibraryAction::BetterQuality;
-            let requested_by = self
-                .settings
-                .current()
-                .subsonic
-                .record_requested_by
+            let requested_by = (!octo_core::common::dotnet::is_blank(&request.username))
                 .then_some(request.username.as_str());
             let mut attempt = 0;
             // The file a replacement's check left waiting for AcoustID's bulk turn, with the labels
@@ -1489,11 +1715,16 @@ impl LibraryActionExecutor {
                 // a heart kept is replaced only by a copy that heart's own gate passes.
                 let completion = self.acquisitions.enqueue_denying(
                     deny.clone(),
+                    own_gate.as_ref().is_some_and(|(_, import_rule)| *import_rule),
                     Some(match &kept_gate {
                         Some(_) => octo_core::fingerprint::heart_gate::AcquisitionOrigin::Heart,
                         None => octo_core::fingerprint::heart_gate::AcquisitionOrigin::Replacement,
                     }),
-                    kept_gate.iter().cloned().collect(),
+                    kept_gate
+                        .iter()
+                        .cloned()
+                        .chain(own_gate.iter().map(|(gate, _)| gate.clone()))
+                        .collect(),
                     crate::services::common::HeldFiles::of(
                         std::mem::take(&mut waiting),
                         std::mem::take(&mut waiting_lidarr),
@@ -1510,6 +1741,7 @@ impl LibraryActionExecutor {
                     requested_by,
                     upgrade_search,
                     handoff.clone(),
+                    carried,
                 );
                 let outcome = completion.wait().await;
                 // A file a heart kept is never held for: a copy its gate cannot judge now (AcoustID
@@ -1622,11 +1854,7 @@ impl LibraryActionExecutor {
                         original.title
                     );
                     let quarantined = quarantine_path();
-                    if !self.settings.current().library_actions.keep_replaced_originals
-                        && let Some(path) = &quarantined
-                    {
-                        try_delete(path);
-                    }
+                    self.settle_original(quarantined.as_deref(), &revealed);
                     return Replaced {
                         outcome: LibraryActionOutcome::said(
                             LibraryActionState::Applied,
@@ -1729,11 +1957,7 @@ impl LibraryActionExecutor {
             }
         }
         let quarantined = quarantine_path();
-        if !self.settings.current().library_actions.keep_replaced_originals
-            && let Some(path) = &quarantined
-        {
-            try_delete(path);
-        }
+        self.settle_original(quarantined.as_deref(), &replacement);
         Replaced {
             outcome: LibraryActionOutcome::said(
                 LibraryActionState::Applied,
@@ -1768,13 +1992,26 @@ impl LibraryActionExecutor {
         if let Some(album) = &album {
             changes.insert(song_tag_fields::ALBUM.to_string(), Some(album.clone()));
         }
+        let size_before = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
+        let time_before = time_of(Path::new(path));
         let written = library_tag_edits::write(Path::new(path), &changes);
+        // The tag library has closed the file: its time is set before anything else, so the
+        // fingerprints read later see the stamped time.
+        let stamped = written
+            .changed
+            .then(|| Stamper::default().stamp(StampTarget::Path, Path::new(path), time_before));
         if let Some(error) = &written.error {
             warn!(
                 "Library action Better quality: '{} - {}' was replaced anyway, but its new title could not be written ({error})",
                 original.artist, original.title
             );
             return;
+        }
+        if let (Some(edited), Some(stamp)) = (
+            self.edit_written.get(),
+            stamped.as_ref().and_then(|stamped| stamped.stamp()),
+        ) {
+            edited.note_path(stamp, size_before);
         }
         info!(
             "Library action Better quality: '{} - {}' replaced anyway is now titled '{title}'{}",
@@ -1827,7 +2064,41 @@ impl LibraryActionExecutor {
         carry_star: bool,
     ) -> bool {
         let kept = self.wait_until_shown(&original.navidrome_id, new_path).await;
+        self.record_history(request, original, new_path, key, carry_star, kept)
+    }
 
+    /// [`Self::confirm_history_kept`] over [`Self::wait_for_answer`]: when no attempt got an
+    /// answer from Navidrome, the entry is left as it is and the answer is None, so the move can
+    /// be checked again later instead of being taken for one Navidrome did not keep.
+    pub async fn confirm_history_answer(
+        &self,
+        request: &LibraryActionRequest,
+        original: &ResolvedSongFile,
+        new_path: &str,
+        key: &str,
+        carry_star: bool,
+    ) -> Option<bool> {
+        let Some(kept) = self.wait_for_answer(&original.navidrome_id, new_path).await else {
+            info!(
+                "Navidrome gave no answer about '{} - {}' at {new_path}, so it was not checked yet",
+                original.artist, original.title
+            );
+            return None;
+        };
+        Some(self.record_history(request, original, new_path, key, carry_star, kept))
+    }
+
+    /// What Navidrome showed after a replacement goes into its entry; when it did not keep the
+    /// song as the same song, the rater's favorite is carried over. Answers `kept`.
+    fn record_history(
+        &self,
+        request: &LibraryActionRequest,
+        original: &ResolvedSongFile,
+        new_path: &str,
+        key: &str,
+        carry_star: bool,
+        kept: bool,
+    ) -> bool {
         self.journal.complete(
             key,
             LibraryActionState::Applied,
@@ -1897,6 +2168,68 @@ impl LibraryActionExecutor {
             attempt += 1;
         }
         shown
+    }
+
+    /// [`Self::wait_until_shown`]'s attempts and scans, telling Navidrome's answers apart:
+    /// Some(true) as soon as it shows `navidrome_id` at `path`, Some(false) when at least one
+    /// attempt got an answer and none showed it, None when no attempt got an answer (Navidrome
+    /// down, or no admin sign-in). With only the `ShowsAt` seam set, its answer counts as one.
+    pub async fn wait_for_answer(&self, navidrome_id: &str, path: &str) -> Option<bool> {
+        let seams = self.seams.lock().clone();
+        let mut answered = false;
+        for attempt in 0..seams.history_attempts.max(1) {
+            if attempt % 8 == 0 {
+                match &seams.force_scan {
+                    Some(scan) => {
+                        scan().await;
+                    }
+                    None => {
+                        self.library.trigger_library_scan(true).await;
+                    }
+                }
+            }
+            tokio::time::sleep(seams.history_poll).await;
+            let answer = match (&seams.answers_at, &seams.shows_at) {
+                (Some(answers_at), _) => answers_at(navidrome_id.to_string(), path.to_string()).await,
+                (None, Some(shows_at)) => Some(shows_at(navidrome_id.to_string(), path.to_string()).await),
+                (None, None) => self.resolver.answers_at(navidrome_id, path).await,
+            };
+            match answer {
+                Some(true) => return Some(true),
+                Some(false) => answered = true,
+                None => {}
+            }
+        }
+        answered.then_some(false)
+    }
+
+    /// The original a replacement took the place of, now the replacement is in: deleted when
+    /// replaced originals are not kept, else its trash note learns which file is in the library
+    /// in its place.
+    fn settle_original(&self, quarantined: Option<&str>, revealed: &str) {
+        let Some(path) = quarantined else {
+            return;
+        };
+        if !self.settings.current().library_actions.keep_replaced_originals {
+            try_delete(path);
+            return;
+        }
+        if revealed.is_empty() {
+            return;
+        }
+        let revealed = revealed.to_string();
+        if let Err(why) = store_file::blocking(|| {
+            self.quarantine
+                .update_note(path, |note| note.revealed_path = Some(revealed))
+        }) {
+            warn!("The note of {path} could not say which file took its place: {why}");
+        }
+    }
+
+    /// The trash this executor moves originals to (tests).
+    #[cfg(test)]
+    pub(crate) fn quarantine(&self) -> &Arc<LibraryActionQuarantine> {
+        &self.quarantine
     }
 
     /// Where a replacement may come from, in the order tried. Better quality uses the upgrade
@@ -2122,6 +2455,7 @@ impl LibraryActionExecutor {
         &self,
         original: &ResolvedSongFile,
         request: &LibraryActionRequest,
+        scope: &SongScope,
     ) -> Option<DeniedSource> {
         if !self.settings.current().soulseek.verify_downloads {
             return None;
@@ -2152,18 +2486,76 @@ impl LibraryActionExecutor {
             return None;
         };
 
-        // A file denied already was not denied by this action, so Put back leaves it denied.
-        let already = self.rejected_peers.is_denied(Some(&peer), Some(&file));
-        self.rejected_peers.deny(
-            Some(&peer),
-            Some(&file),
+        // Refused for the replacement's song only. A file refused for it already was not refused
+        // by this action, so Put back leaves it refused.
+        denied_source(
+            &self.rejected_peers,
+            scope,
+            peer,
+            file,
             &format!("reported as the wrong song by {}", request.username),
             &format!("{} - {}", original.artist, original.title),
-        );
-        (!already).then_some(DeniedSource {
-            username: peer,
-            filename: file,
-        })
+        )
+    }
+
+    /// The gate a replacement's file is judged by when no heart's kept gate judges it: origin
+    /// Replacement, R as [`replacement_r`] gives it from the catalog's answer for the minted song
+    /// `external_id`. With it, whether the import rule holds the file to R. `carried` is the length
+    /// the action states ([`carried_length`], worked out once beside the routing's mint): the
+    /// gate's expectation, and what its R is asked with.
+    async fn replacement_gate(
+        &self,
+        request: &LibraryActionRequest,
+        external_id: &str,
+        kept: bool,
+        original_clear: Option<&HeardRecording>,
+        routing: &SoulseekRouting,
+        carried: Option<u32>,
+    ) -> Option<(HeartGate, bool)> {
+        if kept {
+            return None;
+        }
+        let catalog = match self.identities.get() {
+            Some(identities) => {
+                identities
+                    .catalog_r(
+                        SoulseekMetadataService::PROVIDER_NAME,
+                        external_id,
+                        &request.username,
+                        carried,
+                    )
+                    .await
+            }
+            None => CatalogR::Unknown,
+        };
+        let named = HeardRecording {
+            isrcs: routing
+                .isrc
+                .as_deref()
+                .and_then(SongIdentity::normalize_isrc)
+                .into_iter()
+                .collect(),
+            title: routing.title.clone().unwrap_or_default(),
+            artist: routing.artist.clone().unwrap_or_default(),
+            ..Default::default()
+        };
+        let (r, import_rule) = replacement_r(request.action, kept, original_clear, catalog, named)?;
+        Some((
+            HeartGate {
+                user: request.username.trim().to_string(),
+                origin: AcquisitionOrigin::Replacement,
+                r: Some(r),
+                heard: None,
+                heard_seconds: None,
+                expected_seconds: match carried {
+                    Some(seconds) => ExpectedSeconds::Some(seconds),
+                    None => ExpectedSeconds::NotComputed,
+                },
+                legacy_heard_seconds: None,
+                reading: HeardReading::NotHeard,
+            },
+            import_rule,
+        ))
     }
 
     fn entry(
@@ -2185,7 +2577,7 @@ impl LibraryActionExecutor {
             ),
             action: request.action,
             navidrome_id: request.navidrome_id.clone(),
-            username: request.username.clone(),
+            username: request.journal_name.username(&request.username),
             title: resolved.map(|r| r.title.clone()).unwrap_or_default(),
             artist: resolved.map(|r| r.artist.clone()).unwrap_or_default(),
             album: resolved.map(|r| r.album.clone()).unwrap_or_default(),
@@ -2274,7 +2666,10 @@ impl Admission {
             None => true,
             Some(now) => {
                 now.len() as i64 != self.original.size_bytes
-                    || last_write_ticks(&self.original.absolute_path) != self.started_last_write
+                    || !same_second(
+                        last_write_ticks(&self.original.absolute_path),
+                        self.started_last_write,
+                    )
             }
         };
         if changed {

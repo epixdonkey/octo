@@ -9,17 +9,31 @@ use std::path::Path;
 use std::sync::Arc;
 
 use octo_core::common::dotnet::eq_ignore_case;
-use octo_core::fingerprint::heart_gate::{HeardReading, HeartGate, WaitingFor};
+use octo_core::fingerprint::heart_gate::{
+    AcquisitionOrigin, ClipReading, ExpectedSeconds, HeardReading, HeartGate, WaitingFor,
+};
 use octo_core::settings::DownloadSource;
 use tracing::{debug, info, warn};
 
-use super::{HEARD_GONE, HeartAcquisitionCoordinator, track_base_key};
+use super::{
+    HEARD_GONE, HEARD_GONE_BY_OCTO, HELD_FILE_GONE, HeartAcquisitionCoordinator, HeartTarget, VIDEO_CHANGED,
+    track_base_key,
+};
 use crate::services::common::acquisition_tracker::{AcquisitionSnapshot, key_of};
 use crate::services::common::soulseek_hold_store::{Holder, KEPT_FOR_PREFIX};
-use crate::services::common::{AcquisitionHeld, AcquisitionTarget, HeldAcquisition, HeldKind};
+use crate::services::common::{AcquisitionHeld, HeldAcquisition, HeldKind};
+use crate::services::fingerprint::checked_videos::{CheckedAnswer, NoteKey};
+use crate::services::fingerprint::download_verification_service::{
+    ANOTHER_SONG_OR_TAKE, ANOTHER_SONG_OR_TAKE_FINAL, COULD_NOT_TELL, COULD_NOT_TELL_FINAL, NEVER_PLAYED,
+    NEVER_PLAYED_OCTO_FINAL,
+};
+use crate::services::fingerprint::heard_length::recorded_seconds;
 
 /// The downloads line of a song whose keep waits for YouTube to answer for the heard video.
 pub const KEEP_WAITS_FOR_YOUTUBE: &str = "Keeping the version you heard once YouTube answers";
+/// [`KEEP_WAITS_FOR_YOUTUBE`] for the version Octo plays, which nobody heard.
+pub const KEEP_WAITS_FOR_YOUTUBE_BY_OCTO: &str =
+    "Keeping the version Octo plays for this song once YouTube answers";
 
 /// What asking to keep a held row anyway came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,12 +49,14 @@ pub enum KeepAnyway {
     NothingHeld,
 }
 
-/// What one person's downloads list shows of the holds: the rows they may keep anyway now, and how
-/// many held tracks each hearted album's row holds.
+/// What one person's downloads list shows of the holds: the rows they may keep anyway now, how
+/// many held tracks each hearted album's row holds, and the rows whose line says a replay will not
+/// change it (the line their holds keep, and the one shown in its place).
 #[derive(Debug, Clone, Default)]
 pub struct KeepMarks {
     keepable: HashSet<String>,
     held_tracks: HashMap<String, usize>,
+    lines: HashMap<String, (String, &'static str)>,
 }
 
 impl KeepMarks {
@@ -54,13 +70,35 @@ impl KeepMarks {
         self.held_tracks.get(&row_key(key)).copied()
     }
 
-    /// The row as this person sees it: Keep anyway only when they may, and an album row's count
-    /// of held tracks.
+    /// The row as this person sees it: Keep anyway only when they may, an album row's count of
+    /// held tracks, and its line ([`Self::mark_line`]).
     pub fn mark(&self, row: &mut AcquisitionSnapshot) {
         row.keep_anyway = self.keeps(&row.key);
         row.held_tracks = self
             .held_tracks(&row.key)
             .map(|held| i32::try_from(held).unwrap_or(i32::MAX));
+        self.mark_line(row);
+    }
+
+    /// The row's line says a replay will not change it while that holds for everyone in its holds
+    /// ([`HeartAcquisitionCoordinator::keep_marks`]); any other line stays as the row has it.
+    pub fn mark_line(&self, row: &mut AcquisitionSnapshot) {
+        if let Some((kept, shown)) = self.lines.get(&row_key(&row.key))
+            && row.note.as_deref() == Some(kept.as_str())
+        {
+            row.note = Some((*shown).to_string());
+        }
+    }
+}
+
+/// The line shown in place of a hold's own while a replay would not change it: could not tell,
+/// another song or take, and a heart nobody played whose imitation of a play proved nothing.
+fn final_words(kept: &str) -> Option<&'static str> {
+    match kept {
+        COULD_NOT_TELL => Some(COULD_NOT_TELL_FINAL),
+        ANOTHER_SONG_OR_TAKE => Some(ANOTHER_SONG_OR_TAKE_FINAL),
+        NEVER_PLAYED => Some(NEVER_PLAYED_OCTO_FINAL),
+        _ => None,
     }
 }
 
@@ -104,23 +142,86 @@ fn keepable_by(record: &HeldAcquisition, user: &str) -> bool {
 }
 
 impl HeartAcquisitionCoordinator {
-    /// What `user`'s downloads list shows of the holds now: each row a hold of theirs offering Keep
-    /// anyway is listed under (dropped once they asked), and each hearted album row's count of
-    /// held tracks, whoever holds them.
+    /// What `user`'s downloads list shows of the holds now, from one look at them: each row a hold
+    /// of theirs offering Keep anyway is listed under (dropped once they asked), each hearted album
+    /// row's count of held tracks, whoever holds them, and each row whose line a replay would not
+    /// change ([`Self::final_line`]).
     pub fn keep_marks(&self, user: &str) -> KeepMarks {
         let mut marks = KeepMarks::default();
         let Some(holds) = &self.extras.holds else {
             return marks;
         };
-        for record in holds.snapshot() {
+        let snapshot = holds.snapshot();
+        let mut by_row: HashMap<String, Vec<&HeldAcquisition>> = HashMap::new();
+        for record in &snapshot {
             if let Some(track) = &record.album_track {
                 *marks.held_tracks.entry(row_key(&track.album_key)).or_default() += 1;
             }
-            if !user.trim().is_empty() && keepable_by(&record, user) {
-                marks.keepable.extend(rows_of(&record));
+            if !user.trim().is_empty() && keepable_by(record, user) {
+                marks.keepable.extend(rows_of(record));
+            }
+            for row in rows_of(record) {
+                by_row.entry(row).or_default().push(record);
+            }
+        }
+        for (row, records) in by_row {
+            if let Some(line) = self.final_line(&records) {
+                marks.lines.insert(row, line);
             }
         }
         marks
+    }
+
+    /// The line a row's holds keep, and the words shown in its place while a replay would not
+    /// change it: every hold of the row keeps the same line and is a song's own hold (no album
+    /// track) whose every holder runs by their heart of the song, and each holder's note of their
+    /// last check is fresh
+    /// ([`crate::services::fingerprint::checked_videos::CheckedVideos::fresh`]). For could not
+    /// tell and another song or take,
+    /// that is their own play's note of that kind, read with AcoustID answering and a shim that
+    /// names the channel's links, of the very video they heard last; for a heart nobody played,
+    /// the note of Octo's own imitation of a play, nobody having played it since.
+    fn final_line(&self, records: &[&HeldAcquisition]) -> Option<(String, &'static str)> {
+        let checked = self.extras.checked.as_ref()?;
+        let kept = records.first()?.line.clone()?;
+        let shown = final_words(&kept)?;
+        let never_played = kept == NEVER_PLAYED;
+        for record in records {
+            if record.line.as_deref() != Some(kept.as_str())
+                || record.album_track.is_some()
+                || record.holders.is_empty()
+            {
+                return None;
+            }
+            for holder in &record.holders {
+                if super::route_origin(holder, record) != AcquisitionOrigin::Heart {
+                    return None;
+                }
+                let heard = self
+                    .current_heard(&record.external_id, holder)
+                    .filter(|heard| !heard.server_made);
+                let note = checked.fresh(&NoteKey::new(&record.external_id, &holder.user, never_played))?;
+                let fits = if never_played {
+                    heard.is_none()
+                } else {
+                    let kind = if kept == ANOTHER_SONG_OR_TAKE {
+                        matches!(note.reading, ClipReading::AnotherSongOrTake)
+                    } else {
+                        matches!(note.reading, ClipReading::Unclear | ClipReading::NoClip)
+                    };
+                    kind && note.answer == CheckedAnswer::Answered
+                        && note.shim_channels
+                        && heard
+                            .as_ref()
+                            .and_then(|heard| self.video_of(heard))
+                            .is_some_and(|video| video == note.video)
+                };
+                if !fits {
+                    return None;
+                }
+            }
+        }
+        Some((kept, shown))
     }
 
     /// Who may keep the row `key` anyway now: each person waiting in a hold of it that offers Keep
@@ -214,7 +315,9 @@ impl HeartAcquisitionCoordinator {
     /// Carries out the keeps saved in these holds, one hold after another.
     pub(crate) fn keep_saved(self: &Arc<Self>, keys: Vec<String>) {
         let coordinator = Arc::clone(self);
-        tokio::spawn(async move { coordinator.finish_keeps(keys).await });
+        self.spawn_chain(Vec::new(), Vec::new(), async move {
+            coordinator.finish_keeps(keys).await
+        });
     }
 
     /// [`Self::keep_saved`], run to its end here.
@@ -246,6 +349,7 @@ impl HeartAcquisitionCoordinator {
             if fresh.is_empty() || !self.resuming.lock().insert(key.to_string()) {
                 return;
             }
+            self.note_claim(key);
             self.carry_out(&record, &fresh).await;
             self.release_run(key);
             if self.again.lock().contains(key) {
@@ -380,15 +484,30 @@ impl HeartAcquisitionCoordinator {
         };
         let key = record.key();
         let origin = record.origin();
-        let target = self.import_target(user).unwrap_or(AcquisitionTarget::Shared);
+        let target = match self.target_for(user) {
+            HeartTarget::Library(target) => target,
+            // Their music may not be fetched now: nothing is kept, their place stays, and the row
+            // offers the keep again.
+            HeartTarget::Refused(until) => {
+                info!("The keep of {key} for {user} waits: Octo is waiting until {until}");
+                if let Some(still) = holds.update(&key, |kept| {
+                    kept.keep_requested
+                        .retain(|asker| !eq_ignore_case(asker.trim(), user))
+                }) {
+                    self.show_hold(still);
+                }
+                return;
+            }
+        };
         let gate = HeartGate {
             user: user.to_string(),
             origin,
             r: record.album_track.as_ref().map(|track| track.r.clone()),
             heard: None,
             heard_seconds: None,
+            expected_seconds: ExpectedSeconds::None,
+            legacy_heard_seconds: None,
             reading: HeardReading::NotHeard,
-            stand_in: None,
         };
         for attempt in 0..2 {
             let current = holds.get(&key).unwrap_or_else(|| record.clone());
@@ -465,7 +584,7 @@ impl HeartAcquisitionCoordinator {
     /// The song's row lets go, or is held again for another hold of the song still waiting.
     fn end_kept(&self, record: &HeldAcquisition) {
         if record.album_track.is_some() {
-            self.album_track_over(record, &[], true);
+            self.album_track_over(record, &[], true, Some(HELD_FILE_GONE));
             return;
         }
         let Some(holds) = self.extras.holds.clone() else {
@@ -513,17 +632,36 @@ impl HeartAcquisitionCoordinator {
             return;
         }
         let origin = record.origin();
-        let target = self
-            .import_target(&holder.user)
-            .unwrap_or(AcquisitionTarget::Shared);
+        let target = match self.target_for(&holder.user) {
+            HeartTarget::Library(target) => target,
+            // Their music may not be fetched now: nothing is kept, their place stays, and the row
+            // offers the keep again.
+            HeartTarget::Refused(until) => {
+                info!("The keep of {key} for {user} waits: Octo is waiting until {until}");
+                if let Some(still) = holds.update(&key, |kept| {
+                    kept.keep_requested
+                        .retain(|asker| !eq_ignore_case(asker.trim(), user.trim()))
+                }) {
+                    self.show_hold(still);
+                }
+                return;
+            }
+        };
         let gate = HeartGate {
             user: holder.user.trim().to_string(),
             origin,
             r: record.album_track.as_ref().map(|track| track.r.clone()),
             heard: holder.heard.clone(),
-            heard_seconds: None,
+            // The heard audio's own length: its record's, else the length the song knows for the
+            // heard video.
+            heard_seconds: recorded_seconds(
+                self.extras.id_registry.as_deref(),
+                &record.external_id,
+                holder.heard.as_ref(),
+            ),
+            expected_seconds: ExpectedSeconds::None,
+            legacy_heard_seconds: None,
             reading: HeardReading::OnlyHeardOrMaster,
-            stand_in: None,
         };
         for attempt in 0..2 {
             let (completion, joined) = self.direct_queue.enqueue_keeping(
@@ -543,10 +681,28 @@ impl HeartAcquisitionCoordinator {
                 }
                 Err(failure)
                     if failure.downcast_ref::<AcquisitionHeld>().is_some_and(|held| {
-                        held.waiting_for == WaitingFor::Shim && held.line == KEEP_WAITS_FOR_YOUTUBE
+                        held.waiting_for == WaitingFor::Shim
+                            && (held.line == KEEP_WAITS_FOR_YOUTUBE
+                                || held.line == KEEP_WAITS_FOR_YOUTUBE_BY_OCTO)
                     }) =>
                 {
                     self.keep_waits_for_youtube(record, &holder);
+                    return;
+                }
+                // The song plays another video than the one Octo made its record of: the keep is
+                // let go, and the row offers it again once that video is checked.
+                Err(failure)
+                    if failure
+                        .downcast_ref::<AcquisitionHeld>()
+                        .is_some_and(|held| held.line == VIDEO_CHANGED) =>
+                {
+                    info!("The song of {key} plays another video now; the keep of {user} is let go");
+                    if let Some(still) = holds.update(&key, |kept| {
+                        kept.keep_requested
+                            .retain(|asker| !eq_ignore_case(asker.trim(), user.trim()))
+                    }) {
+                        self.hold_row_for(&still);
+                    }
                     return;
                 }
                 Err(failure) if joined && attempt == 0 => {
@@ -618,7 +774,8 @@ impl HeartAcquisitionCoordinator {
             None => {
                 tracker.release_row(&record.provider, &record.external_id, &holds);
                 if let Some(line) = ended {
-                    tracker.fail(&record.provider, &record.external_id, Some(line));
+                    // Only the wants nothing else fetches for end with the keep's line.
+                    self.fail_unheld_row(&record.provider, &record.external_id, line);
                 }
             }
         }
@@ -635,6 +792,11 @@ impl HeartAcquisitionCoordinator {
             "YouTube does not answer for what {user} heard of {}; the keep waits for it",
             record.key()
         );
+        let line = if holder.heard.as_ref().is_some_and(|heard| heard.server_made) {
+            KEEP_WAITS_FOR_YOUTUBE_BY_OCTO
+        } else {
+            KEEP_WAITS_FOR_YOUTUBE
+        };
         self.file_hold(
             &record.provider,
             &record.external_id,
@@ -642,7 +804,7 @@ impl HeartAcquisitionCoordinator {
             record.origin(),
             WaitingFor::Shim,
             vec![holder.clone()],
-            KEEP_WAITS_FOR_YOUTUBE,
+            line,
             None,
             None,
             &mut Vec::new(),
@@ -681,7 +843,12 @@ impl HeartAcquisitionCoordinator {
             holder.user,
             record.key()
         );
-        self.leave_after_keep(record, holder, Some(HEARD_GONE));
+        let line = if holder.heard.as_ref().is_some_and(|heard| heard.server_made) {
+            HEARD_GONE_BY_OCTO
+        } else {
+            HEARD_GONE
+        };
+        self.leave_after_keep(record, holder, Some(line));
     }
 }
 

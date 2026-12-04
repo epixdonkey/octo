@@ -213,7 +213,8 @@ impl AlbumRig {
     }
 
     /// What `user` heard when they streamed a song: the video `HEARD`, its whole print `print`
-    /// (its frozen items and answer), the shim sending `master` as its fresh stream.
+    /// (its frozen items and answer), the shim sending `master` as its fresh stream. The play's
+    /// stream answer said the video runs 139 s, which the record keeps.
     async fn heard(&self, print: &str, master: &str) -> HeardRecord {
         self.frozen(print);
         let source = HeardSource::Video {
@@ -241,6 +242,8 @@ impl AlbumRig {
             heard_at: Utc::now(),
             source,
             sample_id: Some(sample),
+            seconds: Some(139),
+            server_made: false,
         }
     }
 
@@ -708,6 +711,8 @@ async fn a_recheck_that_finds_nothing_fetches_nothing_and_asks_once_per_event() 
             itag: None,
         },
         sample_id: None,
+        seconds: None,
+        server_made: false,
     };
 
     rig.coordinator.heard_again(&track, "anna", &played);
@@ -794,8 +799,15 @@ impl HeartGates for Watching {
         holder: &Holder,
         origin: AcquisitionOrigin,
         r: &HeardRecording,
+        track_seconds: Option<i32>,
     ) -> GateStart {
-        self.inner.build_for_track(provider, id, holder, origin, r).await
+        self.inner
+            .build_for_track(provider, id, holder, origin, r, track_seconds)
+            .await
+    }
+
+    async fn settle_expectations(&self, external_id: &str, gates: &mut [HeartGate]) {
+        self.inner.settle_expectations(external_id, gates).await;
     }
 
     async fn judge_held(
@@ -976,6 +988,8 @@ async fn a_held_track_another_event_checked_goes_to_the_back_of_the_proofs_order
             itag: None,
         },
         sample_id: None,
+        seconds: None,
+        server_made: false,
     };
     rig.coordinator.heard_again(&older, "anna", &played);
     assert_eq!(asked_settle(&rig, 1).await, 1);
@@ -988,4 +1002,224 @@ async fn a_held_track_another_event_checked_goes_to_the_back_of_the_proofs_order
     assert_eq!(asked_settle(&rig, 2).await, 2);
     assert_eq!(rig.gate.answers.asked(), ["help-a", "help-b"]);
     stop.cancel();
+}
+
+#[path = "heart_acquisition_album_holds_tests.rs"]
+mod holds_tests;
+
+#[tokio::test]
+async fn an_albums_row_is_removable_and_a_held_tracks_own_row_is_not() {
+    let rig = album_rig().await;
+    let help = rig.held_file("help", "help", "help-master");
+    let record = rig.hold_track("help", &help, &["brandon"], 1);
+    rig.coordinator.hold_row_for(&record);
+
+    assert_eq!(
+        rig.coordinator.removable_by("soulseek:help-album", "brandon"),
+        Some(RemoveKind::Album)
+    );
+    assert_eq!(rig.coordinator.removable_by("soulseek:help-album", "anna"), None);
+    assert_eq!(
+        rig.coordinator.removable_by("soulseek:help", "brandon"),
+        None,
+        "the album's row is the one that leaves"
+    );
+    assert_eq!(rig.coordinator.removers("soulseek:help-album"), ["brandon"]);
+
+    // A hearted album held before any track was fetched has its own row.
+    let held = rig.gate.holds.hold(HeldAcquisition {
+        kind: HeldKind::Album,
+        provider: "soulseek".into(),
+        external_id: "other-album".into(),
+        requested_by: Some("brandon".into()),
+        held_since_utc: Utc::now(),
+        origin: Some(AcquisitionOrigin::AlbumHeart),
+        waiting_for: Some(WaitingFor::MusicBrainz),
+        holders: vec![Holder {
+            user: "brandon".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    rig.coordinator.hold_row_for(&held);
+    assert_eq!(
+        rig.coordinator.removable_by("soulseek:other-album", "brandon"),
+        Some(RemoveKind::Album)
+    );
+}
+
+/// Taking an album heart back with every held track left leaves nobody on the album's row: it is
+/// removed, never completed as in the library.
+#[tokio::test]
+async fn taking_an_album_heart_back_removes_its_row_and_never_completes_it() {
+    let rig = album_rig().await;
+    let help = rig.held_file("help", "help", "help-master");
+    let record = rig.hold_track("help", &help, &["brandon"], 1);
+    rig.coordinator.hold_row_for(&record);
+    assert!(
+        rig.tracker
+            .for_user("brandon")
+            .iter()
+            .any(|row| row.key == "soulseek:help-album")
+    );
+
+    assert_eq!(
+        rig.coordinator
+            .leave_album_holds("soulseek", "help-album", "brandon"),
+        1
+    );
+
+    let rows = rig.tracker.for_user("brandon");
+    assert!(rows.is_empty(), "no Done album row is left: {rows:?}");
+    assert!(rig.tracker.open_row("soulseek:help-album").is_none());
+}
+
+#[tokio::test]
+async fn taking_an_album_heart_back_leaves_the_row_and_a_shared_track_to_the_other_holder() {
+    let rig = album_rig().await;
+    let help = rig.held_file("help", "help", "help-master");
+    let night = rig.held_file("night", "night", "night-master");
+    let first = rig.hold_track("help", &help, &["brandon"], 2);
+    let second = rig.hold_track("night", &night, &["brandon", "anna"], 1);
+    rig.coordinator.hold_row_for(&first);
+    rig.coordinator.hold_row_for(&second);
+
+    assert_eq!(
+        rig.coordinator
+            .leave_album_holds("soulseek", "help-album", "brandon"),
+        2
+    );
+
+    assert!(rig.tracker.for_user("brandon").is_empty());
+    let mut anna: Vec<String> = rig
+        .tracker
+        .for_user("anna")
+        .into_iter()
+        .map(|row| row.key)
+        .collect();
+    anna.sort();
+    assert_eq!(anna, ["soulseek:help-album", "soulseek:night"]);
+    assert!(std::path::Path::new(&night).is_file(), "anna still holds it");
+}
+
+/// A song's own hold the person joined by their album heart while it held no file: the album's
+/// row offers Remove for them, the menu lists them, and leaving the album leaves that hold.
+#[tokio::test]
+async fn a_person_in_a_songs_own_hold_by_their_album_heart_can_remove_from_the_album_row() {
+    use crate::services::common::soulseek_hold_store::HoldRoute;
+    use octo_core::fingerprint::heart_gate::AlbumContext;
+
+    let rig = album_rig().await;
+    let help = rig.held_file("help", "help", "help-master");
+    let held = rig.hold_track("help", &help, &["anna"], 1);
+    rig.coordinator.hold_row_for(&held);
+    let own = rig.gate.holds.hold(HeldAcquisition {
+        kind: HeldKind::Track,
+        provider: "soulseek".into(),
+        external_id: "yesterday".into(),
+        requested_by: Some("brandon".into()),
+        held_since_utc: Utc::now(),
+        origin: Some(AcquisitionOrigin::Heart),
+        waiting_for: Some(WaitingFor::MusicBrainz),
+        holders: vec![Holder {
+            user: "brandon".into(),
+            routes: vec![HoldRoute::Album],
+            context: Some(AlbumContext {
+                user: "brandon".into(),
+                catalog_album_id: "help-album".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        line: Some("Waiting for MusicBrainz".into()),
+        ..Default::default()
+    });
+    rig.coordinator.hold_row_for(&own);
+
+    assert_eq!(
+        rig.coordinator.removable_by("soulseek:help-album", "brandon"),
+        Some(RemoveKind::Album)
+    );
+    assert!(
+        rig.coordinator
+            .removers("soulseek:help-album")
+            .contains(&"brandon".to_string())
+    );
+    assert_eq!(
+        rig.coordinator.removable_by("soulseek:yesterday", "brandon"),
+        None,
+        "the song's own row is still not the one that leaves"
+    );
+
+    assert_eq!(
+        rig.coordinator
+            .leave_album_holds("soulseek", "help-album", "brandon"),
+        1
+    );
+
+    assert!(
+        rig.gate.holds.get(&own.key()).is_none(),
+        "his hold of the song ends"
+    );
+    assert!(
+        rig.gate.holds.get(&held.key()).is_some(),
+        "anna's held track stays"
+    );
+    assert_eq!(
+        rig.coordinator.removable_by("soulseek:help-album", "brandon"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn leaving_an_album_held_before_any_track_leaves_its_row_and_never_completes_it() {
+    let rig = album_rig().await;
+    let album = |users: &[&str]| HeldAcquisition {
+        kind: HeldKind::Album,
+        provider: "soulseek".into(),
+        external_id: "other-album".into(),
+        requested_by: users.first().map(|user| user.to_string()),
+        held_since_utc: Utc::now(),
+        origin: Some(AcquisitionOrigin::AlbumHeart),
+        waiting_for: Some(WaitingFor::MusicBrainz),
+        holders: users
+            .iter()
+            .map(|user| Holder {
+                user: user.to_string(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+
+    let one = rig.gate.holds.hold(album(&["brandon"]));
+    rig.coordinator.hold_row_for(&one);
+    assert_eq!(
+        rig.coordinator
+            .leave_album_holds("soulseek", "other-album", "brandon"),
+        1
+    );
+    assert!(
+        rig.tracker.for_user("brandon").is_empty(),
+        "the row goes with its only holder"
+    );
+
+    let two = rig.gate.holds.hold(album(&["brandon", "anna"]));
+    rig.coordinator.hold_row_for(&two);
+    assert_eq!(
+        rig.coordinator
+            .leave_album_holds("soulseek", "other-album", "brandon"),
+        1
+    );
+    assert!(
+        rig.tracker.for_user("brandon").is_empty(),
+        "the remover is off the row"
+    );
+    let rows = rig.tracker.for_user("anna");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_ne!(rows[0].state, AcquisitionState::Done, "nothing landed for her");
+    assert!(
+        rig.tracker.is_held("soulseek", "other-album"),
+        "still held for her"
+    );
 }

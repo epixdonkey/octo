@@ -26,6 +26,7 @@ use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use crate::services::last_fm::LastFmService;
+use crate::services::last_fm::last_fm_key::{KeyVerdict, WHOLE_KEY};
 use crate::services::last_fm::last_fm_radio_recommendation_service::LastFmRadioRecommendationService;
 use crate::services::last_fm::last_fm_radio_refresh_queue::{LastFmRadioRefreshJob, LastFmRadioRefreshQueue};
 use crate::services::last_fm::last_fm_radio_refresh_worker::LastFmRadioRefreshWorker;
@@ -167,6 +168,7 @@ fn parts(
         clock.clone(),
     ));
     let client = Arc::new(LastFmService::with_base_url(settings.clone(), base_url));
+    let key = client.key().clone();
     let sources =
         (!sources.is_empty()).then(|| Arc::new(RadioSourceSet::new(sources, settings.clone(), None)));
     let recommendations = Arc::new(LastFmRadioRecommendationService::new(
@@ -184,7 +186,8 @@ fn parts(
             settings.clone(),
             None,
         )
-        .with_clock(clock),
+        .with_clock(clock)
+        .with_last_fm_key(key),
     );
     (state, queue, worker)
 }
@@ -478,6 +481,93 @@ async fn with_no_key_no_last_fm_station_is_kept() {
     assert!(fixture.refresh().await.unwrap());
     assert_eq!(fixture.keys(), ["your-mix"]);
     assert!(none_by(&fixture.station("your-mix"), "Old Mix"));
+}
+
+/// A key Last.fm refuses (an account without Last.fm Pro from 2026-12-01) is no key's thinning:
+/// every station that needed Last.fm keeps its songs, and while the refusal stands they are not
+/// tried again every quarter of an hour.
+#[tokio::test]
+async fn a_refused_key_keeps_the_stations_that_needed_last_fm() {
+    let fixture = Fixture::new(
+        learned(),
+        last_fm(|_| Some(status(403, r#"{"error":26,"message":"Suspended API key"}"#))),
+    )
+    .await;
+    record_listening(&fixture.state);
+    fixture.state.replace_stations("alice", &everything_saved());
+    assert!(fixture.refresh().await.unwrap());
+
+    let keys = fixture.keys();
+    for kept in [
+        "discovery".to_string(),
+        artist_station("Artist A"),
+        genre_station("rock"),
+    ] {
+        assert!(keys.contains(&kept), "{kept} is kept: {keys:?}");
+    }
+    assert!(all_by(&fixture.station("discovery"), "Old Discovery"));
+    assert!(all_by(&fixture.station(&artist_station("Artist A")), "Old A"));
+    assert!(all_by(&fixture.station(&genre_station("rock")), "Old Rock"));
+    fixture.later(16);
+    assert_eq!(
+        fixture.worker.queue_due(),
+        0,
+        "no retry while Last.fm refuses the key"
+    );
+
+    // The key works again (the probe's clean answer): the kept stations are tried again.
+    let key = fixture
+        .worker
+        .last_fm_key_for_tests()
+        .expect("the shared record")
+        .clone();
+    let seq = key.begin();
+    key.note("key", WHOLE_KEY, seq, KeyVerdict::Clean);
+    assert_eq!(fixture.worker.queue_due(), 1);
+}
+
+/// A method station builds never ask (a cover lookup's) refused: the stations a Last.fm outage
+/// carried are tried again every quarter of an hour as before.
+#[tokio::test]
+async fn a_refusal_of_a_method_builds_never_ask_leaves_the_retries_as_they_were() {
+    let fixture = carried_after_an_outage().await;
+    let key = fixture
+        .worker
+        .last_fm_key_for_tests()
+        .expect("the shared record")
+        .clone();
+    let seq = key.begin();
+    key.note("key", "album.getinfo", seq, KeyVerdict::Refused(27));
+    fixture.later(16);
+    assert_eq!(fixture.worker.queue_due(), 1);
+}
+
+/// With a key Last.fm refuses, Last.fm is left out of the sources Your Radio asks; when the
+/// others answer nothing, Your Radio keeps its songs rather than being made from plays alone.
+#[tokio::test]
+async fn a_refused_key_keeps_your_radio_when_the_other_sources_answer_nothing() {
+    let answering: Arc<dyn IRadioSource> = Arc::new(Source {
+        provider: YOU_TUBE_MUSIC,
+        fails: false,
+    });
+    let fixture = Fixture::build(
+        learned(),
+        last_fm(|_| Some(status(403, r#"{"error":26,"message":"Suspended API key"}"#))),
+        vec![answering],
+        None,
+    )
+    .await;
+    let key = fixture
+        .worker
+        .last_fm_key_for_tests()
+        .expect("the shared record")
+        .clone();
+    let seq = key.begin();
+    key.note("key", "track.getsimilar", seq, KeyVerdict::Refused(26));
+    record_listening(&fixture.state);
+    fixture.state.replace_stations("alice", &everything_saved());
+    assert!(fixture.refresh().await.unwrap());
+    assert!(all_by(&fixture.station("your-mix"), "Old Mix"));
 }
 
 #[tokio::test]
@@ -849,18 +939,26 @@ async fn last_fm_saying_try_again_keeps_discovery_radio() {
     }
 }
 
+/// Last.fm answering that it does not know the artist is an answer: Discovery Radio, left with
+/// too little, goes. A key Last.fm refuses is no answer about the music: the station is kept.
 #[tokio::test]
 async fn last_fm_answering_with_an_error_of_its_own_drops_discovery_radio() {
-    for answer in [
-        status(
+    let fixture = discovery_after(
+        discovery_lookups(status(
             400,
             r#"{"error":6,"message":"The artist you supplied could not be found"}"#,
-        ),
-        status(403, r#"{"error":10,"message":"Invalid API key"}"#),
-    ] {
-        let fixture = discovery_after(discovery_lookups(answer), None).await;
-        assert!(!fixture.keys().contains(&"discovery".to_string()));
-    }
+        )),
+        None,
+    )
+    .await;
+    assert!(!fixture.keys().contains(&"discovery".to_string()));
+
+    let fixture = discovery_after(
+        discovery_lookups(status(403, r#"{"error":10,"message":"Invalid API key"}"#)),
+        None,
+    )
+    .await;
+    assert!(kept_discovery(&fixture));
 }
 
 #[tokio::test]

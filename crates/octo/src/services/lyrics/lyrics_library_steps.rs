@@ -56,7 +56,11 @@ impl LyricsLibraryWorker {
         match mode {
             LyricsLibraryMode::Scan => self.scan(stopping).await,
             LyricsLibraryMode::Preview => self.preview(stopping).await,
-            LyricsLibraryMode::Save => self.save(stopping).await,
+            LyricsLibraryMode::Save => {
+                let saved = self.save(stopping).await;
+                self.compact_journal().await;
+                saved
+            }
             LyricsLibraryMode::Undo => self.undo(),
             LyricsLibraryMode::Walk => Ok(()),
         }
@@ -178,13 +182,16 @@ impl LyricsLibraryWorker {
             .read(|run| (run.queue.clone(), run.cursor.max(0) as usize));
         let root = (self.music_root)();
         let base_url = self.settings.current().subsonic.url.clone();
+        // The songs as far as they were read: a song the list does not name is read from its
+        // file, so a list read in part only costs more file reads. The cursor is untouched.
         let known = navidrome_song_list::list(
             self.identity.as_deref(),
             self.http.as_ref(),
             base_url.as_deref(),
             &root,
         )
-        .await;
+        .await
+        .songs;
         let sidecars = {
             let root = root.clone();
             let trash =

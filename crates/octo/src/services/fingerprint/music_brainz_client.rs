@@ -7,18 +7,21 @@
 //! as the compact rows `octo_core::fingerprint::heart_release` picks a release from.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use futures::FutureExt;
 use octo_core::common::{SongIdentity, dotnet, octo_user_agent};
 use octo_core::fingerprint::acoust_id_client::{AnswerArtist, AnswerRecording};
-use octo_core::fingerprint::heart_gate::MusicBrainzFact;
+use octo_core::fingerprint::heart_gate::{AcquisitionOrigin, MusicBrainzFact};
 use octo_core::fingerprint::heart_release::{
-    self as release, BarcodeRelease, Carriers, CatalogAlbum, CatalogAlbumHit, CatalogTrack, CodeRecording,
-    HeardIdentity, HeartSong,
+    self as release, AskedArtist, AskedArtists, BarcodeRelease, Carriers, CatalogAlbum, CatalogAlbumHit,
+    CatalogTrack, CodeRecording, HeardIdentity, HeartSong,
 };
 use octo_core::fingerprint::music_brainz_client as pure;
+use octo_core::fingerprint::name_check::decisive_ids;
 use octo_core::fingerprint::recording_identity::RecordingFacts;
 use octo_core::json::element::ElementError;
 use octo_core::models::domain::explicit_status;
@@ -117,6 +120,17 @@ pub enum Lane {
     Background,
 }
 
+impl Lane {
+    /// The lane a gate of `origin` asks its catalog questions on: an import's and a replacement's
+    /// on the background lane, which nobody waits on, every other gate's on the heart lane.
+    pub fn for_gate(origin: AcquisitionOrigin) -> Lane {
+        match origin {
+            AcquisitionOrigin::Import | AcquisitionOrigin::Replacement => Lane::Background,
+            _ => Lane::Heart,
+        }
+    }
+}
+
 /// How a question held for MusicBrainz ended for the one who waited on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReAsked {
@@ -147,6 +161,12 @@ const PROBE: &str = "artist/89ad4ac3-39f7-470e-963a-56509c546377?fmt=json";
 
 /// The most answers of held questions kept for the next ask of each.
 const SETTLED_MAX: usize = 64;
+
+/// How long the pages of one artist's window read may span and still be of one moment, about the
+/// length of an unhurried read (some 20 asks a second apart): a read whose oldest page came longer
+/// before its end than this (a hold's answer that waited for its run, a read slowed behind other
+/// hearts) may still find the song, never prove that it is not there or note that it was missed.
+const ONE_MOMENT: Duration = Duration::from_secs(60);
 
 /// The most compact rows a heart's answers are kept as, on every lane together.
 const HEART_ROWS_MAX: usize = 20_000;
@@ -190,8 +210,8 @@ pub struct MusicBrainzClient {
     held: Mutex<HeldQuestions>,
     /// A question held again while the re-asker waits: it tries again at once.
     nudge: Notify,
-    /// What held questions came to, each kept for the next ask of that question.
-    settled: Mutex<VecDeque<(String, Asked)>>,
+    /// What held questions came to, each kept for the next ask of that question, with when.
+    settled: Mutex<VecDeque<(String, Asked, Instant)>>,
     /// Code lookups on their way, by cache key: a caller asking a code another caller is asking
     /// waits for that answer.
     code_flights: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<CodeFlight>>>>>,
@@ -206,6 +226,28 @@ pub struct MusicBrainzClient {
     artists: Mutex<HashMap<String, Vec<pure::MusicBrainzArtist>>>,
     /// Recording credits by lowercase recording id, kept for the life of the process.
     credits: Mutex<HashMap<String, Vec<pure::CreditPart>>>,
+    /// How long a channel's answers are kept: [`Self::ARTIST_TTL`], or a test's own.
+    link_ttl: Duration,
+    /// How long before it truly came each next window page MusicBrainz answers is taken to have
+    /// come, so a test reads a slow window read without waiting.
+    #[cfg(test)]
+    window_page_lag: Mutex<VecDeque<Duration>>,
+    /// The held question the re-asker's turn panics at, as a bug in asking it would.
+    #[cfg(test)]
+    panic_on: Mutex<Option<String>>,
+}
+
+/// How one of a heard video's channel questions came out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Linked<T> {
+    /// MusicBrainz answered it.
+    Answered(T),
+    /// MusicBrainz refused it, or kept failing it while it was held: nothing is learned of it, and
+    /// nothing is kept.
+    Unanswered,
+    /// MusicBrainz did not answer this question (its address relative to the base address): the
+    /// one a hold re-asks through [`MusicBrainzClient::re_ask`].
+    Busy(String),
 }
 
 impl MusicBrainzClient {
@@ -217,6 +259,9 @@ impl MusicBrainzClient {
     const SEARCH_TTL: Duration = Duration::from_secs(6 * 60 * 60);
     const ARTIST_TTL: Duration = Duration::from_secs(24 * 60 * 60);
     const BACKGROUND_BACKOFF: Duration = Duration::from_secs(5);
+    /// Past this many code lookups with an entry, the entries nobody holds or waits on are dropped
+    /// before the next one is added.
+    const CODE_FLIGHTS_KEPT: usize = 256;
 
     pub fn new() -> Self {
         Self::with_base_url(Url::parse(Self::BASE_ADDRESS).expect("the MusicBrainz base address parses"))
@@ -243,7 +288,67 @@ impl MusicBrainzClient {
             cache: MemoryCache::new(2000),
             artists: Mutex::new(HashMap::new()),
             credits: Mutex::new(HashMap::new()),
+            link_ttl: Self::ARTIST_TTL,
+            #[cfg(test)]
+            window_page_lag: Mutex::new(VecDeque::new()),
+            #[cfg(test)]
+            panic_on: Mutex::new(None),
         }
+    }
+
+    /// Takes each next window page MusicBrainz answers to have come these lags before it did, in
+    /// order, as if the read had waited that long for it.
+    #[cfg(test)]
+    pub(crate) fn lag_window_pages(&self, lags: &[Duration]) {
+        self.window_page_lag.lock().extend(lags.iter().copied());
+    }
+
+    /// Makes the re-asker's turn at `question` panic, as a bug in asking it would.
+    #[cfg(test)]
+    pub(crate) fn panic_on_question(&self, question: &str) {
+        *self.panic_on.lock() = Some(question.to_string());
+    }
+
+    #[cfg(test)]
+    fn panic_if_told(&self, question: &str) {
+        if self.panic_on.lock().as_deref() == Some(question) {
+            panic!("a test's bug in asking {question}");
+        }
+    }
+
+    /// How many code lookups have an entry, asked or not.
+    #[cfg(test)]
+    pub(crate) fn code_flights_len(&self) -> usize {
+        self.code_flights.lock().len()
+    }
+
+    /// Holds the heart lane's line, as a heart asking ahead of the others does, until the guard
+    /// goes.
+    #[cfg(test)]
+    pub(crate) async fn hold_heart_line(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.heart_line.lock().await
+    }
+
+    /// How many heart questions are asking or waiting their turn.
+    #[cfg(test)]
+    pub(crate) fn hearts_waiting_now(&self) -> usize {
+        self.hearts_waiting.load(Ordering::Acquire)
+    }
+
+    /// The same client keeping a channel's answers `ttl`, so a test sees one run out.
+    #[cfg(test)]
+    pub(crate) fn with_link_ttl(mut self, ttl: Duration) -> Self {
+        self.link_ttl = ttl;
+        self
+    }
+
+    /// Leaves what the held `question` came to `age` ago, as the hold does once it ends: `doc` as
+    /// its answer, or with none, MusicBrainz having given up on it.
+    #[cfg(test)]
+    pub(crate) fn leave_settled(&self, question: &str, doc: Option<Value>, age: Duration) {
+        let asked = doc.map_or(Asked::GaveUp, Asked::Answer);
+        let at = Instant::now().checked_sub(age).expect("a clock that far back");
+        self.settle_at(question, asked, at);
     }
 
     /// The same client with its gap between calls, its request timeout and its background
@@ -398,7 +503,15 @@ impl MusicBrainzClient {
         if let Some(Cached::Json(cached)) = self.cache.get(&key) {
             return Ok(IsrcLookup::Found(cached));
         }
-        let flight = Arc::clone(self.code_flights.lock().entry(key.clone()).or_default());
+        let flight = {
+            let mut flights = self.code_flights.lock();
+            if flights.len() > Self::CODE_FLIGHTS_KEPT {
+                // Every clone is taken under this lock, so an entry only the map holds is one nobody
+                // asks or waits on: a caller that was dropped or panicked left it.
+                flights.retain(|_, running| Arc::strong_count(running) > 1);
+            }
+            Arc::clone(flights.entry(key.clone()).or_default())
+        };
         let mut shared = flight.lock().await;
         if let Some(Cached::Json(cached)) = self.cache.get(&key) {
             return Ok(IsrcLookup::Found(cached));
@@ -524,18 +637,43 @@ impl MusicBrainzClient {
         Ok(IsrcLookup::Found(doc))
     }
 
-    /// The one recording that is this song, this version, by this artist, at this length.
+    /// The one recording that is this song, this version, by this artist, at this length: the
+    /// one recording of the song's ISRC within 3 s of its length; else the one a search by its
+    /// names picks; else, when the search by the artist's name (asked on the background lane)
+    /// found one artist, the one of that artist's recordings whose title is the song's and whose
+    /// length fits. A title only another script could match never picks.
     pub async fn find_recording(
         &self,
         artist: &str,
         title: &str,
         duration_seconds: i32,
+        isrc: Option<&str>,
     ) -> Result<Option<String>, MusicBrainzError> {
+        if let Some(code) = isrc.and_then(SongIdentity::normalize_isrc)
+            && let IsrcLookup::Found(doc) = self.code_recordings_on(&code, Lane::Foreground).await?
+            && let Some(id) = release::isrc_pick(&release::read_code_recordings(&doc), duration_seconds)
+        {
+            return Ok(Some(id));
+        }
         let Some(url) = pure::find_recording_url(artist, title, duration_seconds) else {
             return Ok(None);
         };
-        match self.get(&url, "recording search").await? {
-            Some(doc) => Ok(pure::pick(&doc, artist, title, duration_seconds)?),
+        if let Some(doc) = self.get(&url, "recording search").await?
+            && let Some(id) = pure::pick(&doc, artist, title, duration_seconds)?
+        {
+            return Ok(Some(id));
+        }
+        let Ok(asked) = self.asked_artists_of(artist, Lane::Background).await else {
+            return Ok(None);
+        };
+        let [only] = asked.artists.as_slice() else {
+            return Ok(None);
+        };
+        let Some(url) = pure::artist_recordings_url(&only.id, title) else {
+            return Ok(None);
+        };
+        match self.get_background(&url, "artist recording search").await? {
+            Some(doc) => Ok(pure::pick_by_artist(&doc, &only.id, title, duration_seconds)?),
             None => Ok(None),
         }
     }
@@ -663,6 +801,76 @@ impl MusicBrainzClient {
         self.artists.lock().get(&name.trim().to_lowercase()).cloned()
     }
 
+    /// The artists a search by `name` (by name, alias or sort name) finds under that very name
+    /// (`release::read_asked_artists`), asked on `lane`. An answer is kept as a heart's rows under
+    /// `asked|<name>`, apart from the exact-name answers [`Self::find_artists_named`] keeps; a
+    /// question MusicBrainz could not answer names itself to hold.
+    pub async fn asked_artists_named(&self, name: &str, lane: Lane) -> Result<Vec<AskedArtist>, HeartBusy> {
+        let Some(question) = release::asked_artists_url(name) else {
+            return Ok(Vec::new());
+        };
+        if let Some(found) = self.known_asked_artists_named(name) {
+            return Ok(found);
+        }
+        match self.ask_on(&question, "artist search", lane).await {
+            Ok(Asked::Answer(doc)) => {
+                let found = release::read_asked_artists(&doc, name);
+                self.heart_rows
+                    .lock()
+                    .put(asked_key(name), HeartRow::Asked(found.clone()), found.len());
+                Ok(found)
+            }
+            Ok(Asked::NotKnown | Asked::Refused | Asked::GaveUp) => Ok(Vec::new()),
+            Ok(Asked::Busy { .. }) | Err(_) => Err(HeartBusy::MusicBrainz(question)),
+        }
+    }
+
+    /// The artists the routing artist `artist` may be: those the search by the whole name finds,
+    /// else those each name it splits into finds ("Ryan Gosling & Emma Stone"), each once.
+    pub async fn asked_artists_of(&self, artist: &str, lane: Lane) -> Result<AskedArtists, HeartBusy> {
+        let mut asked = AskedArtists {
+            artists: self.asked_artists_named(artist, lane).await?,
+        };
+        if !asked.artists.is_empty() {
+            return Ok(asked);
+        }
+        let whole = SongIdentity::key(artist);
+        for name in SongIdentity::parse_artists(artist).names {
+            if SongIdentity::key(&name) != whole {
+                asked.join(self.asked_artists_named(&name, lane).await?);
+            }
+        }
+        Ok(asked)
+    }
+
+    /// What [`Self::asked_artists_of`] keeps for `artist`, without asking: None until the search by
+    /// the whole name was answered; a split name not answered yet adds nothing.
+    pub fn known_asked_artists_of(&self, artist: &str) -> Option<AskedArtists> {
+        let mut asked = AskedArtists {
+            artists: self.known_asked_artists_named(artist)?,
+        };
+        if !asked.artists.is_empty() {
+            return Some(asked);
+        }
+        let whole = SongIdentity::key(artist);
+        for name in SongIdentity::parse_artists(artist).names {
+            if SongIdentity::key(&name) != whole
+                && let Some(found) = self.known_asked_artists_named(&name)
+            {
+                asked.join(found);
+            }
+        }
+        Some(asked)
+    }
+
+    fn known_asked_artists_named(&self, name: &str) -> Option<Vec<AskedArtist>> {
+        let kept = self.heart_rows.lock().get(&asked_key(name));
+        match kept {
+            Some(HeartRow::Asked(found)) => Some(found),
+            _ => None,
+        }
+    }
+
     /// The artist credits of these recordings, asked 100 to a search: every id asked gets an
     /// answer, empty when MusicBrainz does not know the recording. None when it could not be
     /// asked. Answers are kept for the life of the process.
@@ -704,6 +912,288 @@ impl MusicBrainzClient {
         self.credits.lock().get(&id.trim().to_lowercase()).cloned()
     }
 
+    /// The MusicBrainz artists a heard video's channel is, by its links (its channel pages by id
+    /// and its handle page, every one asked in one URL lookup on `lane`): each artist one of them
+    /// is related to as its YouTube or YouTube Music page, by lower-case id. No link known to
+    /// MusicBrainz (a 404, or an empty list) is an answer: nobody. An answer is kept a day.
+    pub async fn channel_artists(&self, links: &[String], lane: Lane) -> Linked<Vec<String>> {
+        let Some(question) = pure::url_lookup_url(links) else {
+            return Linked::Answered(Vec::new());
+        };
+        match self
+            .linked_answer(&question, "channel link lookup", lane, |doc| Some(doc.clone()))
+            .await
+        {
+            Linked::Answered(doc) => Linked::Answered(pure::parse_url_artists(&doc)),
+            Linked::Unanswered => Linked::Unanswered,
+            Linked::Busy(question) => Linked::Busy(question),
+        }
+    }
+
+    /// Whether the artist with this MusicBrainz id has a recording of the song `title` running
+    /// `seconds` that R's codes `r_isrcs` do not rule out ([`pure::artist_has_song`], judged by the
+    /// whole title), among every recording of that artist within 3 s of `seconds`
+    /// ([`pure::artist_window_url`], no title asked) on `lane`. "Not there" is read only from
+    /// answers that each hold a whole slice of the window on their first page (its count within the
+    /// page it lists): the window itself, else its halves, split again until each is whole, at most
+    /// [`pure::MOST_WINDOW_SLICES`] asked. A recording's own length puts it in its slice whatever
+    /// else the index holds, so the slices together are every recording the matcher could take; all
+    /// whole without the song, every one of them of one moment (see [`Self::window_page`]), is a
+    /// final no, and those slices' rows are kept a day as the window's one entry, which answers any
+    /// song of that length and is only ever written whole by such a read, never joined. A window no
+    /// slices can hold whole (one millisecond holding more than a page, or past the most slices) is
+    /// read further only to find the song: its pages from where the ones before ended, up to its
+    /// first page's count, at most [`pure::MOST_SEARCH_PAGES`] (MusicBrainz serves no result past
+    /// the 500th); missing it there proves nothing ([`Linked::Unanswered`]), since rows that tie on
+    /// score are in no fixed order from one page to the next. Any other find, and a miss read
+    /// wholly of this moment, is noted for this song alone (its title as written and its codes), a
+    /// day, so the same look asks nothing more. An answer that cannot be read, a refusal, a 404, or a
+    /// question held until MusicBrainz gave up proves nothing too. A page MusicBrainz does not answer
+    /// holds on its own question.
+    pub async fn artist_song(
+        &self,
+        artist_id: &str,
+        title: &str,
+        seconds: i32,
+        r_isrcs: &[String],
+        lane: Lane,
+    ) -> Linked<bool> {
+        let judge = |doc: &Value| pure::artist_has_song(doc, artist_id, title, seconds, r_isrcs);
+        let Some((low, high)) = pure::artist_window(seconds) else {
+            return Linked::Answered(false);
+        };
+        let Some(first) = pure::artist_range_url(artist_id, low, high, 0) else {
+            return Linked::Answered(false);
+        };
+        let key = format!("linked|{first}");
+        // This very song's own note of that window: the title as written, never folded further
+        // than the matcher reads it, after its codes (which hold no `|`).
+        let mut codes: Vec<String> = r_isrcs
+            .iter()
+            .filter_map(|code| SongIdentity::normalize_isrc(code))
+            .collect();
+        codes.sort();
+        codes.dedup();
+        let song = format!("{}|{}", codes.join(","), title.trim());
+        let (found_note, missed_note) = (format!("{key}|found|{song}"), format!("{key}|missed|{song}"));
+        // The window kept whole first: while it stands no read is asked, so it is newer than any
+        // note of this song beside it.
+        if let Some(Cached::Json(whole)) = self.cache.get(&key) {
+            return match judge(&whole) {
+                Ok(found) => Linked::Answered(found),
+                Err(_) => Linked::Unanswered,
+            };
+        }
+        if self.cache.get(&found_note).is_some() {
+            return Linked::Answered(true);
+        }
+        if self.cache.get(&missed_note).is_some() {
+            return Linked::Unanswered;
+        }
+        let note = |at: String| self.cache.set(at, Cached::Text(String::new()), 1, self.link_ttl);
+        let add = |doc: &mut Value, rows: &[Value]| {
+            if let Some(kept) = doc["recordings"].as_array_mut() {
+                kept.extend(rows.iter().cloned());
+            }
+        };
+        // Every row read, to find the song; and the rows of the whole slices, the proof.
+        let mut walk = serde_json::json!({ "recordings": [] });
+        let mut proof = serde_json::json!({ "recordings": [] });
+        // The window, then its slices, each asked for its first page.
+        let mut slices = vec![(low, high)];
+        let mut asked = 0usize;
+        let mut whole_window = true;
+        // When the oldest page of the proof came, and of every page read: a read is of one moment
+        // only while that is within [`ONE_MOMENT`] of its end. Only then may the whole slices
+        // prove the song is not there, or the pages read note that it was missed.
+        let mut proof_since: Option<Instant> = None;
+        let mut read_since: Option<Instant> = None;
+        let of_one_moment = |since: Option<Instant>| since.is_none_or(|since| since.elapsed() <= ONE_MOMENT);
+        let mut first_page: Option<(usize, Option<u64>)> = None;
+        while let Some((from, to)) = slices.pop() {
+            if asked == pure::MOST_WINDOW_SLICES {
+                whole_window = false;
+                break;
+            }
+            asked += 1;
+            let Some(question) = pure::artist_range_url(artist_id, from, to, 0) else {
+                return Linked::Unanswered;
+            };
+            let (answer, came) = match self.window_page(&question, lane).await {
+                Ok(page) => page,
+                Err(linked) => return linked,
+            };
+            let (rows, whole) = page_rows(&answer);
+            if first_page.is_none() {
+                first_page = Some((rows.len(), pure::search_count(&answer)));
+            }
+            add(&mut walk, &rows);
+            read_since = Some(read_since.map_or(came, |since| since.min(came)));
+            if whole {
+                proof_since = Some(proof_since.map_or(came, |since| since.min(came)));
+                add(&mut proof, &rows);
+            }
+            let Ok(found) = judge(&walk) else {
+                return Linked::Unanswered;
+            };
+            if found {
+                // The window is kept whole only when every slice asked was whole, of one moment,
+                // and none is left: then it answers another song of this length too.
+                if whole_window && whole && slices.is_empty() && of_one_moment(proof_since) {
+                    self.keep_whole_window(key, proof);
+                } else {
+                    note(found_note);
+                }
+                return Linked::Answered(true);
+            }
+            if !whole {
+                if to > from {
+                    let middle = from + (to - from) / 2;
+                    slices.push((middle + 1, to));
+                    slices.push((from, middle));
+                } else {
+                    // One millisecond over a page: no slice can hold the window whole.
+                    whole_window = false;
+                    break;
+                }
+            }
+        }
+        if whole_window && slices.is_empty() {
+            if !of_one_moment(proof_since) {
+                // Every slice whole, but not of one moment: not there proves nothing, and nothing
+                // is kept, so the next read asks them all now.
+                return Linked::Unanswered;
+            }
+            self.keep_whole_window(key, proof);
+            return Linked::Answered(false);
+        }
+        // No slices hold it whole: the window's own pages, read only to find the song.
+        let Some((mut read, count)) = first_page else {
+            return Linked::Unanswered;
+        };
+        for _ in 1..pure::MOST_SEARCH_PAGES {
+            if count.is_some_and(|count| read as u64 >= count) {
+                break;
+            }
+            let Some(question) = pure::artist_range_url(artist_id, low, high, read) else {
+                return Linked::Unanswered;
+            };
+            let (answer, came) = match self.window_page(&question, lane).await {
+                Ok(page) => page,
+                Err(linked) => return linked,
+            };
+            read_since = Some(read_since.map_or(came, |since| since.min(came)));
+            let (rows, _) = page_rows(&answer);
+            if rows.is_empty() {
+                break;
+            }
+            read += rows.len();
+            add(&mut walk, &rows);
+            if judge(&walk).unwrap_or(false) {
+                note(found_note);
+                return Linked::Answered(true);
+            }
+        }
+        if of_one_moment(read_since) {
+            note(missed_note);
+        }
+        Linked::Unanswered
+    }
+
+    /// Keeps a window read whole, of one moment, as its rows (`proof`), a day, weighed by the pages
+    /// they fill: it answers any song of that length while it lasts.
+    fn keep_whole_window(&self, key: String, proof: Value) {
+        let pages = proof["recordings"]
+            .as_array()
+            .map_or(0, Vec::len)
+            .div_ceil(pure::SEARCH_PAGE)
+            .max(1);
+        self.cache
+            .set(key, Cached::Json(proof), pages as u64, self.link_ttl);
+    }
+
+    /// One page of an artist's window as [`Self::artist_song`] reads it, cut to what is read of
+    /// it, or what to answer instead: its own question while MusicBrainz does not answer it,
+    /// unanswered for a refusal, a give-up, a 404 or an answer that cannot be read. What a held
+    /// question came to is taken, so its hold always ends, while it is younger than a kept answer
+    /// lasts ([`Self::link_ttl`]). With the page comes when its answer came (the hold's moment, or
+    /// now), since only pages of one moment ([`ONE_MOMENT`]) may prove a song is not there.
+    async fn window_page(&self, question: &str, lane: Lane) -> Result<(Value, Instant), Linked<bool>> {
+        let (asked, came) = match self.ask_fresh(question, "artist recording search", lane).await {
+            // A held answer keeps its own moment.
+            Ok((asked, Some(came))) => (Ok(asked), came),
+            Ok((asked, None)) => (Ok(asked), self.window_page_came()),
+            Err(error) => (Err(error), Instant::now()),
+        };
+        match asked {
+            Ok(Asked::Answer(doc)) => pure::trim_recordings(&doc)
+                .map(|doc| (doc, came))
+                .ok_or(Linked::Unanswered),
+            Ok(Asked::NotKnown | Asked::Refused | Asked::GaveUp) => Err(Linked::Unanswered),
+            Ok(Asked::Busy { .. }) | Err(_) => Err(Linked::Busy(question.to_string())),
+        }
+    }
+
+    /// What `question` comes to on `lane`, for an answer kept [`Self::link_ttl`], with when a held
+    /// question's answer it took came (None: asked now). A held answer is taken only while younger
+    /// than a kept answer lasts, whether it was waiting before the ask or was handed back while
+    /// the ask waited its turn; one older is dropped and the question asked now.
+    async fn ask_fresh(
+        &self,
+        question: &str,
+        what: &str,
+        lane: Lane,
+    ) -> Result<(Asked, Option<Instant>), MusicBrainzError> {
+        if let Some((settled, came)) = self.take_settled_within(question, self.link_ttl) {
+            return Ok((settled, Some(came)));
+        }
+        let asked = self.ask_on_dated(question, what, lane).await;
+        if matches!(&asked, Ok((_, Some(came))) if came.elapsed() > self.link_ttl) {
+            return self.ask_on_dated(question, what, lane).await;
+        }
+        asked
+    }
+
+    /// When a window page MusicBrainz just answered came: now, or in a test as long before as it
+    /// was lagged ([`Self::lag_window_pages`]).
+    fn window_page_came(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(test)]
+        if let Some(lag) = self.window_page_lag.lock().pop_front() {
+            return now.checked_sub(lag).unwrap_or(now);
+        }
+        now
+    }
+
+    /// One answer of a channel's questions: the kept one while it lasts, else MusicBrainz's on
+    /// `lane`, kept [`Self::link_ttl`] once it answered, as `keep` cuts it (nothing known by it, a
+    /// 404, is kept as `null`). A refused question, one held until MusicBrainz gave up on it, and an
+    /// answer `keep` cannot read learn nothing and are never kept; one MusicBrainz did not answer
+    /// names itself to hold.
+    async fn linked_answer(
+        &self,
+        question: &str,
+        what: &str,
+        lane: Lane,
+        keep: fn(&Value) -> Option<Value>,
+    ) -> Linked<Value> {
+        let key = format!("linked|{question}");
+        if let Some(Cached::Json(doc)) = self.cache.get(&key) {
+            return Linked::Answered(doc);
+        }
+        let doc = match self.ask_fresh(question, what, lane).await.map(|(asked, _)| asked) {
+            Ok(Asked::Answer(doc)) => match keep(&doc) {
+                Some(kept) => kept,
+                None => return Linked::Unanswered,
+            },
+            Ok(Asked::NotKnown) => Value::Null,
+            Ok(Asked::Refused | Asked::GaveUp) => return Linked::Unanswered,
+            Ok(Asked::Busy { .. }) | Err(_) => return Linked::Busy(question.to_string()),
+        };
+        self.cache.set(key, Cached::Json(doc.clone()), 1, self.link_ttl);
+        Linked::Answered(doc)
+    }
+
     /// One request, spaced at least the gap after the last. None on any failure, which every
     /// caller reads as "MusicBrainz had nothing to say"; the timeout is the one error that
     /// reaches the caller.
@@ -719,16 +1209,28 @@ impl MusicBrainzClient {
     /// [`Self::ask`], [`Self::ask_heart`] or [`Self::ask_background`]. What a held question came
     /// to is the answer of the next ask of it, on any lane.
     async fn ask_on(&self, relative: &str, what: &str, lane: Lane) -> Result<Asked, MusicBrainzError> {
+        Ok(self.ask_on_dated(relative, what, lane).await?.0)
+    }
+
+    /// [`Self::ask_on`], with when a held question's answer it took came (None: asked now).
+    async fn ask_on_dated(
+        &self,
+        relative: &str,
+        what: &str,
+        lane: Lane,
+    ) -> Result<(Asked, Option<Instant>), MusicBrainzError> {
         if lane == Lane::Heart {
-            return Ok(self.ask_heart(what, |_| relative.to_string()).await.0);
+            let (asked, _, came) = self.ask_heart_dated(what, |_| relative.to_string()).await;
+            return Ok((asked, came));
         }
-        if let Some(settled) = self.take_settled(relative) {
-            return Ok(settled);
+        if let Some((settled, came)) = self.take_settled_dated(relative) {
+            return Ok((settled, Some(came)));
         }
-        match lane {
+        let asked = match lane {
             Lane::Background => self.ask_background(relative, what).await,
             Lane::Foreground | Lane::Heart => self.ask(relative, what).await,
-        }
+        }?;
+        Ok((asked, None))
     }
 
     /// [`Self::get`], telling apart how MusicBrainz answered.
@@ -755,14 +1257,24 @@ impl MusicBrainzClient {
     /// timed out, so a carriers page can ask a smaller page; the bool returned says whether one
     /// did.
     async fn ask_heart(&self, what: &str, question: impl Fn(bool) -> String) -> (Asked, bool) {
+        let (asked, timed_out, _) = self.ask_heart_dated(what, question).await;
+        (asked, timed_out)
+    }
+
+    /// [`Self::ask_heart`], with when a held question's answer it took came (None: asked now).
+    async fn ask_heart_dated(
+        &self,
+        what: &str,
+        question: impl Fn(bool) -> String,
+    ) -> (Asked, bool, Option<Instant>) {
         let _waiting = HeartWaiting::new(&self.hearts_waiting);
         let _line = self.heart_line.lock().await;
         let mut timed_out = false;
         let mut retries = 0;
         loop {
             let asking = question(timed_out);
-            if let Some(settled) = self.take_settled(&asking) {
-                return (settled, timed_out);
+            if let Some((settled, came)) = self.take_settled_dated(&asking) {
+                return (settled, timed_out, Some(came));
             }
             if let Some(left) = self.retry_after_left() {
                 if left > LONGEST_HEART_WAIT {
@@ -771,6 +1283,7 @@ impl MusicBrainzClient {
                             retry_after: Some(left),
                         },
                         timed_out,
+                        None,
                     );
                 }
                 tokio::time::sleep(left).await;
@@ -787,7 +1300,7 @@ impl MusicBrainzClient {
             let wait_too_long =
                 matches!(asked, Asked::Busy { retry_after: Some(wait) } if wait > LONGEST_HEART_WAIT);
             if !asked.is_busy() || wait_too_long || retries == HEART_RETRIES {
-                return (asked, timed_out);
+                return (asked, timed_out, None);
             }
             retries += 1;
         }
@@ -921,22 +1434,35 @@ impl MusicBrainzClient {
         (!left.is_zero()).then_some(left)
     }
 
-    /// What a held question came to, taken by the next ask of that question.
-    fn take_settled(&self, relative: &str) -> Option<Asked> {
+    /// What a held question came to, taken by the next ask of that question, with when it came.
+    fn take_settled_dated(&self, relative: &str) -> Option<(Asked, Instant)> {
         let mut settled = self.settled.lock();
-        let at = settled.iter().position(|(question, _)| question == relative)?;
-        settled.remove(at).map(|(_, asked)| asked)
+        let at = settled.iter().position(|(question, _, _)| question == relative)?;
+        settled.remove(at).map(|(_, asked, came)| (asked, came))
+    }
+
+    /// [`Self::take_settled_dated`] for a window page; one older than `within` is
+    /// dropped (None, so the question is asked now).
+    fn take_settled_within(&self, relative: &str, within: Duration) -> Option<(Asked, Instant)> {
+        let mut settled = self.settled.lock();
+        let at = settled.iter().position(|(question, _, _)| question == relative)?;
+        let (_, asked, at_time) = settled.remove(at)?;
+        (at_time.elapsed() <= within).then_some((asked, at_time))
     }
 
     /// Keeps what a held question came to for the next ask of it, the oldest dropped past
     /// [`SETTLED_MAX`].
     fn settle(&self, relative: &str, asked: Asked) {
+        self.settle_at(relative, asked, Instant::now());
+    }
+
+    fn settle_at(&self, relative: &str, asked: Asked, at: Instant) {
         let mut settled = self.settled.lock();
-        settled.retain(|(question, _)| question != relative);
+        settled.retain(|(question, _, _)| question != relative);
         if settled.len() >= SETTLED_MAX {
             settled.pop_front();
         }
-        settled.push_back((relative.to_string(), asked));
+        settled.push_back((relative.to_string(), asked, at));
     }
 
     /// Holds one question that answered busy until MusicBrainz answers it: asked again at the
@@ -992,24 +1518,39 @@ impl MusicBrainzClient {
             let Some((question, seen)) = first else {
                 return;
             };
-            let asked = self.ask_held(&question).await;
-            if !asked.is_busy() {
-                self.settle(&question, asked);
-                self.end_held(&question, ReAsked::Answered);
-                continue;
+            let asked = AssertUnwindSafe(self.re_ask_once(&question, seen, &mut answers))
+                .catch_unwind()
+                .await;
+            if asked.is_err() {
+                // A bug in one question must not leave the others held with nothing asking them.
+                warn!("MusicBrainz's re-asker hit a bug on {question}, so it gave up on that question");
+                self.end_held(&question, ReAsked::GaveUp);
             }
-            let answered_since = *answers.borrow_and_update() > seen;
-            let musicbrainz_answers = answered_since || !self.ask_held(PROBE).await.is_busy();
-            let now_seen = *answers.borrow_and_update();
-            if musicbrainz_answers {
-                if self.count_failure(&question, now_seen) {
-                    self.settle(&question, Asked::GaveUp);
-                    self.end_held(&question, ReAsked::GaveUp);
-                }
-            } else {
-                self.mark_seen(&question, now_seen);
-                self.wait_for_work(&mut answers).await;
+        }
+    }
+
+    /// One turn of the re-asker at its oldest held question: asked again, then ended, counted as a
+    /// failure, or left waiting for MusicBrainz to answer anything.
+    async fn re_ask_once(&self, question: &str, seen: u64, answers: &mut watch::Receiver<u64>) {
+        #[cfg(test)]
+        self.panic_if_told(question);
+        let asked = self.ask_held(question).await;
+        if !asked.is_busy() {
+            self.settle(question, asked);
+            self.end_held(question, ReAsked::Answered);
+            return;
+        }
+        let answered_since = *answers.borrow_and_update() > seen;
+        let musicbrainz_answers = answered_since || !self.ask_held(PROBE).await.is_busy();
+        let now_seen = *answers.borrow_and_update();
+        if musicbrainz_answers {
+            if self.count_failure(question, now_seen) {
+                self.settle(question, Asked::GaveUp);
+                self.end_held(question, ReAsked::GaveUp);
             }
+        } else {
+            self.mark_seen(question, now_seen);
+            self.wait_for_work(answers).await;
         }
     }
 
@@ -1139,17 +1680,27 @@ impl MusicBrainzClient {
             let Some(next) = next else {
                 return;
             };
-            let questions = HeartQuestions::new(Arc::clone(&self), next.catalog, Lane::Background);
-            let warmed = match questions
-                .identity(&next.song, next.catalog_album_id.as_deref())
-                .await
-            {
-                Ok(identity) => questions.home_country(&identity.artist_id).await.map(drop),
-                Err(busy) => Err(busy),
-            };
-            if let Err(busy) = warmed {
-                debug!("the warm-up of {} stopped: {busy:?} did not answer", next.key);
+            let key = next.key.clone();
+            let warmed = AssertUnwindSafe(self.warm_one(next)).catch_unwind().await;
+            match warmed {
+                Ok(Ok(())) => {}
+                Ok(Err(busy)) => debug!("the warm-up of {key} stopped: {busy:?} did not answer"),
+                // A bug in one song's questions must not leave the others waiting with nothing asking.
+                Err(_) => warn!("the warm-up of {key} hit a bug, so Octo went on to the next song"),
             }
+        }
+    }
+
+    /// One waiting song's first questions, on the background lanes; the question that did not
+    /// answer when one was busy.
+    async fn warm_one(self: &Arc<Self>, next: WaitingWarmUp) -> Result<(), HeartBusy> {
+        let questions = HeartQuestions::new(Arc::clone(self), next.catalog, Lane::Background);
+        match questions
+            .first_identity(&next.song, next.catalog_album_id.as_deref())
+            .await
+        {
+            Ok(identity) => questions.home_country(&identity.artist_id).await.map(drop),
+            Err(busy) => Err(busy),
         }
     }
 
@@ -1355,7 +1906,9 @@ struct WarmUps {
 
 /// What a heart knows of a song from its routing: the catalog row and the album it was listed
 /// from. A count that is not above zero is unknown.
-pub fn heart_song(routing: &SoulseekRouting) -> HeartSong {
+/// The heart's catalog search's view of the song; `seconds` is the download's expectation as the
+/// caller knows it before R (never the mint length).
+pub fn heart_song(routing: &SoulseekRouting, seconds: Option<u32>) -> HeartSong {
     let text = |value: &Option<String>| value.as_deref().map(str::trim).unwrap_or_default().to_string();
     let count = |value: Option<i32>| {
         value
@@ -1370,7 +1923,7 @@ pub fn heart_song(routing: &SoulseekRouting) -> HeartSong {
         position: count(routing.track),
         total_tracks: count(routing.total_tracks),
         isrc: text(&routing.isrc),
-        seconds: count(routing.duration).unwrap_or(0),
+        seconds: seconds.unwrap_or(0),
         explicit: explicit_status::from_catalog(routing.explicit_content, None),
     }
 }
@@ -1412,6 +1965,21 @@ impl Default for MusicBrainzClient {
     }
 }
 
+/// The rows of one page of an artist's window, and whether they are all it counts (with no count, a
+/// page short of full).
+fn page_rows(answer: &Value) -> (Vec<Value>, bool) {
+    let rows = answer
+        .get("recordings")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let whole = match pure::search_count(answer) {
+        Some(count) => rows.len() as u64 >= count,
+        None => rows.len() < pure::SEARCH_PAGE,
+    };
+    (rows, whole)
+}
+
 /// The most artist searches, and the most recording credits, kept in memory.
 const KNOWN_MAX: usize = 10_000;
 
@@ -1436,6 +2004,10 @@ enum HeartRow {
     Country(String),
     /// `recording|<id>`: the id MusicBrainz files the recording under now.
     Recording(String),
+    /// `asked|<name key>`: the artists a search by one name found under it.
+    Asked(Vec<AskedArtist>),
+    /// `artist-names|<id>`: an artist's MusicBrainz name and aliases.
+    Names(Vec<String>),
 }
 
 /// A heart's answers by key, the least recently used first out, at most [`HEART_ROWS_MAX`] rows
@@ -1529,6 +2101,9 @@ pub struct HeartQuestions {
     music_brainz: Arc<MusicBrainzClient>,
     catalog: Arc<dyn CatalogQuestions>,
     lane: Lane,
+    /// A search by the artist's name MusicBrainz does not answer leaves the identity with what
+    /// the first pass gave, marked as checked by names only, instead of naming the question.
+    names_when_busy: bool,
 }
 
 impl HeartQuestions {
@@ -1537,7 +2112,14 @@ impl HeartQuestions {
             music_brainz,
             catalog,
             lane,
+            names_when_busy: false,
         }
+    }
+
+    /// The same questions for a caller that never holds: a family request.
+    pub fn names_when_busy(mut self) -> Self {
+        self.names_when_busy = true;
+        self
     }
 
     /// The lane its questions wait in.
@@ -1549,13 +2131,25 @@ impl HeartQuestions {
     /// MusicBrainz knows no recording by it, or refused the question. Kept as the code lookup's
     /// own answer is.
     pub async fn code_recordings(&self, isrc: &str) -> Result<Vec<CodeRecording>, HeartBusy> {
+        Ok(self.code_lookup(isrc).await?.0)
+    }
+
+    /// [`Self::code_recordings`], with whether MusicBrainz answered that it files no recording
+    /// under the code: true for a code it does not know or one it lists none for, never for a
+    /// question it refused or gave up on, nor for text that is not an ISRC.
+    pub async fn code_lookup(&self, isrc: &str) -> Result<(Vec<CodeRecording>, bool), HeartBusy> {
         let Some(question) = release::isrc_lookup_url(isrc) else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         };
         match self.music_brainz.code_recordings_on(isrc, self.lane).await {
-            Ok(IsrcLookup::Found(doc)) => Ok(release::read_code_recordings(&doc)),
+            Ok(IsrcLookup::Found(doc)) => {
+                let recordings = release::read_code_recordings(&doc);
+                let unlisted = recordings.is_empty();
+                Ok((recordings, unlisted))
+            }
+            Ok(IsrcLookup::NotKnown) => Ok((Vec::new(), true)),
             // A code MusicBrainz could not answer for leaves the identity with what it has.
-            Ok(IsrcLookup::NotKnown | IsrcLookup::Refused | IsrcLookup::GaveUp) => Ok(Vec::new()),
+            Ok(IsrcLookup::Refused | IsrcLookup::GaveUp) => Ok((Vec::new(), false)),
             Ok(IsrcLookup::Unanswered) | Err(_) => Err(HeartBusy::MusicBrainz(question)),
         }
     }
@@ -1738,23 +2332,154 @@ impl HeartQuestions {
 
     /// What the song identifies as from one album context: the catalog album (its Deezer id,
     /// else found from the album title, else none), the recordings its ISRC names, the release
-    /// its UPC names that the person listened from, and from those the recordings heard.
+    /// its UPC names that the person listened from, and from those the recordings heard. When
+    /// that first pass keeps no recording (the code naming none included), the artists a search
+    /// by the routing artist's name finds are asked for, and the recordings their credits name are
+    /// read again. That search not answered names itself to hold, or, for a family request, leaves
+    /// the first pass marked as checked by names only.
     pub async fn identity(
         &self,
         song: &HeartSong,
         catalog_album_id: Option<&str>,
     ) -> Result<HeardIdentity, HeartBusy> {
+        let (code_recordings, listened, unlisted, catalog_seconds) =
+            self.identity_sources(song, catalog_album_id).await?;
+        let first = HeardIdentity {
+            isrc_unlisted: unlisted,
+            catalog_seconds,
+            ..release::identify(song, &code_recordings, listened.as_ref(), None)
+        };
+        if !first.recordings.is_empty() || SongIdentity::key(&song.artist).is_empty() {
+            return Ok(first);
+        }
+        match self.asked_artists(song).await {
+            Ok(asked) => Ok(HeardIdentity {
+                isrc_unlisted: unlisted,
+                catalog_seconds,
+                ..release::identify(song, &code_recordings, listened.as_ref(), Some(&asked))
+            }),
+            Err(_) if self.names_when_busy => Ok(HeardIdentity {
+                names_only: true,
+                ..first
+            }),
+            Err(busy) => Err(busy),
+        }
+    }
+
+    /// The identity the song's first questions give, without the search by the artist's name:
+    /// what a warm-up asks ahead.
+    pub async fn first_identity(
+        &self,
+        song: &HeartSong,
+        catalog_album_id: Option<&str>,
+    ) -> Result<HeardIdentity, HeartBusy> {
+        let (code_recordings, listened, unlisted, catalog_seconds) =
+            self.identity_sources(song, catalog_album_id).await?;
+        Ok(HeardIdentity {
+            isrc_unlisted: unlisted,
+            catalog_seconds,
+            ..release::identify(song, &code_recordings, listened.as_ref(), None)
+        })
+    }
+
+    /// The questions every identity of the song asks: the catalog album, the recordings its ISRC
+    /// names (with whether MusicBrainz lists none for it), of the releases its UPC names the one
+    /// the person listened from, and the catalog album's length of the track at the song's disc
+    /// and position.
+    async fn identity_sources(
+        &self,
+        song: &HeartSong,
+        catalog_album_id: Option<&str>,
+    ) -> Result<(Vec<CodeRecording>, Option<BarcodeRelease>, bool, Option<u32>), HeartBusy> {
         let catalog = match catalog_album_id.map(str::trim).filter(|id| !id.is_empty()) {
             Some(id) => self.catalog_album(id).await?,
             None => self.catalog_album_by_title(song).await?,
         };
-        let code_recordings = self.code_recordings(&song.isrc).await?;
+        let (code_recordings, unlisted) = self.code_lookup(&song.isrc).await?;
         let releases = match &catalog {
             Some((album, _)) => self.barcode_releases(&album.upc).await?,
             None => Vec::new(),
         };
-        let listened = release::listened_release(song, &releases, &code_recordings);
-        Ok(release::identify(song, &code_recordings, listened))
+        let listened = release::listened_release(song, &releases, &code_recordings).cloned();
+        let catalog_seconds = catalog
+            .as_ref()
+            .and_then(|(_, tracks)| release::catalog_track_seconds(song, tracks));
+        Ok((code_recordings, listened, unlisted, catalog_seconds))
+    }
+
+    /// The artists the song's routing artist may be, by a search on this lane
+    /// ([`MusicBrainzClient::asked_artists_of`]).
+    pub async fn asked_artists(&self, song: &HeartSong) -> Result<AskedArtists, HeartBusy> {
+        self.music_brainz.asked_artists_of(&song.artist, self.lane).await
+    }
+
+    /// What [`Self::asked_artists`] keeps for a routing artist, without asking.
+    pub fn known_asked_artists(&self, artist: &str) -> Option<AskedArtists> {
+        self.music_brainz.known_asked_artists_of(artist)
+    }
+
+    /// One artist's MusicBrainz name and its aliases, search hints left out, asked on this lane
+    /// and kept as a heart's rows once MusicBrainz answered (an artist it does not know has none).
+    /// Never busy: a lookup MusicBrainz does not answer gives none, keeps nothing, and is asked
+    /// again the next time.
+    pub async fn artist_aliases(&self, artist_id: &str) -> Vec<String> {
+        let Some(question) = release::artist_aliases_url(artist_id) else {
+            return Vec::new();
+        };
+        if let Some(names) = self.known_artist_aliases(artist_id) {
+            return names;
+        }
+        match self
+            .music_brainz
+            .ask_on(&question, "artist names", self.lane)
+            .await
+        {
+            Ok(Asked::Answer(doc)) => {
+                let names = release::read_artist_names(&doc);
+                self.keep(names_key(artist_id), HeartRow::Names(names.clone()), 1);
+                names
+            }
+            Ok(Asked::NotKnown) => {
+                self.keep(names_key(artist_id), HeartRow::Names(Vec::new()), 1);
+                Vec::new()
+            }
+            Ok(Asked::Refused | Asked::Busy { .. } | Asked::GaveUp) | Err(_) => Vec::new(),
+        }
+    }
+
+    /// What [`Self::artist_aliases`] keeps for one artist, without asking.
+    pub fn known_artist_aliases(&self, artist_id: &str) -> Option<Vec<String>> {
+        match self.kept(&names_key(artist_id)) {
+            Some(HeartRow::Names(names)) => Some(names),
+            _ => None,
+        }
+    }
+
+    /// The MusicBrainz names and aliases of the decisive artists among `artist_ids` (Various
+    /// Artists and `[unknown]` left out), each once, by [`Self::artist_aliases`].
+    pub async fn artist_names(&self, artist_ids: &[String]) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for id in decisive_ids(artist_ids) {
+            for name in self.artist_aliases(&id).await {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        names
+    }
+
+    /// [`Self::artist_names`] from what is kept, without asking.
+    pub fn known_artist_names(&self, artist_ids: &[String]) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for id in decisive_ids(artist_ids) {
+            for name in self.known_artist_aliases(&id).unwrap_or_default() {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        names
     }
 
     /// The release groups Lidarr is asked for, in order: the artist's home country and the
@@ -1771,12 +2496,17 @@ impl HeartQuestions {
     }
 
     /// The release group a song with no album is filed under, with its title: the walk's first
-    /// pick for the song's ISRC alone. Only the code lookup is asked; the carriers and the
-    /// artist's country are read from what is kept, so with nothing kept there is no pick. None
-    /// when the song has no ISRC, MusicBrainz is busy, or the walk picks no titled group.
+    /// pick for the song's ISRC alone. Only the code lookup is asked; the search by the artist's
+    /// name, the carriers and the artist's country are read from what is kept, so with nothing
+    /// kept there is no pick. None when the song has no ISRC, MusicBrainz is busy, or the walk
+    /// picks no titled group.
     pub async fn no_album_pick(&self, song: &HeartSong) -> Option<(String, String)> {
         let codes = self.code_recordings(&song.isrc).await.ok()?;
-        let identity = release::identify(song, &codes, None);
+        let first = release::identify(song, &codes, None, None);
+        let identity = match self.known_asked_artists(&song.artist) {
+            Some(asked) if first.recordings.is_empty() => release::identify(song, &codes, None, Some(&asked)),
+            _ => first,
+        };
         let home = self.known_home_country(&identity.artist_id).unwrap_or_default();
         let carriers: Vec<Carriers> = identity
             .recordings
@@ -1851,6 +2581,14 @@ fn carriers_key(recording_id: &str) -> String {
 
 fn artist_key(artist_id: &str) -> String {
     format!("artist|{}", dotnet::to_lower_invariant(artist_id.trim()))
+}
+
+fn asked_key(name: &str) -> String {
+    format!("asked|{}", SongIdentity::key(name))
+}
+
+fn names_key(artist_id: &str) -> String {
+    format!("artist-names|{}", dotnet::to_lower_invariant(artist_id.trim()))
 }
 
 #[cfg(test)]

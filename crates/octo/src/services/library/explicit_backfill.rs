@@ -19,8 +19,8 @@
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -39,6 +39,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
+use super::edit_written::EditWritten;
 use super::explicit_backfill_store::{self as state, MAX_ERRORS, MAX_ROWS};
 pub use super::explicit_backfill_store::{
     ExplicitBackfillMode, ExplicitBackfillRow, ExplicitBackfillRun, ExplicitBackfillSong,
@@ -48,6 +49,7 @@ use super::library_tag_edits::{self, TagEditEntry, TagEditJournal, tag_edit_kind
 use super::library_walk;
 use super::library_write_gate::LibraryWriteGate;
 use super::navidrome_song_list::{self, NavidromeSongEntry};
+use super::stamp_written::{StampTarget, Stamper, same_second, time_of};
 use crate::services::local::ILocalLibraryService;
 use crate::services::subsonic::NavidromeIdentityService;
 
@@ -226,6 +228,8 @@ pub struct ExplicitBackfill {
     write_gate: LibraryWriteGate,
     /// With Family on, explicit marks are written to the shared library only.
     scope: Option<crate::services::family::ScopeResolver>,
+    /// Told of each file an advisory is written into, for the song its path names.
+    edit_written: OnceLock<Arc<EditWritten>>,
 }
 
 impl ExplicitBackfill {
@@ -265,7 +269,13 @@ impl ExplicitBackfill {
             busy_wait: Self::BUSY_WAIT,
             write_gate: LibraryWriteGate::new(),
             scope: None,
+            edit_written: OnceLock::new(),
         }
+    }
+
+    /// Notes every file an advisory is written into in `written`. Once only.
+    pub fn use_edit_written(&self, written: Arc<EditWritten>) {
+        let _ = self.edit_written.set(written);
     }
 
     /// Keeps the marking to the shared library while Family is on.
@@ -623,11 +633,14 @@ impl ExplicitBackfill {
         // The trash is not part of the library: a trash folder with no leading dot is one
         // Navidrome lists.
         let trash = library_walk::trash_folder(Path::new(&root), &self.settings.current().library_actions);
-        if !listed.is_empty() {
-            return Ok(from_navidrome(listed, &trash));
+        // Only a list proved whole stands for the library: marking the songs a part of the list
+        // names would leave the rest unmarked with no word.
+        if listed.whole && !listed.songs.is_empty() {
+            return Ok(from_navidrome(listed.songs, &trash));
         }
 
-        // Navidrome could not be asked: every music file under the folder, each opened to see.
+        // Navidrome could not be asked, or its list was not read whole: every music file under
+        // the folder, each opened to see.
         info!("Explicit marking could not list Navidrome's songs; walking {root} instead");
         if !Path::new(&root).is_dir() {
             return Ok(Vec::new());
@@ -695,10 +708,12 @@ impl ExplicitBackfill {
             }
             let (written_row, user, run_id) = (row.clone(), username.to_string(), apply_id.clone());
             let journal = self.journal.clone();
-            let outcome =
-                tokio::task::spawn_blocking(move || write_one(&written_row, &user, &run_id, &journal))
-                    .await
-                    .map_err(|panic| Failure::Error(anyhow::anyhow!(panic.to_string())))?;
+            let noted = self.edit_written.get().cloned();
+            let outcome = tokio::task::spawn_blocking(move || {
+                write_one(&written_row, &user, &run_id, &journal, noted.as_deref())
+            })
+            .await
+            .map_err(|panic| Failure::Error(anyhow::anyhow!(panic.to_string())))?;
             self.store.update(|run| {
                 run.step_done += 1;
                 run.last_song = Some(format!(
@@ -953,11 +968,12 @@ fn write_one(
     username: &str,
     run_id: &str,
     journal: &TagEditJournal,
+    written: Option<&EditWritten>,
 ) -> Option<String> {
     let Some((size, ticks)) = file_state(&row.path) else {
         return Some(String::new());
     };
-    if size != row.size || ticks != row.write_ticks {
+    if size != row.size || !same_second(ticks, row.write_ticks) {
         return Some(String::new());
     }
     let advisory = if row.outcome == "clean" {
@@ -965,14 +981,22 @@ fn write_one(
     } else {
         explicit_advisory::EXPLICIT
     };
-    let result = library_tag_edits::set_advisory(Path::new(&row.path), Some(advisory));
+    let at = Path::new(&row.path);
+    let before = time_of(at);
+    let result = library_tag_edits::set_advisory(at, Some(advisory));
     if let Some(error) = result.error {
         return Some(error);
     }
     if !result.changed {
         return Some(String::new());
     }
-    let (size_after, write_ticks_after) = file_state(&row.path).unwrap_or_default();
+    // The tag library has closed the file: its time is set before anything else.
+    let stamped = Stamper::default().stamp(StampTarget::Path, at, before);
+    let (size_after, write_ticks_after) = stamped.file_state();
+    let read_back = library_tag_edits::read_back(tag_edit_kinds::ADVISORY, at, &[]);
+    if let (Some(written), Some(stamp)) = (written, stamped.stamp()) {
+        written.note_path(stamp, u64::try_from(size).unwrap_or(0));
+    }
     journal.record(
         TagEditEntry {
             id: uuid::Uuid::new_v4().simple().to_string(),
@@ -986,6 +1010,7 @@ fn write_one(
             write_ticks_after,
             at_utc: Utc::now(),
             run_id: Some(run_id.to_string()),
+            read_back,
             ..TagEditEntry::default()
         },
         false,
@@ -996,8 +1021,10 @@ fn write_one(
 /// Takes one journaled mark out: whether the file was left alone (changed since or missing),
 /// what went wrong, and the file's size and last write after.
 fn undo_one(entry: &TagEditEntry, journal: &TagEditJournal) -> (bool, Option<String>, (i64, i64)) {
-    let left_alone = file_state(&entry.path) != Some((entry.size_after, entry.write_ticks_after));
-    if left_alone {
+    let as_left = file_state(&entry.path)
+        .is_some_and(|(size, ticks)| size == entry.size_after && same_second(ticks, entry.write_ticks_after))
+        && library_tag_edits::reads_back(&entry.kind, Path::new(&entry.path), entry.read_back.as_ref());
+    if !as_left {
         return (true, None, (0, 0));
     }
     let before = entry
@@ -1006,9 +1033,15 @@ fn undo_one(entry: &TagEditEntry, journal: &TagEditJournal) -> (bool, Option<Str
         .cloned()
         .flatten()
         .and_then(|was| was.trim().parse::<i32>().ok());
-    let result = library_tag_edits::set_advisory(Path::new(&entry.path), before);
+    let at = Path::new(&entry.path);
+    let was = time_of(at);
+    let result = library_tag_edits::set_advisory(at, before);
     if result.error.is_none() {
         journal.mark_undone(&entry.id, false);
+    }
+    if result.changed {
+        let stamped = Stamper::default().stamp(StampTarget::Path, at, was);
+        return (false, result.error, stamped.file_state());
     }
     (false, result.error, file_state(&entry.path).unwrap_or_default())
 }

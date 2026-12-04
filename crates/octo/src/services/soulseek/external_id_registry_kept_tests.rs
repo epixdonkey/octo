@@ -100,6 +100,8 @@ fn heard_video(video: &str, minute: u32) -> HeardRecord {
             itag: None,
         },
         sample_id: None,
+        seconds: None,
+        server_made: false,
     }
 }
 
@@ -228,7 +230,7 @@ fn scans_and_by_id_writers_reach_kept_ids() {
     let filed = registry.songs_filed_under(Some("Daft Punk"), Some("Discovery"), 5);
     assert!(filed.iter().any(|(found, _)| *found == id));
 
-    assert!(registry.set_pending_video(&id, "vid-a", "vid-b"));
+    assert!(registry.set_pending_video(&id, "vid-a", "vid-b", None));
     assert_eq!(registry.apply_pending_video(&kept).as_deref(), Some("vid-a"));
     assert_eq!(kept.lock().you_tube_id.as_deref(), Some("vid-b"));
     assert!(registry.set_you_tube_id(&id, "vid-c"));
@@ -482,6 +484,50 @@ fn a_kept_id_keeps_its_stronger_length_and_takes_blank_facts_from_a_newcomer() {
         ..song("Justice", "D.A.N.C.E.")
     });
     assert_eq!(stronger.shown_length(), (Some(242), LengthSource::Deezer));
+}
+
+fn album(artist: &str, title: &str, catalog_id: Option<&str>) -> SoulseekRouting {
+    SoulseekRouting {
+        kind: RoutingKind::Album,
+        artist: Some(artist.into()),
+        album: Some(title.into()),
+        external_album_id: catalog_id.map(str::to_string),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_kept_album_trades_an_apple_id_for_deezers_and_keeps_deezers_over_apples() {
+    use octo_core::metadata::apple_as_deezer::code_apple_id;
+    let apple = code_apple_id(1_533_983_552).to_string();
+    let registry = ExternalIdRegistry::in_memory();
+
+    // Filed while Deezer was quiet, with Apple's id: Deezer's id for it replaces it.
+    let (_, stood_in) = kept_one(&registry, album("Hans Zimmer", "Interstellar", Some(&apple)));
+    registry.register(album("Hans Zimmer", "Interstellar", Some("185320622")));
+    assert_eq!(
+        stood_in.snapshot().external_album_id.as_deref(),
+        Some("185320622")
+    );
+
+    // Deezer's id stays over a later Apple id, and over another Deezer id.
+    registry.register(album("Hans Zimmer", "Interstellar", Some(&apple)));
+    registry.register(album("Hans Zimmer", "Interstellar", Some("999")));
+    assert_eq!(
+        stood_in.snapshot().external_album_id.as_deref(),
+        Some("185320622")
+    );
+
+    // An Apple id stays over another Apple id.
+    let dune = registry.register(album("Hans Zimmer", "Dune", Some(&apple)));
+    keep(&registry, "hP2", 1, std::slice::from_ref(&dune));
+    let other = registry.peek(&dune).expect("kept");
+    let later = code_apple_id(1_000_000_001).to_string();
+    registry.register(album("Hans Zimmer", "Dune", Some(&later)));
+    assert_eq!(
+        other.snapshot().external_album_id.as_deref(),
+        Some(apple.as_str())
+    );
 }
 
 #[test]
@@ -830,7 +876,7 @@ fn a_broadcast_refusal_and_a_pending_switch_reach_a_cached_kept_line() {
 
     assert!(registry.set_you_tube_id(&id, "vid-a"));
     registry.flush();
-    assert!(registry.set_pending_video(&id, "vid-a", "vid-b"));
+    assert!(registry.set_pending_video(&id, "vid-a", "vid-b", None));
     registry.apply_pending_video(&kept);
     registry.flush();
     assert_eq!(

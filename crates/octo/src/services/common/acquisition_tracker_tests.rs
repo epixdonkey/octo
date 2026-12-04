@@ -19,11 +19,14 @@ use octo_core::settings::{
 use tokio_util::sync::CancellationToken;
 
 use super::*;
+use crate::services::common::test_fakes::until;
 use crate::services::common::test_fakes::{FakeDownloads, FakeLidarr};
 use crate::services::common::{
     AcquisitionRequest, HeartAcquisitionCoordinator, HeartCoordinatorExtras, HeldAcquisition,
     TrackAcquisitionQueue,
 };
+use crate::services::common::{HeldKind, Holder};
+use octo_core::fingerprint::heart_gate::AcquisitionOrigin;
 
 /// A clock the test moves by hand.
 #[derive(Clone)]
@@ -790,6 +793,137 @@ async fn the_watch_outlasts_the_fast_polls_before_giving_up() {
     assert_eq!(calls.load(Ordering::SeqCst), 8);
 }
 
+// --- Found by the file's own tags ------------------------------------------------------
+
+/// A placed FLAC tagged with this artist and title, in a temp folder of its own.
+fn tagged_flac(artist: &str, title: &str) -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("song.flac");
+    std::fs::write(&path, crate::services::test_support::flac()).expect("written");
+    let mut file = TagFile::open(&path).expect("opens");
+    file.set_performers(&[artist.to_string()]);
+    file.set_title(Some(title));
+    file.save().expect("saved");
+    (dir, path.to_string_lossy().into_owned())
+}
+
+/// Every artist and title a lookup was asked by, in order.
+type Asked = Arc<Mutex<Vec<(String, String)>>>;
+
+/// A lookup that answers `id` only when asked by `shown`, the artist and title Navidrome lists
+/// the song under, and records every ask.
+fn shown_under(shown: (&'static str, &'static str), id: &'static str, asked: &Asked) -> LibraryLookup {
+    let asked = asked.clone();
+    Arc::new(move |artist: String, title: String, _: String| {
+        let answer = (artist == shown.0 && title == shown.1).then(|| id.to_string());
+        asked.lock().push((artist, title));
+        async move { Ok::<_, anyhow::Error>(answer) }.boxed()
+    })
+}
+
+fn asks(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    list.iter().map(|(a, t)| (a.to_string(), t.to_string())).collect()
+}
+
+/// A tracker that asks through `lookup` three times, a millisecond apart.
+fn watching(lookup: LibraryLookup) -> Arc<AcquisitionTracker> {
+    let tracker = new_tracker();
+    tracker.configure_watch(|watch| {
+        watch.visibility_poll = Duration::from_millis(1);
+        watch.visibility_attempts = 3;
+        watch.slow_visibility_attempts = 0;
+        watch.library_lookup = Some(lookup);
+    });
+    tracker
+}
+
+#[tokio::test]
+async fn library_id_by_the_files_own_tags() {
+    // Asked by romanized names; Navidrome lists the file under the native names in its tags.
+    let (_dir, path) = tagged_flac("千葉雄喜", "踊りたくなる");
+    let asked = Asked::default();
+    let tracker = watching(shown_under(("千葉雄喜", "踊りたくなる"), "nd-own", &asked));
+    begin(&tracker, "abc", "alice");
+
+    tracker.imported(
+        "soulseek",
+        "abc",
+        Some("Yuki Chiba"),
+        Some("Odoritakunaru"),
+        Some(&path),
+    );
+
+    let row = wait_for(&tracker, "alice", AcquisitionState::Done).await;
+    assert_eq!(row.library_id.as_deref(), Some("nd-own"));
+    assert_eq!(*asked.lock(), asks(&[("千葉雄喜", "踊りたくなる")]));
+}
+
+#[tokio::test]
+async fn the_watch_then_asks_by_the_requests_names() {
+    let (_dir, path) = tagged_flac("Yuki Chiba & Jin Dogg", "Odoritakunaru");
+    let asked = Asked::default();
+    let tracker = watching(shown_under(("Yuki Chiba", "Odoritakunaru"), "nd-asked", &asked));
+    begin(&tracker, "abc", "alice");
+
+    tracker.imported(
+        "soulseek",
+        "abc",
+        Some("Yuki Chiba"),
+        Some("Odoritakunaru"),
+        Some(&path),
+    );
+
+    let row = wait_for(&tracker, "alice", AcquisitionState::Done).await;
+    assert_eq!(row.library_id.as_deref(), Some("nd-asked"));
+    assert_eq!(
+        *asked.lock(),
+        asks(&[
+            ("Yuki Chiba & Jin Dogg", "Odoritakunaru"),
+            ("Yuki Chiba", "Odoritakunaru")
+        ])
+    );
+}
+
+#[tokio::test]
+async fn names_the_file_shares_with_the_request_are_asked_once_a_try() {
+    let (_dir, path) = tagged_flac("Massive Attack", "Teardrop");
+    let asked = Asked::default();
+    let tracker = watching(shown_under(("Portishead", "Roads"), "nd-other", &asked));
+    begin(&tracker, "abc", "alice");
+
+    tracker.imported(
+        "soulseek",
+        "abc",
+        Some("MASSIVE ATTACK"),
+        Some(" teardrop"),
+        Some(&path),
+    );
+
+    let row = wait_for(&tracker, "alice", AcquisitionState::Done).await;
+    assert_eq!(row.library_id, None);
+    let once = ("Massive Attack", "Teardrop");
+    assert_eq!(*asked.lock(), asks(&[once, once, once]));
+}
+
+#[tokio::test]
+async fn a_file_whose_tags_cannot_be_read_is_asked_by_the_requests_names() {
+    let asked = Asked::default();
+    let tracker = watching(shown_under(("A", "B"), "nd-song", &asked));
+    begin(&tracker, "abc", "alice");
+
+    tracker.imported(
+        "soulseek",
+        "abc",
+        Some("A"),
+        Some("B"),
+        Some("/music/missing.flac"),
+    );
+
+    let row = wait_for(&tracker, "alice", AcquisitionState::Done).await;
+    assert_eq!(row.library_id.as_deref(), Some("nd-song"));
+    assert_eq!(*asked.lock(), asks(&[("A", "B")]));
+}
+
 // --- Words beside the ring -------------------------------------------------------------
 
 #[test]
@@ -1009,9 +1143,778 @@ fn a_heart_that_ended_with_nothing_says_why_on_its_row() {
 
     let row = |id: &str| tracker.detail(&key_of("soulseek", id), None).expect("the row");
     assert_eq!(row("failed").error.as_deref(), Some(why));
-    assert_eq!(row("looking").state, AcquisitionState::Failed);
-    assert_eq!(row("looking").error.as_deref(), Some(why));
+    // A row still looking is the coordinator's to end, for the people nothing fetches for.
+    assert_eq!(row("looking").state, AcquisitionState::Queued);
     assert_eq!(row("landing").state, AcquisitionState::Importing);
     assert_eq!(row("landed").state, AcquisitionState::Done);
     assert_ne!(row("landed").error.as_deref(), Some(why));
+}
+
+#[test]
+fn open_row_reads_a_row_only_while_it_has_not_ended() {
+    let tracker = new_tracker();
+    assert_eq!(tracker.open_row("soulseek:help"), None);
+    begin(&tracker, "help", "alice");
+    let row = tracker.open_row("soulseek:help").expect("running");
+    assert_eq!(row.kind, "download");
+    assert_eq!(row.owners, ["alice"]);
+    tracker.complete("soulseek", "help", None);
+    assert_eq!(tracker.open_row("soulseek:help"), None, "done");
+}
+
+#[test]
+fn leave_owner_takes_a_person_off_a_held_row_and_removes_a_row_left_with_nobody() {
+    let tracker = new_tracker();
+    let both = ["alice".to_string(), "bob".to_string()];
+    tracker.hold_row("soulseek", "help", &both, "Waiting", false);
+    assert!(
+        !tracker.leave_owner("soulseek", "help", "alice"),
+        "bob is still on it"
+    );
+    assert_eq!(only(&tracker, "bob").requested_by, ["bob"]);
+    assert!(tracker.for_user("alice").is_empty());
+    assert!(
+        tracker.leave_owner("soulseek", "help", "bob"),
+        "nobody is left: removed"
+    );
+    assert!(tracker.open_row("soulseek:help").is_none());
+    assert!(
+        tracker.leave_owner("soulseek", "help", "bob"),
+        "no such row counts as gone"
+    );
+
+    // A row that is not held is left to `leave_row`, and a finished one stays as it is.
+    begin(&tracker, "plain", "alice");
+    assert!(!tracker.leave_owner("soulseek", "plain", "alice"));
+    assert_eq!(only(&tracker, "alice").external_id, "plain");
+    tracker.hold_row("soulseek", "done", &["alice".to_string()], "Waiting", false);
+    tracker.complete("soulseek", "done", None);
+    assert!(!tracker.leave_owner("soulseek", "done", "alice"));
+}
+
+#[test]
+fn leaving_an_album_claim_drops_the_person_from_the_claim_only() {
+    let tracker = new_tracker();
+    tracker.begin_album("soulseek", "alb", Some("alice"));
+    tracker.begin_album("soulseek", "alb", Some("bob"));
+    tracker.announce("soulseek", Some("alb"), None, &tracks(&[("t1", "A", "T", "Al")]));
+    assert!(tracker.claims_list("soulseek", "t1", "alice"));
+
+    tracker.leave_album_claim("soulseek", "alb", "alice");
+
+    assert!(!tracker.claims_list("soulseek", "t1", "alice"));
+    assert!(tracker.claims_list("soulseek", "t1", "bob"));
+    assert_eq!(
+        only(&tracker, "alice").external_id,
+        "t1",
+        "a row already listed keeps its owners"
+    );
+}
+
+/// A coordinator over `tracker`, Soulseek its one source of songs and albums, a hold store in
+/// memory, its album walks answered by `downloads`.
+struct Waiting {
+    coordinator: Arc<HeartAcquisitionCoordinator>,
+    queue: Arc<TrackAcquisitionQueue>,
+    holds: Arc<SoulseekHoldStore>,
+}
+
+fn waiting(tracker: &Arc<AcquisitionTracker>, downloads: FakeDownloads) -> Waiting {
+    let queue = Arc::new(TrackAcquisitionQueue::new());
+    let holds = Arc::new(SoulseekHoldStore::new(None::<std::path::PathBuf>));
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        subsonic: SubsonicSettings {
+            heart_download_sources: vec![HeartDownloadStep {
+                source: HeartDownloadSource::Soulseek,
+                enabled: Some(true),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    let coordinator = HeartAcquisitionCoordinator::new(
+        settings,
+        queue.clone(),
+        Arc::new(downloads),
+        Arc::new(FakeLidarr::default()),
+        HeartCoordinatorExtras {
+            tracker: Some(tracker.clone()),
+            holds: Some(holds.clone()),
+            ..Default::default()
+        },
+    );
+    Waiting {
+        coordinator,
+        queue,
+        holds,
+    }
+}
+
+/// Every row end the tracker raises: its key and whether it was done.
+fn ends_heard(tracker: &AcquisitionTracker) -> Arc<Mutex<Vec<(String, bool)>>> {
+    let ends: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+    let seen = ends.clone();
+    let _ = tracker.subscribe_ended(Arc::new(move |end: &AcquisitionEnd| {
+        seen.lock().push((end.key.clone(), end.done));
+    }));
+    ends
+}
+
+/// `user`'s hearted album `id`, held for MusicBrainz before any song was fetched.
+fn album_hold(id: &str, user: &str) -> HeldAcquisition {
+    HeldAcquisition {
+        kind: HeldKind::Album,
+        provider: "soulseek".into(),
+        external_id: id.into(),
+        requested_by: Some(user.into()),
+        held_since_utc: Utc::now(),
+        origin: Some(AcquisitionOrigin::AlbumHeart),
+        waiting_for: Some(WaitingFor::MusicBrainz),
+        holders: vec![Holder {
+            user: user.into(),
+            ..Default::default()
+        }],
+        line: Some("Waiting for MusicBrainz".into()),
+        ..Default::default()
+    }
+}
+
+/// Bob's album chain runs out of sources while Alice's own download of one of its songs is still
+/// on its way: her row is not failed, and when her file lands the row ends done, told once.
+#[tokio::test]
+async fn an_album_chain_that_runs_out_of_sources_leaves_a_song_another_heart_still_fetches() {
+    let tracker = new_tracker();
+    let rig = waiting(&tracker, FakeDownloads::default());
+    let ended = ends_heard(&tracker);
+    tracker.begin_album("soulseek", "alb", Some("bob"));
+    tracker.announce(
+        "soulseek",
+        Some("alb"),
+        None,
+        &tracks(&[("t1", "Air", "Sexy Boy", "Moon Safari")]),
+    );
+    begin(&tracker, "t1", "alice");
+    let running = rig.coordinator.clone();
+    let song =
+        tokio::spawn(async move { running.acquire_track("soulseek", "t1", Some("alice"), None).await });
+    let request = next(&rig.queue).await;
+
+    rig.coordinator
+        .acquire_album("soulseek", "alb", Some("bob"), None)
+        .await
+        .expect("ran");
+    assert_ne!(
+        tracker.state_of("soulseek", "t1"),
+        Some(AcquisitionState::Failed),
+        "Alice's download is still on its way"
+    );
+    assert!(ended.lock().is_empty(), "{:?}", ended.lock());
+
+    tracker.imported(
+        "soulseek",
+        "t1",
+        Some("Air"),
+        Some("Sexy Boy"),
+        Some("/music/t1.flac"),
+    );
+    rig.queue.release(&request);
+    request.completion.try_set_result("/music/t1.flac");
+    song.await.expect("joined").expect("the chain ran");
+    assert_eq!(*ended.lock(), [("soulseek:t1".to_string(), true)]);
+    assert_eq!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Done));
+}
+
+/// A walk's song is in the library folder and the watch waits for Navidrome to show it; the album
+/// chain then runs out of sources. The song is not failed: it ends done with its id once
+/// Navidrome shows it, told once.
+#[tokio::test]
+async fn a_landed_song_navidrome_has_not_shown_yet_is_never_failed_by_an_album_chains_end() {
+    let tracker = new_tracker();
+    let shown = Arc::new(tokio::sync::Notify::new());
+    let gate = shown.clone();
+    tracker.configure_watch(|watch| {
+        watch.library_lookup = Some(Arc::new(move |_: String, _: String, _: String| {
+            let gate = gate.clone();
+            async move {
+                gate.notified().await;
+                Ok(Some("nd-t1".to_string()))
+            }
+            .boxed()
+        }));
+    });
+    let rig = waiting(&tracker, FakeDownloads::default());
+    let ended = ends_heard(&tracker);
+    tracker.begin_album("soulseek", "alb", Some("bob"));
+    tracker.announce(
+        "soulseek",
+        Some("alb"),
+        None,
+        &tracks(&[("t1", "Air", "Sexy Boy", "Moon Safari")]),
+    );
+    tracker.imported(
+        "soulseek",
+        "t1",
+        Some("Air"),
+        Some("Sexy Boy"),
+        Some("/music/t1.flac"),
+    );
+    assert_eq!(
+        tracker.state_of("soulseek", "t1"),
+        Some(AcquisitionState::Importing)
+    );
+
+    rig.coordinator
+        .acquire_album("soulseek", "alb", Some("bob"), None)
+        .await
+        .expect("ran");
+    assert_eq!(
+        tracker.state_of("soulseek", "t1"),
+        Some(AcquisitionState::Importing),
+        "landed, waiting for Navidrome"
+    );
+
+    // One waiter: `notify_one` keeps its permit, so the wake cannot be lost.
+    shown.notify_one();
+    until(|| tracker.state_of("soulseek", "t1") == Some(AcquisitionState::Done)).await;
+    assert_eq!(*ended.lock(), [("soulseek:t1".to_string(), true)]);
+    assert_eq!(
+        tracker.landed_library_id("soulseek", "t1").as_deref(),
+        Some("nd-t1")
+    );
+}
+
+/// Songs a walk listed, then the album held for MusicBrainz: after a day of waiting the songs are
+/// still listed and open and the claim still names its person. Once the hold ends and nothing else
+/// keeps the album, the claim goes by the day's rule.
+#[tokio::test]
+async fn songs_listed_before_their_album_was_held_stay_listed_while_it_waits_a_day() {
+    let clock = ManualClock::new();
+    let tracker = tracker_at(&clock);
+    let rig = waiting(&tracker, FakeDownloads::default());
+    tracker.begin_album("soulseek", "alb", Some("bob"));
+    tracker.announce(
+        "soulseek",
+        Some("alb"),
+        None,
+        &tracks(&[
+            ("t1", "Air", "La Femme d'Argent", "Moon Safari"),
+            ("t2", "Air", "Sexy Boy", "Moon Safari"),
+        ]),
+    );
+    let album = rig.holds.hold(album_hold("alb", "bob"));
+    rig.coordinator.hold_row_for(&album);
+
+    clock.advance(TimeDelta::hours(25));
+    let rows = by_id(tracker.for_user("bob"));
+    assert!(
+        rows.contains_key("t1") && rows.contains_key("t2"),
+        "{:?}",
+        rows.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(rows["t1"].state, AcquisitionState::Queued);
+    assert!(tracker.claims_album("soulseek", "alb", "bob"));
+
+    rig.holds.release(&album.key());
+    tracker.release_row("soulseek", "alb", &rig.holds);
+    clock.advance(TimeDelta::hours(25));
+    let _ = tracker.all();
+    assert!(
+        !tracker.claims_album("soulseek", "alb", "bob"),
+        "nothing pins it now"
+    );
+}
+
+/// GUARD. Alice's hold of a song waits; Bob's copy lands: the row ends done, told once.
+#[test]
+fn a_song_one_person_waits_for_in_a_hold_ends_done_when_anothers_copy_lands() {
+    let tracker = new_tracker();
+    let holds = SoulseekHoldStore::new(None::<std::path::PathBuf>);
+    holds.hold(held_record("t1", WaitingFor::NotYetProven));
+    tracker.hold_row("soulseek", "t1", &["alice".to_string()], "Not yet proven", false);
+    begin(&tracker, "t1", "bob");
+    let ended = ends_heard(&tracker);
+
+    tracker.imported("soulseek", "t1", Some("A"), Some("B"), Some("/music/t1.flac"));
+
+    assert_eq!(*ended.lock(), [("soulseek:t1".to_string(), true)]);
+}
+
+/// GUARD. The end a landing raises carries the id Navidrome gave the song.
+#[tokio::test]
+async fn a_landing_tells_its_listeners_the_id_navidrome_gave_it() {
+    let tracker = watching(lookup(|| Ok(Some("nd-1".to_string()))));
+    let ids: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+    let seen = ids.clone();
+    let _ = tracker.subscribe_ended(Arc::new(move |end: &AcquisitionEnd| {
+        seen.lock().push(end.library_id.clone());
+    }));
+    begin(&tracker, "abc", "alice");
+
+    tracker.imported("soulseek", "abc", Some("A"), Some("B"), Some("/music/b.flac"));
+
+    until(|| !ids.lock().is_empty()).await;
+    assert_eq!(*ids.lock(), [Some("nd-1".to_string())]);
+}
+
+/// The album's first chain lands t1 and finds no source for t2. Later the album waits for
+/// MusicBrainz and runs again after more than three hours, when both finished rows have aged off
+/// the list. Its row ends done: a song of it landed.
+#[tokio::test]
+async fn an_album_whose_landed_songs_aged_off_the_list_still_ends_done() {
+    let clock = ManualClock::new();
+    let tracker = tracker_at(&clock);
+    let walker = tracker.clone();
+    let mut walks = 0;
+    let downloads = FakeDownloads::albums(move |_, _| {
+        walks += 1;
+        if walks == 1 {
+            walker.complete("soulseek", "t1", None);
+        }
+        Ok(false)
+    });
+    let rig = waiting(&tracker, downloads);
+    tracker.begin_album("soulseek", "alb", Some("bob"));
+    tracker.announce(
+        "soulseek",
+        Some("alb"),
+        None,
+        &tracks(&[
+            ("t1", "Air", "La Femme d'Argent", "Moon Safari"),
+            ("t2", "Air", "Sexy Boy", "Moon Safari"),
+        ]),
+    );
+    rig.coordinator
+        .acquire_album("soulseek", "alb", Some("bob"), None)
+        .await
+        .expect("ran");
+    assert_eq!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Done));
+
+    let album = rig.holds.hold(album_hold("alb", "bob"));
+    rig.coordinator.hold_row_for(&album);
+    clock.advance(TimeDelta::hours(3) + TimeDelta::minutes(1));
+    let _ = tracker.all();
+    rig.coordinator.resume_held(&album.key());
+    until(|| {
+        matches!(
+            tracker.state_of("soulseek", "alb"),
+            Some(AcquisitionState::Done | AcquisitionState::Failed)
+        )
+    })
+    .await;
+
+    assert_eq!(
+        tracker.state_of("soulseek", "alb"),
+        Some(AcquisitionState::Done),
+        "{:?}",
+        tracker.detail("soulseek:alb", None)
+    );
+}
+
+/// An import is put back (it will try again by itself), and the row stays open. Its next turn
+/// finds nothing: the row fails with that turn's line, told once.
+#[test]
+fn a_fetchers_newer_failure_replaces_its_own_older_try_again_later() {
+    let tracker = new_tracker();
+    begin(&tracker, "t1", "alice");
+    let ended = ends_heard(&tracker);
+
+    let first = tracker.attempt("soulseek", "t1").expect("the row is open");
+    first.later("Waiting for MusicBrainz");
+    drop(first);
+    assert_eq!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Queued));
+
+    let next_turn = tracker.attempt("soulseek", "t1").expect("still open");
+    next_turn.failed("Nobody on Soulseek had it.");
+    drop(next_turn);
+
+    assert_eq!(*ended.lock(), [("soulseek:t1".to_string(), false)]);
+    assert_eq!(
+        tracker
+            .detail("soulseek:t1", None)
+            .and_then(|row| row.error)
+            .as_deref(),
+        Some("Nobody on Soulseek had it.")
+    );
+}
+
+/// A turn made for one person speaks for that person alone: her miss leaves his want open, and the
+/// row ends once his turn ends too.
+#[test]
+fn a_turn_made_for_one_person_never_ends_anothers_want() {
+    let tracker = new_tracker();
+    begin(&tracker, "t1", "alice");
+    begin(&tracker, "t1", "bob");
+    let ended = ends_heard(&tracker);
+
+    let hers = tracker
+        .attempt_for("soulseek", "t1", &["Alice".to_string()])
+        .expect("the row is open");
+    hers.failed("Lidarr did not bring it.");
+    drop(hers);
+
+    assert_eq!(tracker.open_wants("soulseek", "t1"), ["bob"]);
+    assert_eq!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Queued));
+    assert!(ended.lock().is_empty(), "{:?}", ended.lock());
+
+    let his = tracker
+        .attempt_for("soulseek", "t1", &["bob".to_string()])
+        .expect("the row is open");
+    his.failed("Lidarr did not bring it.");
+    drop(his);
+
+    assert_eq!(*ended.lock(), [("soulseek:t1".to_string(), false)]);
+}
+
+/// A turn whose person took their heart back ends their want as left: nothing fails, nothing is
+/// told, no want stays open, and the row nobody owns any more is gone.
+#[test]
+fn a_turn_that_left_fails_nothing() {
+    let tracker = new_tracker();
+    begin(&tracker, "t1", "alice");
+    let ended = ends_heard(&tracker);
+
+    let turn = tracker.attempt("soulseek", "t1").expect("the row is open");
+    turn.left();
+    drop(turn);
+
+    assert!(tracker.open_wants("soulseek", "t1").is_empty());
+    assert_eq!(tracker.state_of("soulseek", "t1"), None);
+    assert!(ended.lock().is_empty(), "{:?}", ended.lock());
+}
+
+/// A person who leaves a row two people own comes off its owners; the row goes with the last one.
+#[test]
+fn a_want_that_ends_left_takes_its_person_off_the_row() {
+    let tracker = new_tracker();
+    begin(&tracker, "t1", "alice");
+    begin(&tracker, "t1", "bob");
+
+    let hers = tracker
+        .attempt_for("soulseek", "t1", &["alice".to_string()])
+        .expect("open");
+    hers.left();
+    drop(hers);
+    assert_eq!(only(&tracker, "bob").requested_by, ["bob"]);
+    assert!(tracker.for_user("alice").is_empty());
+
+    let his = tracker.attempt("soulseek", "t1").expect("open");
+    his.left();
+    drop(his);
+    assert_eq!(tracker.state_of("soulseek", "t1"), None);
+}
+
+/// `stage` moves a row along but never ends it: Done and Failed are refused.
+#[test]
+fn a_stage_never_ends_a_row() {
+    let tracker = new_tracker();
+    begin(&tracker, "t1", "alice");
+    let ended = ends_heard(&tracker);
+
+    tracker.stage("soulseek", "t1", AcquisitionState::Done, None, None);
+    tracker.stage("soulseek", "t1", AcquisitionState::Failed, None, Some("gone"));
+
+    assert_eq!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Queued));
+    assert_eq!(tracker.open_wants("soulseek", "t1"), ["alice"]);
+    assert!(ended.lock().is_empty(), "{:?}", ended.lock());
+}
+
+/// A want a turn speaks for is the turn's to end: another fetcher's miss leaves it open.
+#[test]
+fn a_miss_leaves_open_a_want_a_turn_speaks_for() {
+    let tracker = new_tracker();
+    begin(&tracker, "t1", "alice");
+    begin(&tracker, "t1", "bob");
+    let his = tracker
+        .attempt_for("soulseek", "t1", &["bob".to_string()])
+        .expect("open");
+
+    tracker.fail_wants(
+        "soulseek",
+        "t1",
+        &["alice".to_string(), "bob".to_string()],
+        Some("none"),
+    );
+    assert_eq!(tracker.open_wants("soulseek", "t1"), ["bob"]);
+
+    his.failed("Lidarr did not bring it.");
+    drop(his);
+    assert_eq!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Failed));
+}
+
+/// Asking again re-opens only the people the call names, not everyone whose want failed.
+#[test]
+fn a_heart_again_reopens_only_the_person_it_names() {
+    let tracker = new_tracker();
+    for user in ["alice", "bob", "carol"] {
+        begin(&tracker, "t1", user);
+    }
+    tracker.fail_wants(
+        "soulseek",
+        "t1",
+        &["alice".to_string(), "bob".to_string()],
+        Some("none"),
+    );
+    assert_eq!(tracker.open_wants("soulseek", "t1"), ["carol"]);
+
+    begin(&tracker, "t1", "alice");
+
+    assert_eq!(tracker.open_wants("soulseek", "t1"), ["alice", "carol"]);
+}
+
+/// Each person reads their own want: one who landed reads done with their library, one whose want
+/// failed reads failed, whatever the row says.
+#[test]
+fn each_person_reads_their_own_want_of_a_row_that_ended_two_ways() {
+    let tracker = new_tracker();
+    begin(&tracker, "t1", "alice");
+    begin(&tracker, "t1", "bob");
+    tracker.fail_wants(
+        "soulseek",
+        "t1",
+        &["bob".to_string()],
+        Some("Bob's source had none"),
+    );
+
+    tracker.complete("soulseek", "t1", Some("nd-1"));
+
+    assert_eq!(only(&tracker, "alice").state, AcquisitionState::Done);
+    assert_eq!(only(&tracker, "alice").library_id.as_deref(), Some("nd-1"));
+    let bob = only(&tracker, "bob");
+    assert_eq!(bob.state, AcquisitionState::Failed);
+    assert_eq!(bob.error.as_deref(), Some("Bob's source had none"));
+    assert_eq!(tracker.landed_library_id_for("soulseek", "t1", "bob"), None);
+    assert_eq!(
+        tracker
+            .landed_library_id_for("soulseek", "t1", "alice")
+            .as_deref(),
+        Some("nd-1")
+    );
+}
+
+/// Navidrome shows the file under `/members/alex/` in Alex's library and any other in the shared
+/// one; Alex sees only his, the owner only the shared one.
+fn two_libraries() -> Arc<AcquisitionTracker> {
+    let tracker = new_tracker();
+    tracker.configure_watch(|watch| {
+        watch.visibility_poll = Duration::from_millis(10);
+        watch.library_lookup = Some(Arc::new(|_, _, path: String| {
+            let id = if path.contains("/members/alex/") {
+                "alex-song"
+            } else {
+                "shared-song"
+            };
+            async move { Ok(Some(id.to_string())) }.boxed()
+        }));
+    });
+    tracker.use_visibility(Arc::new(|person: String, _key: String, library: String| {
+        async move { (person == "alex") == (library == "alex-song") }.boxed()
+    }));
+    tracker
+}
+
+/// Every end told: each want it tells, with the library it landed in.
+fn landings_heard(tracker: &AcquisitionTracker) -> Arc<Mutex<Vec<Vec<(String, Option<String>)>>>> {
+    let heard: Arc<Mutex<Vec<Vec<(String, Option<String>)>>>> = Arc::default();
+    let seen = heard.clone();
+    let _ = tracker.subscribe_ended(Arc::new(move |end: &AcquisitionEnd| {
+        seen.lock().push(
+            end.wants
+                .iter()
+                .map(|want| {
+                    let library = match &want.outcome {
+                        WantOutcome::Landed { library_id, .. } => library_id.clone(),
+                        _ => None,
+                    };
+                    (want.person.clone(), library)
+                })
+                .collect(),
+        );
+    }));
+    heard
+}
+
+/// Alex's copy lands in his library first: only his want ends, in his library, and the row stays
+/// open for the owner. The owner's own copy then lands in the shared library: the row takes it,
+/// her want ends there and the row is done. Each person reads their own library.
+#[tokio::test]
+async fn a_copy_lands_only_the_wants_of_people_who_see_its_library() {
+    let tracker = two_libraries();
+    let heard = landings_heard(&tracker);
+    begin(&tracker, "t1", "owner");
+    begin(&tracker, "t1", "alex");
+
+    tracker.imported(
+        "soulseek",
+        "t1",
+        Some("A"),
+        Some("B"),
+        Some("/members/alex/a.flac"),
+    );
+    until(|| !heard.lock().is_empty()).await;
+    assert_eq!(
+        *heard.lock(),
+        [vec![("alex".to_string(), Some("alex-song".to_string()))]]
+    );
+    assert_eq!(tracker.open_wants("soulseek", "t1"), ["owner"]);
+    assert_ne!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Done));
+
+    tracker.imported("soulseek", "t1", Some("A"), Some("B"), Some("/music/a.flac"));
+    until(|| heard.lock().len() == 2).await;
+    assert_eq!(
+        heard.lock()[1],
+        [("owner".to_string(), Some("shared-song".to_string()))]
+    );
+    assert_eq!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Done));
+    assert_eq!(only(&tracker, "alex").library_id.as_deref(), Some("alex-song"));
+    assert_eq!(only(&tracker, "owner").library_id.as_deref(), Some("shared-song"));
+    assert_eq!(
+        tracker.landed_library_id_for("soulseek", "t1", "alex").as_deref(),
+        Some("alex-song")
+    );
+}
+
+/// Both copies are being looked for at once: each is taken by the people who see it, and neither
+/// watch leaves the other's want open for good.
+#[tokio::test]
+async fn two_copies_looked_for_at_once_each_land_their_own_people() {
+    let tracker = two_libraries();
+    let heard = landings_heard(&tracker);
+    begin(&tracker, "t1", "owner");
+    begin(&tracker, "t1", "alex");
+
+    tracker.imported(
+        "soulseek",
+        "t1",
+        Some("A"),
+        Some("B"),
+        Some("/members/alex/a.flac"),
+    );
+    tracker.imported("soulseek", "t1", Some("A"), Some("B"), Some("/music/a.flac"));
+
+    until(|| tracker.state_of("soulseek", "t1") == Some(AcquisitionState::Done)).await;
+    let mut told: Vec<(String, Option<String>)> = heard.lock().iter().flatten().cloned().collect();
+    told.sort();
+    assert_eq!(
+        told,
+        [
+            ("alex".to_string(), Some("alex-song".to_string())),
+            ("owner".to_string(), Some("shared-song".to_string())),
+        ]
+    );
+}
+
+/// A row closed on a library song already known (a song found in the library, or a copy the
+/// library gave) lands only the wants of people who see that library, as a copy the watch finds does.
+#[tokio::test]
+async fn a_row_closed_on_a_known_library_song_lands_only_the_wants_that_see_it() {
+    let tracker = two_libraries();
+    let heard = landings_heard(&tracker);
+    begin(&tracker, "t1", "owner");
+    begin(&tracker, "t1", "alex");
+
+    tracker.complete_in("soulseek", "t1", "shared-song");
+
+    until(|| !heard.lock().is_empty()).await;
+    assert_eq!(
+        *heard.lock(),
+        [vec![("owner".to_string(), Some("shared-song".to_string()))]]
+    );
+    assert_eq!(tracker.open_wants("soulseek", "t1"), ["alex"]);
+    assert_ne!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Done));
+}
+
+/// A failure left unheard while a turn held the want is kept for the chain that said it. When a file
+/// has landed since, and the want went back to open because its person sees nothing of that file,
+/// the old line is not what ends it: only a failure said after the landing does.
+#[tokio::test]
+async fn a_landing_clears_the_failure_an_earlier_turn_left_unheard() {
+    let tracker = two_libraries();
+    let heard = landings_heard(&tracker);
+    begin(&tracker, "t1", "owner");
+    begin(&tracker, "t1", "alex");
+    let turn = tracker
+        .attempt_for("soulseek", "t1", &["alex".to_string()])
+        .expect("the row is open");
+    tracker.fail_wants(
+        "soulseek",
+        "t1",
+        &["alex".to_string()],
+        Some("The play could not get it"),
+    );
+    turn.withdraw();
+    drop(turn);
+    assert_eq!(tracker.open_wants("soulseek", "t1"), ["owner", "alex"]);
+
+    tracker.imported("soulseek", "t1", Some("A"), Some("B"), Some("/music/a.flac"));
+    until(|| !heard.lock().is_empty()).await;
+    assert_eq!(tracker.open_wants("soulseek", "t1"), ["alex"]);
+
+    tracker.settle_deferred("soulseek", "t1", &|_| false);
+
+    assert_eq!(tracker.open_wants("soulseek", "t1"), ["alex"]);
+    assert_ne!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Failed));
+}
+
+/// A want whose fetcher said it will try again by itself is no want nothing fetches: the failure an
+/// earlier chain left unheard does not end it.
+#[test]
+fn a_want_that_will_try_again_is_not_ended_by_a_failure_left_unheard() {
+    let tracker = new_tracker();
+    begin(&tracker, "t1", "alice");
+    let ended = ends_heard(&tracker);
+    let first = tracker.attempt("soulseek", "t1").expect("the row is open");
+    first.later("Waiting for Soulseek");
+    drop(first);
+    let turn = tracker.attempt("soulseek", "t1").expect("still open");
+    tracker.fail_wants(
+        "soulseek",
+        "t1",
+        &["alice".to_string()],
+        Some("No source brought it"),
+    );
+    turn.withdraw();
+    drop(turn);
+
+    tracker.settle_deferred("soulseek", "t1", &|_| false);
+
+    assert_eq!(tracker.state_of("soulseek", "t1"), Some(AcquisitionState::Queued));
+    assert!(ended.lock().is_empty(), "{:?}", ended.lock());
+}
+
+/// A person's own ended want lets them clear the row while another person's goes on.
+#[test]
+fn a_person_whose_own_want_ended_can_clear_a_row_another_persons_keeps_running() {
+    let tracker = new_tracker();
+    begin(&tracker, "t1", "alice");
+    begin(&tracker, "t1", "bob");
+    tracker.fail_wants("soulseek", "t1", &["alice".to_string()], Some("Nothing had it"));
+    assert_eq!(tracker.open_wants("soulseek", "t1"), ["bob"]);
+
+    assert_eq!(
+        tracker.clear("bob", Some("soulseek:t1")),
+        0,
+        "Bob's own want goes on"
+    );
+    assert_eq!(tracker.clear("alice", Some("soulseek:t1")), 1);
+
+    assert!(tracker.for_user("alice").is_empty());
+    assert_eq!(tracker.for_user("bob").len(), 1, "the row stays for Bob");
+}
+
+/// A turn withdrawn leaves its wants as they are when it ends, where one dropped unsaid fails them.
+#[test]
+fn a_withdrawn_turn_leaves_its_wants_open_and_an_unsaid_one_fails_them() {
+    let tracker = new_tracker();
+    begin(&tracker, "t1", "alice");
+    let ended = ends_heard(&tracker);
+
+    let turn = tracker.attempt("soulseek", "t1").expect("the row is open");
+    turn.withdraw();
+    drop(turn);
+    assert_eq!(tracker.open_wants("soulseek", "t1"), ["alice"]);
+    assert!(ended.lock().is_empty(), "{:?}", ended.lock());
+
+    drop(tracker.attempt("soulseek", "t1").expect("still open"));
+    assert_eq!(*ended.lock(), [("soulseek:t1".to_string(), false)]);
 }

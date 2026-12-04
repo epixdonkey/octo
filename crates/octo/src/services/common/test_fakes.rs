@@ -1,8 +1,9 @@
 //! Hand-written fakes for the acquisition tests: the download service, the Lidarr heart
 //! acquisition service and the metadata service, an offline Soulseek link, and `until`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -45,6 +46,9 @@ pub(crate) struct FakeDownloads {
     album: Mutex<AlbumAnswer>,
     pub album_calls: Mutex<Vec<AlbumCall>>,
     pub remaining_calls: Mutex<usize>,
+    /// The album listings held (`hold <n> <album id>`), finished (`finish <n>`) and let go
+    /// (`let go <n>`), in order.
+    pub listings: Mutex<Vec<String>>,
 }
 
 impl Default for FakeDownloads {
@@ -53,6 +57,7 @@ impl Default for FakeDownloads {
             album: Mutex::new(Box::new(|_, _| Ok(false))),
             album_calls: Mutex::new(Vec::new()),
             remaining_calls: Mutex::new(0),
+            listings: Mutex::new(Vec::new()),
         }
     }
 }
@@ -123,6 +128,21 @@ impl IDownloadService for FakeDownloads {
         (self.album.lock())(source, suppress_summary)
     }
 
+    fn hold_album_listing(&self, _: &str, album: &Album) -> Option<u64> {
+        let mut listings = self.listings.lock();
+        let hold = listings.iter().filter(|line| line.starts_with("hold ")).count() as u64 + 1;
+        listings.push(format!("hold {hold} {}", album.id));
+        Some(hold)
+    }
+
+    async fn finish_album_listing(&self, _: &str, _: &Album, hold: u64) {
+        self.listings.lock().push(format!("finish {hold}"));
+    }
+
+    fn let_go_album_listing(&self, hold: u64) {
+        self.listings.lock().push(format!("let go {hold}"));
+    }
+
     fn get_download_status(&self, _: &str) -> Option<DownloadInfo> {
         None
     }
@@ -164,6 +184,21 @@ pub(crate) struct FakeLidarr {
     pub left_alone: Mutex<bool>,
     /// What the next track call waits on when Lidarr is last, read once.
     pub waits: Mutex<Option<crate::services::lidarr::LidarrWaits>>,
+    /// Each `unhearted` call: provider, external id, user.
+    pub unhearted: Mutex<Vec<(String, String, String)>>,
+    /// The songs `follows_heart` answers true for, as `provider:id`.
+    pub follows: Mutex<HashSet<String>>,
+    /// The people `follows_for` answers true for, as `provider:id:person` in lower case. A song
+    /// with none listed answers as `follows_heart` does, for everyone.
+    pub follows_people: Mutex<HashSet<String>>,
+    /// The wants `holds_want` answers true for, as `provider:id:person`.
+    pub holds: Mutex<HashSet<String>>,
+    /// When set, a track call waits until the test notifies it (after it is recorded).
+    pub track_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// The next track call panics once it is let through.
+    pub panic_next_track: AtomicBool,
+    /// How many track calls panicked.
+    pub panics: AtomicUsize,
 }
 
 impl Default for FakeLidarr {
@@ -176,6 +211,13 @@ impl Default for FakeLidarr {
             origins: Mutex::new(Vec::new()),
             left_alone: Mutex::new(false),
             waits: Mutex::new(None),
+            unhearted: Mutex::new(Vec::new()),
+            follows: Mutex::new(HashSet::new()),
+            follows_people: Mutex::new(HashSet::new()),
+            holds: Mutex::new(HashSet::new()),
+            track_gate: Mutex::new(None),
+            panic_next_track: AtomicBool::new(false),
+            panics: AtomicUsize::new(0),
         }
     }
 }
@@ -195,6 +237,14 @@ impl FakeLidarr {
     ) -> Self {
         *self.album.lock() = Box::new(answer);
         self
+    }
+
+    /// Answers the album calls from now on with `answer`.
+    pub fn answer_albums(
+        &self,
+        answer: impl FnMut(&str, &str, bool) -> anyhow::Result<bool> + Send + 'static,
+    ) {
+        *self.album.lock() = Box::new(answer);
     }
 
     /// The calls with exactly these arguments (any asker).
@@ -237,6 +287,14 @@ impl ILidarrHeartAcquisitionService for FakeLidarr {
             notify_failure,
             requested_by.map(str::to_string),
         ));
+        let gate = self.track_gate.lock().clone();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+        if self.panic_next_track.swap(false, Ordering::SeqCst) {
+            self.panics.fetch_add(1, Ordering::SeqCst);
+            panic!("a Lidarr track call a test asked to panic");
+        }
         (self.track.lock())(provider, external_id, notify_failure)
     }
 
@@ -265,6 +323,31 @@ impl ILidarrHeartAcquisitionService for FakeLidarr {
 
     fn waits_on(&self, _: &str, _: &str) -> Option<crate::services::lidarr::LidarrWaits> {
         self.waits.lock().take()
+    }
+
+    fn unhearted(&self, provider: &str, external_id: &str, user: &str) {
+        self.unhearted
+            .lock()
+            .push((provider.to_string(), external_id.to_string(), user.to_string()));
+    }
+
+    fn follows_heart(&self, provider: &str, external_id: &str) -> bool {
+        self.follows.lock().contains(&format!("{provider}:{external_id}"))
+    }
+
+    fn follows_for(&self, provider: &str, external_id: &str, user: &str) -> bool {
+        let song = format!("{provider}:{external_id}:");
+        let people = self.follows_people.lock();
+        if people.iter().any(|known| known.starts_with(&song)) {
+            return people.contains(&format!("{song}{}", user.trim().to_lowercase()));
+        }
+        self.follows_heart(provider, external_id)
+    }
+
+    fn holds_want(&self, provider: &str, external_id: &str, person: &str) -> bool {
+        self.holds
+            .lock()
+            .contains(&format!("{provider}:{external_id}:{}", person.to_lowercase()))
     }
 }
 
@@ -302,6 +385,7 @@ impl IMusicMetadataService for FakeMetadata {
         title: &str,
         _: i32,
         _: Option<i32>,
+        _: Option<(i32, octo_core::soulseek::catalog_length::CatalogSource)>,
     ) -> Vec<Song> {
         self.hits
             .lock()
@@ -318,8 +402,22 @@ impl IMusicMetadataService for FakeMetadata {
         }
     }
 
-    async fn search_catalog_tracks(&self, _: &str, _: i32) -> Option<Vec<(String, String)>> {
-        self.catalog_tracks.lock().clone()
+    async fn search_catalog_tracks(
+        &self,
+        _: &str,
+        _: i32,
+    ) -> Option<Vec<crate::services::i_music_metadata_service::CatalogHit>> {
+        self.catalog_tracks.lock().clone().map(|rows| {
+            rows.into_iter()
+                .map(
+                    |(artist, title)| crate::services::i_music_metadata_service::CatalogHit {
+                        artist,
+                        title,
+                        seconds: None,
+                    },
+                )
+                .collect()
+        })
     }
 
     fn refresh_outside_songs(&self, songs: &mut [Song]) {
@@ -469,5 +567,67 @@ impl ISoulseekLink for OffLink {
 
     fn is_off(&self) -> bool {
         true
+    }
+}
+
+/// A length catalog that knows no track: a download or a walk goes on with no expectation.
+pub(crate) struct NoLengths;
+
+#[async_trait]
+impl crate::services::common::expected_length::LengthCatalog for NoLengths {
+    async fn isrc_track(
+        &self,
+        _isrc: &str,
+        _bulk: bool,
+    ) -> octo_core::metadata::deezer_metadata_service::CatalogTrackAnswer {
+        octo_core::metadata::deezer_metadata_service::CatalogTrackAnswer::found(Vec::new())
+    }
+
+    async fn track(
+        &self,
+        _artist: &str,
+        _title: &str,
+        _bulk: bool,
+    ) -> crate::services::metadata::deezer_metadata_service::TrackAnswer {
+        crate::services::metadata::deezer_metadata_service::TrackAnswer::Missing
+    }
+}
+
+/// A length catalog that never answers, counting every question and those on the bulk lane.
+#[derive(Default)]
+pub(crate) struct BusyLengths {
+    pub(crate) asked: std::sync::atomic::AtomicUsize,
+    pub(crate) bulk: std::sync::atomic::AtomicUsize,
+}
+
+impl BusyLengths {
+    fn note(&self, bulk: bool) {
+        use std::sync::atomic::Ordering;
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        if bulk {
+            self.bulk.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+#[async_trait]
+impl crate::services::common::expected_length::LengthCatalog for BusyLengths {
+    async fn isrc_track(
+        &self,
+        _isrc: &str,
+        bulk: bool,
+    ) -> octo_core::metadata::deezer_metadata_service::CatalogTrackAnswer {
+        self.note(bulk);
+        octo_core::metadata::deezer_metadata_service::CatalogTrackAnswer::busy()
+    }
+
+    async fn track(
+        &self,
+        _artist: &str,
+        _title: &str,
+        bulk: bool,
+    ) -> crate::services::metadata::deezer_metadata_service::TrackAnswer {
+        self.note(bulk);
+        crate::services::metadata::deezer_metadata_service::TrackAnswer::NoAnswer
     }
 }

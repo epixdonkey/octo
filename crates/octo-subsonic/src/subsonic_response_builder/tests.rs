@@ -12,6 +12,8 @@ use octo_core::models::radio::{LastFmRadioStation, LastFmRadioTrack};
 use octo_core::models::subsonic::ExternalPlaylist;
 use octo_core::settings::{LibraryActionSettings, SubsonicSettings};
 use octo_core::soulseek::SoulseekRouting;
+use octo_core::soulseek::row_facts::{FactsWanted, RowFacts, ServeShape};
+use octo_core::soulseek::{DeclaredStream, StreamFacts};
 use serde_json::{Value, json};
 
 use super::*;
@@ -28,6 +30,23 @@ impl IdRegistry for TestIds {
             routing.artist.unwrap_or_default(),
             routing.album.unwrap_or_default()
         )
+    }
+
+    /// Nothing known of any song: rows carry the catalog's length only.
+    fn row_facts(&self, _song_id: &str) -> RowFacts {
+        RowFacts::default()
+    }
+
+    fn facts_wanted(&self, _song_id: &str, _wanted: FactsWanted) {}
+
+    fn outside_listed(&self, _song_id: &str) {}
+
+    fn serve_shape(&self) -> ServeShape {
+        ServeShape::Full
+    }
+
+    fn album_shape(&self) -> ServeShape {
+        ServeShape::Full
     }
 }
 
@@ -161,7 +180,7 @@ fn an_outside_song_with_a_known_length_carries_it() {
         id: "ext-1".into(),
         title: "Genesis".into(),
         artist: "Justice".into(),
-        duration: Some(234),
+        catalog_seconds: Some(234),
         is_local: false,
         ..Default::default()
     };
@@ -176,6 +195,7 @@ fn song(id: &str, title: &str, duration: Option<i32>) -> Song {
         id: id.into(),
         title: title.into(),
         duration,
+        catalog_seconds: duration,
         ..Default::default()
     }
 }
@@ -313,6 +333,7 @@ fn external_song() -> Song {
         title: "Teardrop".into(),
         artist: "Massive Attack".into(),
         duration: Some(330),
+        catalog_seconds: Some(330),
         is_local: false,
         external_provider: Some("soulseek".into()),
         external_id: Some("abc123".into()),
@@ -328,22 +349,21 @@ fn external_song_declares_lossy_when_not_waiting_for_lossless() {
     assert_eq!(row["bitRate"], 128);
 }
 
-/// With the wait enabled, /rest/stream serves the fetched FLAC under this same id,
-/// so the row has to say so. Declaring m4a here is the exact mismatch that leaves
-/// players stuck on "loading".
+/// With the wait enabled, what a row declares is what the registry says the next play serves:
+/// the lossless file and the FLAC stand-in declare FLAC, the video its own format. The frozen
+/// setting alone declares nothing.
 #[test]
-fn external_song_declares_lossless_when_waiting_for_lossless() {
+fn the_wait_alone_declares_nothing_the_next_play_does() {
     let row = builder_with(true).convert_song_to_json(&external_song());
-    assert_eq!(row["suffix"], "flac");
-    assert_eq!(row["contentType"], "audio/flac");
-    // A FLAC's rate is unknown until it is fetched, so none is claimed.
-    assert!(!row.contains_key("bitRate"));
+    assert_eq!(row["suffix"], "m4a");
+    assert_eq!(row["contentType"], "audio/mp4");
+    assert_eq!(row["bitRate"], 128);
 }
 
-/// `TestIds` that also knows the stream of some songs, and notes the ones asked about.
+/// `TestIds` that also knows what some songs' next plays serve, and notes what is asked.
 #[derive(Default)]
 struct StreamIds {
-    facts: std::collections::HashMap<String, StreamFacts>,
+    facts: std::collections::HashMap<String, RowFacts>,
     wanted: std::sync::Mutex<Vec<String>>,
     listed: std::sync::Mutex<Vec<String>>,
 }
@@ -353,11 +373,18 @@ impl IdRegistry for StreamIds {
         TestIds.register(routing)
     }
 
-    fn stream_facts(&self, song_id: &str) -> Option<StreamFacts> {
-        self.facts.get(song_id).cloned()
+    fn row_facts(&self, song_id: &str) -> RowFacts {
+        self.facts.get(song_id).cloned().unwrap_or_else(|| RowFacts {
+            wanted: FactsWanted {
+                size: true,
+                seconds: false,
+                loudness: false,
+            },
+            ..Default::default()
+        })
     }
 
-    fn size_wanted(&self, song_id: &str) {
+    fn facts_wanted(&self, song_id: &str, _wanted: FactsWanted) {
         self.wanted
             .lock()
             .expect("not poisoned")
@@ -369,6 +396,14 @@ impl IdRegistry for StreamIds {
             .lock()
             .expect("not poisoned")
             .push(song_id.to_string());
+    }
+
+    fn serve_shape(&self) -> ServeShape {
+        ServeShape::Full
+    }
+
+    fn album_shape(&self) -> ServeShape {
+        ServeShape::Full
     }
 }
 
@@ -382,15 +417,21 @@ fn builder_over(ids: Arc<StreamIds>, wait_for_lossless: bool) -> SubsonicRespons
     )
 }
 
+/// What the registry says of a video row: the stream's declaration and exact size.
 fn known_stream(itag: &str, ext: &str, size: u64, bit_rate: Option<i32>) -> Arc<StreamIds> {
+    let stream = StreamFacts {
+        size: Some(size),
+        itag: Some(itag.into()),
+        ext: Some(ext.into()),
+        bit_rate,
+        ..Default::default()
+    };
     let mut ids = StreamIds::default();
     ids.facts.insert(
         "abc123".into(),
-        StreamFacts {
-            size: Some(size),
-            itag: Some(itag.into()),
-            ext: Some(ext.into()),
-            bit_rate,
+        RowFacts {
+            declared: stream.declared(),
+            size: stream.size,
             ..Default::default()
         },
     );
@@ -471,11 +512,9 @@ fn an_outside_song_with_measured_loudness_sends_its_replay_gain() {
     let mut ids = StreamIds::default();
     ids.facts.insert(
         "abc123".into(),
-        StreamFacts {
+        RowFacts {
             size: Some(6_755_585),
-            itag: Some("140".into()),
-            track_gain: Some(-10.0),
-            track_peak: Some(1.135011),
+            gain: Some((-10.0, Some(1.135011))),
             ..Default::default()
         },
     );
@@ -497,18 +536,33 @@ fn an_outside_song_with_measured_loudness_sends_its_replay_gain() {
     // Not measured yet: the empty object every row carries.
     let row = builder_over(Arc::new(StreamIds::default()), false).convert_song_to_json(&external_song());
     assert_eq!(row["replayGain"], json!({}));
-    // Waiting for lossless: the FLAC is not the stream that was measured.
-    let row = builder_over(ids, true).convert_song_to_json(&external_song());
-    assert_eq!(row["replayGain"], json!({}));
 }
 
+/// What a lossless row declares is the registry's to say (`held_files` decides it); a row the
+/// registry gives no declaration is declared as the video's format 140, whatever the frozen
+/// setting says.
 #[test]
-fn a_lossless_wait_never_sends_a_size_even_when_the_stream_is_known() {
-    let ids = known_stream("140", "m4a", 6_755_585, Some(129));
-    let row = builder_over(ids.clone(), true).convert_song_to_json(&external_song());
+fn a_lossless_row_declares_flac_with_no_size() {
+    let mut ids = StreamIds::default();
+    ids.facts.insert(
+        "abc123".into(),
+        RowFacts {
+            declared: Some(DeclaredStream {
+                suffix: "flac".into(),
+                content_type: "audio/flac".into(),
+                bit_rate: None,
+            }),
+            lossless_declared: true,
+            ..Default::default()
+        },
+    );
+    let row = builder_over(Arc::new(ids), false).convert_song_to_json(&external_song());
     assert!(!row.contains_key("size"));
     assert_eq!(row["suffix"], "flac");
-    assert!(ids.wanted.lock().expect("not poisoned").is_empty());
+    assert!(!row.contains_key("bitRate"));
+    let fallback = builder_over(Arc::new(StreamIds::default()), true).convert_song_to_json(&external_song());
+    assert_eq!(fallback["suffix"], "m4a");
+    assert_eq!(fallback["bitRate"], 128);
 }
 
 #[test]
@@ -1216,6 +1270,7 @@ fn a_radio_station_is_a_read_only_playlist() {
         tracks: vec![
             LastFmRadioTrack {
                 duration: Some(100),
+                is_local: true,
                 ..Default::default()
             },
             LastFmRadioTrack::default(),
@@ -1223,8 +1278,14 @@ fn a_radio_station_is_a_read_only_playlist() {
         ..Default::default()
     };
     assert_eq!(
-        octo_core::json::to_string(&builder().radio_playlist_fields(&station)),
-        r#"{"id":"or1","name":"Radio","owner":"alice","public":false,"songCount":2,"duration":100,"created":"2026-01-02T03:04:05.000Z","changed":"2026-01-02T03:04:05.000Z","coverArt":"or1","readonly":true,"validUntil":"2026-01-02T03:04:05.000Z","octoGroup":"station"}"#
+        // The row as getPlaylists writes it in JSON: through the Playlist table, which leaves a
+        // false `public` out.
+        octo_core::json::to_string(&super::row_writer::json_row(
+            super::row_writer::RowKind::Playlist,
+            &builder().radio_playlist_fields(&station),
+            ServeShape::Full
+        )),
+        r#"{"id":"or1","name":"Radio","owner":"alice","songCount":2,"duration":100,"created":"2026-01-02T03:04:05.000Z","changed":"2026-01-02T03:04:05.000Z","coverArt":"or1","readonly":true,"validUntil":"2026-01-02T03:04:05.000Z","octoGroup":"station"}"#
     );
     let songs = [song("s1", "One", None)];
     let json = json_of(&builder().create_radio_playlist_response("Json", &station, &songs));
@@ -1263,7 +1324,9 @@ fn an_entries_playlist_passes_navidromes_entries_through() {
         concat!(
             "<subsonic-response status=\"ok\" version=\"1.16.1\" xmlns=\"http://subsonic.org/restapi\">\n",
             "  <playlist id=\"og1\" songCount=\"2\" duration=\"200\">\n",
-            "    <entry id=\"n1\" duration=\"200\" rate=\"1.50\" starred=\"true\" title=\"Café\" />\n",
+            "    <entry id=\"n1\" duration=\"200\" rate=\"1.50\" starred=\"true\" title=\"Café\">\n",
+            "      <genres name=\"x\" />\n",
+            "    </entry>\n",
             "    <entry id=\"n2\" duration=\"7\" />\n",
             "  </playlist>\n",
             "</subsonic-response>"
@@ -1293,14 +1356,161 @@ fn an_entries_playlist_keeps_each_entrys_replay_gain_in_xml() {
     assert!(rows[1].elements().next().is_none());
 }
 
+/// The facts of a named caller Octo could ask about, with Soulseek as where Better quality looks.
+fn named_facts() -> LibraryActionsFacts<'static> {
+    LibraryActionsFacts {
+        admin_known: true,
+        unnamed: false,
+        upgrade_sources: "Soulseek",
+        album_rule: None,
+        split_notes: None,
+    }
+}
+
+#[test]
+fn library_actions_say_how_better_quality_stands_and_where_it_looks_whatever_is_ready() {
+    use octo_core::settings::{LibraryAction, LibraryActionDefinition};
+    let quality = |on: bool| LibraryActionSettings {
+        enabled: true,
+        allowed_users: vec!["alice".into()],
+        actions: vec![LibraryActionDefinition {
+            action: LibraryAction::BetterQuality,
+            enabled: on,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let said = |settings: &LibraryActionSettings, ready: bool, sources: &str| {
+        let facts = LibraryActionsFacts {
+            upgrade_sources: sources,
+            ..named_facts()
+        };
+        json_of(&builder().create_library_actions_response(
+            settings,
+            Some("alice"),
+            1,
+            ready,
+            sources,
+            true,
+            false,
+            false,
+            &facts,
+        ))["subsonic-response"]["libraryActions"]
+            .clone()
+    };
+    // Off whether or not a source is ready; "noSource" when it is on and none is; "on" with one.
+    assert_eq!(said(&quality(false), true, "Soulseek")["upgrade"], "off");
+    assert_eq!(said(&quality(false), false, "Soulseek")["upgrade"], "off");
+    assert_eq!(
+        said(&quality(true), false, "Soulseek or Lidarr")["upgrade"],
+        "noSource"
+    );
+    assert_eq!(said(&quality(true), true, "Soulseek")["upgrade"], "on");
+    // Where it looks is always said, so words can name what is missing; the older upgradeSource
+    // stays null until a source is ready.
+    let missing = said(&quality(true), false, "Soulseek or Lidarr");
+    assert_eq!(missing["upgradeSources"], "Soulseek or Lidarr");
+    assert_eq!(missing["upgradeSource"], Value::Null);
+    assert_eq!(said(&quality(true), true, "Lidarr")["upgradeSource"], "Lidarr");
+}
+
+#[test]
+fn library_actions_say_whether_the_caller_is_known_and_named() {
+    let off = LibraryActionSettings::default();
+    let said =
+        |facts: &LibraryActionsFacts<'_>| {
+            json_of(&builder().create_library_actions_response(
+                &off, None, 1, false, "Soulseek", false, false, false, facts,
+            ))["subsonic-response"]["libraryActions"]
+                .clone()
+        };
+    let named = said(&named_facts());
+    assert_eq!(
+        (&named["adminKnown"], &named["caller"]),
+        (&json!(true), &json!("named"))
+    );
+    // An API key names nobody, and an admin Octo could not ask about is not a person who is not one.
+    let unnamed = said(&LibraryActionsFacts {
+        admin_known: false,
+        unnamed: true,
+        ..named_facts()
+    });
+    assert_eq!(
+        (&unnamed["adminKnown"], &unnamed["caller"], &unnamed["admin"]),
+        (&json!(false), &json!("unnamed"), &json!(false))
+    );
+}
+
+#[test]
+fn library_actions_leave_the_album_rule_and_the_split_notes_out_until_there_is_one() {
+    let off = LibraryActionSettings::default();
+    let said =
+        |facts: &LibraryActionsFacts<'_>| {
+            json_of(&builder().create_library_actions_response(
+                &off, None, 1, false, "Soulseek", false, false, false, facts,
+            ))["subsonic-response"]["libraryActions"]
+                .clone()
+        };
+    let bare = said(&named_facts());
+    assert!(bare.get("albumRule").is_none());
+    assert!(bare.get("splitNotes").is_none());
+
+    let note = |songs: &[&str]| SplitNote {
+        songs: songs.iter().map(|id| id.to_string()).collect(),
+        reason: SPLIT_NOTE_CROSS_LIBRARY.to_string(),
+    };
+    let notes = [note(&["a", "b"]), note(&["c"])];
+    let ruled = said(&LibraryActionsFacts {
+        album_rule: Some("folderOnly"),
+        split_notes: Some(&notes),
+        ..named_facts()
+    });
+    assert_eq!(ruled["albumRule"], "folderOnly");
+    assert_eq!(
+        ruled["splitNotes"],
+        json!([
+            { "songs": ["a", "b"], "reason": "crossLibrary" },
+            { "songs": ["c"], "reason": "crossLibrary" },
+        ])
+    );
+    // A report with no such album says so with an empty list; no report leaves the key out.
+    let none = said(&LibraryActionsFacts {
+        split_notes: Some(&[]),
+        ..named_facts()
+    });
+    assert_eq!(none["splitNotes"], json!([]));
+    // At most 500 are sent.
+    let many: Vec<SplitNote> = (0..MAX_SPLIT_NOTES + 20)
+        .map(|i| note(&[&i.to_string()]))
+        .collect();
+    let capped = said(&LibraryActionsFacts {
+        split_notes: Some(&many),
+        ..named_facts()
+    });
+    assert_eq!(
+        capped["splitNotes"].as_array().map(Vec::len),
+        Some(MAX_SPLIT_NOTES)
+    );
+}
+
 #[test]
 fn library_actions_offer_what_is_enabled() {
     let off = LibraryActionSettings::default();
     assert_eq!(
         builder()
-            .create_library_actions_response(&off, Some("admin"), 1, true, "Soulseek", false, false, false)
+            .create_library_actions_response(
+                &off,
+                Some("admin"),
+                1,
+                true,
+                "Soulseek",
+                false,
+                false,
+                false,
+                &named_facts()
+            )
             .text(),
-        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"octo","openSubsonic":true,"libraryActions":{"enabled":false,"allowed":false,"dryRun":true,"actions":[],"admin":false,"keepDays":30,"parallel":1,"upgradeSource":"Soulseek"}}}"#
+        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"octo","openSubsonic":true,"libraryActions":{"enabled":false,"allowed":false,"dryRun":true,"actions":[],"admin":false,"adminKnown":true,"caller":"named","keepDays":30,"parallel":1,"upgradeSource":"Soulseek","upgrade":"off","upgradeSources":"Soulseek"}}}"#
     );
     let mut on = LibraryActionSettings {
         enabled: true,
@@ -1324,6 +1534,7 @@ fn library_actions_offer_what_is_enabled() {
         true,
         false,
         false,
+        &named_facts(),
     ));
     assert_eq!(json["subsonic-response"]["libraryActions"]["allowed"], true);
     assert_eq!(json["subsonic-response"]["libraryActions"]["admin"], true);
@@ -1331,17 +1542,34 @@ fn library_actions_offer_what_is_enabled() {
         json["subsonic-response"]["libraryActions"]["actions"],
         json!(["remove", "upgrade", "lyrics", "cover-swap", "checkVersion"])
     );
-    let json = json_of(
-        &builder().create_library_actions_response(&on, None, 3, false, "Lidarr", true, false, false),
-    );
+    let json = json_of(&builder().create_library_actions_response(
+        &on,
+        None,
+        3,
+        false,
+        "Lidarr",
+        true,
+        false,
+        false,
+        &named_facts(),
+    ));
     assert_eq!(
         json["subsonic-response"]["libraryActions"]["actions"],
         json!(["remove", "lyrics", "cover-swap", "checkVersion"])
     );
     // Version 3: remove only for a Navidrome admin; the edits whenever the server can make them,
     // cover last and only with a cover finder.
-    let json =
-        json_of(&builder().create_library_actions_response(&on, None, 3, true, "Lidarr", false, true, false));
+    let json = json_of(&builder().create_library_actions_response(
+        &on,
+        None,
+        3,
+        true,
+        "Lidarr",
+        false,
+        true,
+        false,
+        &named_facts(),
+    ));
     assert_eq!(
         json["subsonic-response"]["libraryActions"]["actions"],
         json!([
@@ -1356,9 +1584,17 @@ fn library_actions_offer_what_is_enabled() {
             "restore"
         ])
     );
-    let json = json_of(
-        &builder().create_library_actions_response(&off, None, 1, false, "Soulseek", true, true, true),
-    );
+    let json = json_of(&builder().create_library_actions_response(
+        &off,
+        None,
+        1,
+        false,
+        "Soulseek",
+        true,
+        true,
+        true,
+        &named_facts(),
+    ));
     assert_eq!(
         json["subsonic-response"]["libraryActions"]["actions"],
         json!(["retag", "joinAlbum", "lookup", "undo", "restore", "cover"])
@@ -1398,6 +1634,7 @@ fn wrong_lyrics_and_wrong_cover_are_offered_only_when_switched_on() {
             false,
             false,
             false,
+            &named_facts(),
         ))["subsonic-response"]["libraryActions"]["actions"]
             .clone()
     };
@@ -1531,7 +1768,7 @@ fn extensions_json_adds_octos_own_and_missing_versions() {
     assert_eq!(reply.content_type, "application/json");
     assert_eq!(
         reply.text(),
-        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","openSubsonic":true,"openSubsonicExtensions":[{"name":"songLyrics","versions":[1,2]},{"name":"octoLyrics","versions":[1]},{"name":"octoAcquisitions","versions":[1,2,3,4]},{"name":"octoLibraryActions","versions":[1,2,3]},{"name":"octoImports","versions":[1,2]},{"name":"octoLists","versions":[1,2]}]}}"#
+        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","openSubsonic":true,"openSubsonicExtensions":[{"name":"songLyrics","versions":[1,2]},{"name":"octoLyrics","versions":[1]},{"name":"octoAcquisitions","versions":[1,2,3,4,5,6]},{"name":"octoLibraryActions","versions":[1,2,3]},{"name":"octoImports","versions":[1,2]},{"name":"octoLists","versions":[1,2]}]}}"#
     );
     // Lyrics choices off and library actions off leave those two out.
     let reply = builder().merge_open_subsonic_extensions(
@@ -1543,7 +1780,7 @@ fn extensions_json_adds_octos_own_and_missing_versions() {
     );
     assert_eq!(
         reply.text(),
-        r#"{"subsonic-response":{"status":"ok","openSubsonicExtensions":[{"name":"octoAcquisitions","versions":[1,2,3,4]},{"name":"songLyrics","versions":[1,2]},{"name":"octoImports","versions":[1,2]},{"name":"octoLists","versions":[1,2]}]}}"#
+        r#"{"subsonic-response":{"status":"ok","openSubsonicExtensions":[{"name":"octoAcquisitions","versions":[1,2,3,4,5,6]},{"name":"songLyrics","versions":[1,2]},{"name":"octoImports","versions":[1,2]},{"name":"octoLists","versions":[1,2]}]}}"#
     );
     // A failed answer is written back as it was read.
     let failed = r#"{"subsonic-response":{"status":"failed","error":{"code":40,"message":"isn't"}}}"#;
@@ -1579,6 +1816,8 @@ fn extensions_xml_adds_octos_own_and_reindents() {
             "    <versions>2</versions>\n",
             "    <versions>3</versions>\n",
             "    <versions>4</versions>\n",
+            "    <versions>5</versions>\n",
+            "    <versions>6</versions>\n",
             "  </openSubsonicExtensions>\n",
             "  <openSubsonicExtensions name=\"octoImports\">\n",
             "    <versions>1</versions>\n",
@@ -1615,7 +1854,7 @@ fn the_places_extension_is_listed_last_only_with_place_data() {
     };
     assert_eq!(
         listed(true),
-        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","openSubsonic":true,"openSubsonicExtensions":[{"name":"songLyrics","versions":[1,2]},{"name":"octoLyrics","versions":[1]},{"name":"octoAcquisitions","versions":[1,2,3,4]},{"name":"octoLibraryActions","versions":[1,2,3]},{"name":"octoImports","versions":[1,2]},{"name":"octoLists","versions":[1,2]},{"name":"octoPlaces","versions":[1]}]}}"#
+        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","openSubsonic":true,"openSubsonicExtensions":[{"name":"songLyrics","versions":[1,2]},{"name":"octoLyrics","versions":[1]},{"name":"octoAcquisitions","versions":[1,2,3,4,5,6]},{"name":"octoLibraryActions","versions":[1,2,3]},{"name":"octoImports","versions":[1,2]},{"name":"octoLists","versions":[1,2]},{"name":"octoPlaces","versions":[1]}]}}"#
     );
     assert!(!listed(false).contains("octoPlaces"));
     let own = builder()
@@ -1673,7 +1912,7 @@ fn extensions_without_an_answer_list_octos_own() {
         builder()
             .merge_open_subsonic_extensions("json", None, None, true, true)
             .text(),
-        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"octo","openSubsonicExtensions":[{"name":"octoAcquisitions","versions":[1,2,3,4]},{"name":"octoLyrics","versions":[1]},{"name":"octoLibraryActions","versions":[1,2,3]},{"name":"songLyrics","versions":[1,2]},{"name":"octoImports","versions":[1,2]},{"name":"octoLists","versions":[1,2]}]}}"#
+        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"octo","openSubsonicExtensions":[{"name":"octoAcquisitions","versions":[1,2,3,4,5,6]},{"name":"octoLyrics","versions":[1]},{"name":"octoLibraryActions","versions":[1,2,3]},{"name":"songLyrics","versions":[1,2]},{"name":"octoImports","versions":[1,2]},{"name":"octoLists","versions":[1,2]}]}}"#
     );
     assert_eq!(
         builder()
@@ -1686,6 +1925,8 @@ fn extensions_without_an_answer_list_octos_own() {
             "    <versions>2</versions>\n",
             "    <versions>3</versions>\n",
             "    <versions>4</versions>\n",
+            "    <versions>5</versions>\n",
+            "    <versions>6</versions>\n",
             "  </openSubsonicExtensions>\n",
             "  <openSubsonicExtensions name=\"songLyrics\">\n",
             "    <versions>1</versions>\n",

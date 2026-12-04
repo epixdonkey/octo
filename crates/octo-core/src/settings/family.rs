@@ -89,17 +89,43 @@ impl FamilySettings {
     /// What to tell the owner when requests come through a proxy at `proxy` that is not trusted:
     /// the exact setting that fixes it.
     pub fn untrusted_proxy_fix(&self, proxy: std::net::IpAddr) -> String {
-        let listed = self.trusted_proxies.trim().trim_end_matches(',').trim();
-        let value = if listed.is_empty() {
-            proxy.to_string()
-        } else {
-            format!("{listed}, {proxy}")
-        };
+        let value = self.trusted_with(proxy);
         format!(
             "Octo is reached through a proxy at {proxy} that it does not trust, so everyone counts \
              as away from home. Set Family:TrustedProxies (environment variable \
              FAMILY__TRUSTEDPROXIES) to \"{value}\" and restart Octo."
         )
+    }
+
+    /// The same, for the dashboard's Settings page while the environment is where the value is set:
+    /// it names the variable alone, as the page shows the field by its name and read-only.
+    pub fn untrusted_proxy_fix_in_environment(&self, proxy: std::net::IpAddr) -> String {
+        let value = self.trusted_with(proxy);
+        format!(
+            "Octo is reached through a proxy at {proxy} that it does not trust, so everyone counts \
+             as away from home. Set FAMILY__TRUSTEDPROXIES to \"{value}\" and restart Octo."
+        )
+    }
+
+    /// The same, for the dashboard's Settings page: it names the Trusted proxies field beside it,
+    /// which takes effect at once.
+    pub fn untrusted_proxy_fix_here(&self, proxy: std::net::IpAddr) -> String {
+        let value = self.trusted_with(proxy);
+        format!(
+            "Octo is reached through a proxy at {proxy} that it does not trust, so everyone counts \
+             as away from home. Set Trusted proxies below to \"{value}\"."
+        )
+    }
+
+    /// The trusted proxies as written, without the parts Octo cannot read, with `proxy` added.
+    fn trusted_with(&self, proxy: std::net::IpAddr) -> String {
+        self.trusted_proxies
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|piece| !parse_networks(piece).0.is_empty())
+            .map(str::to_string)
+            .chain([proxy.to_string()])
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// Whether `MembersPath` asks for the folder next to the music: `Auto`, or blank.
@@ -189,6 +215,56 @@ mod tests {
             "{fix}"
         );
         assert!(fix.contains("\"127.0.0.0/8, ::1/128, 172.18.0.5\""), "{fix}");
+    }
+
+    #[test]
+    fn the_settings_page_line_names_the_variable_alone_while_the_environment_sets_the_value() {
+        let s = FamilySettings {
+            trusted_proxies: "10.0.0.0/8".to_string(),
+            ..FamilySettings::default()
+        };
+        assert_eq!(
+            s.untrusted_proxy_fix_in_environment("172.18.0.5".parse().unwrap()),
+            "Octo is reached through a proxy at 172.18.0.5 that it does not trust, so everyone counts as \
+             away from home. Set FAMILY__TRUSTEDPROXIES to \"10.0.0.0/8, 172.18.0.5\" and restart Octo."
+        );
+    }
+
+    #[test]
+    fn the_value_to_copy_holds_only_what_octo_reads() {
+        let s = FamilySettings {
+            trusted_proxies: "10.0.0.0/8 proxy.lan, 172.18.0.0/33,\n::1/128".to_string(),
+            ..FamilySettings::default()
+        };
+        let proxy = "172.18.0.5".parse().unwrap();
+        for line in [
+            s.untrusted_proxy_fix(proxy),
+            s.untrusted_proxy_fix_in_environment(proxy),
+            s.untrusted_proxy_fix_here(proxy),
+        ] {
+            assert!(line.contains("\"10.0.0.0/8, ::1/128, 172.18.0.5\""), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_settings_page_line_names_the_field_beside_it() {
+        let s = FamilySettings::default();
+        let line = s.untrusted_proxy_fix_here("172.18.0.5".parse().unwrap());
+        assert!(line.contains("Trusted proxies below"), "{line}");
+        assert!(line.contains("\"127.0.0.0/8, ::1/128, 172.18.0.5\""), "{line}");
+        assert!(
+            !line.contains("FAMILY__TRUSTEDPROXIES") && !line.contains("restart"),
+            "{line}"
+        );
+        let empty = FamilySettings {
+            trusted_proxies: "  ,".to_string(),
+            ..FamilySettings::default()
+        };
+        assert!(
+            empty
+                .untrusted_proxy_fix_here("172.18.0.5".parse().unwrap())
+                .contains("\"172.18.0.5\"")
+        );
     }
 
     #[test]

@@ -30,14 +30,14 @@ use super::replace_anyway::{self, OtherTake, PickCompare, ReplaceCheck};
 use super::soulseek_hold_store::Holder;
 use super::track_acquisition_queue::{AcquisitionHeld, TrackAcquisitionQueue};
 use crate::services::common::AcquisitionTarget;
-use crate::services::family::LibraryWriteGate;
+use crate::services::family::{LibraryWriteGate, WriteDecision};
 use crate::services::library::library_action_executor::LibraryActionExecutor;
 use crate::services::library::library_action_journal::LibraryActionJournal;
 use crate::services::library::upgrade_queue::{AudioSummary, UpgradeAsk, UpgradeQueue};
 use crate::services::library::{NavidromeSongPathResolver, UpgradeSources};
 use crate::services::lidarr::{LidarrArtistMusic, LidarrClient, LidarrTrackFetcher};
 use crate::services::local::ILocalLibraryService;
-use crate::services::soulseek::rejected_peer_registry::RejectedPeerRegistry;
+use crate::services::soulseek::rejected_peer_registry::{RejectedPeerRegistry, SongScope};
 use crate::services::soulseek::soulseek_candidates::{self, Judged};
 use crate::services::soulseek::soulseek_download_service::SoulseekDownloadService;
 use crate::services::soulseek::{ExternalIdRegistry, ISoulseekLink, SoulseekMetadataService};
@@ -66,6 +66,22 @@ impl FindTarget {
     /// Whether the library song's own file was found to be another take than the studio one.
     pub fn is_another_take(&self) -> bool {
         self.audio_take.is_some_and(|kind| kind != RecordingKind::Studio)
+    }
+
+    /// The song a refused file is remembered for: the outside song's own, or for a plain library
+    /// song its names and length.
+    pub fn song_scope(&self) -> SongScope {
+        match self.external_id.as_deref().filter(|id| !id.trim().is_empty()) {
+            Some(id) => SongScope::of(
+                SoulseekMetadataService::PROVIDER_NAME,
+                id,
+                &self.artist,
+                &self.title,
+                self.album.as_deref(),
+                self.duration,
+            ),
+            None => SongScope::named(&self.artist, &self.title, self.album.as_deref(), self.duration),
+        }
     }
 }
 
@@ -287,6 +303,8 @@ pub const MUSIC_BRAINZ_BUSY: &str = "MusicBrainz is busy, try again";
 pub const LOSSY_OVER_LOSSLESS: &str = "Your copy is lossless and this one is not. Replace it anyway?";
 /// Lidarr, for an artist with music in it already: no copy of it is listed or fetched.
 pub const LIDARR_LEFT_ALONE: &str = "Lidarr was left alone: this artist already has music in your Lidarr";
+/// A pick of someone whose songs are asked for first, when nothing asked for it.
+pub const ASK_FIRST: &str = "Songs for this account are asked for first. Ask for this one instead.";
 
 /// The services a look uses when it needs them. Each may be missing.
 #[derive(Default, Clone)]
@@ -856,6 +874,18 @@ impl SongFinder {
         anyway: Option<bool>,
         find: impl FnOnce(&[FoundCopy]) -> Option<FoundCopy>,
     ) -> PickOutcome {
+        // Only someone whose music may be added now gets a copy: the routes ask for the song
+        // instead for a member who must ask first, and nothing goes to the shared library for
+        // one who reaches this anyway.
+        if let Some(gate) = self.services.family.get() {
+            match gate.decide(Some(user)) {
+                WriteDecision::Shared | WriteDecision::Member(_) => {}
+                WriteDecision::Request { full, .. } => {
+                    return PickOutcome::skipped(full.unwrap_or_else(|| ASK_FIRST.to_string()));
+                }
+                WriteDecision::Refuse { message, .. } => return PickOutcome::skipped(message),
+            }
+        }
         let Some(job) = self
             .jobs
             .lock()
@@ -940,9 +970,10 @@ impl SongFinder {
     ) -> Option<String> {
         let defaults = SoulseekSettings::default();
         let hit = copy.pick.to_hit()?;
+        let scope = target.song_scope();
         let why = soulseek_candidates::pick_refusal(
             &hit,
-            judged(target, settings.unwrap_or(&defaults), rejected, remembers),
+            judged(target, settings.unwrap_or(&defaults), rejected, remembers, &scope),
             true,
         )?;
         Some(format!(
@@ -959,8 +990,12 @@ impl SongFinder {
     ) -> Option<String> {
         let defaults = SoulseekSettings::default();
         let hit = copy.pick.to_hit()?;
-        let why =
-            soulseek_candidates::pick_refusal(&hit, judged(target, &defaults, rejected, remembers), false)?;
+        let scope = target.song_scope();
+        let why = soulseek_candidates::pick_refusal(
+            &hit,
+            judged(target, &defaults, rejected, remembers, &scope),
+            false,
+        )?;
         Some(format!("{why}, so it is not fetched again."))
     }
 
@@ -1023,7 +1058,8 @@ impl SongFinder {
                 .entry((hit.username.as_str(), hit.filename.as_str()))
                 .or_insert(i as i32 + 1);
         }
-        let song = judged(target, settings, rejected, remembers);
+        let scope = target.song_scope();
+        let song = judged(target, settings, rejected, remembers, &scope);
         struct Row<'a> {
             hit: &'a SoulseekFileHit,
             rank: Option<i32>,
@@ -1250,6 +1286,7 @@ fn judged<'a>(
     settings: &'a SoulseekSettings,
     rejected: Option<&'a RejectedPeerRegistry>,
     remembers: bool,
+    scope: &'a SongScope,
 ) -> Judged<'a> {
     // A library file that is another take than the studio one is replaced by the plain song,
     // whose album and length are not that take's.
@@ -1266,6 +1303,7 @@ fn judged<'a>(
         rejected,
         remembers_rejections: remembers,
         artist: Some(&target.artist),
+        scope: Some(scope),
     }
 }
 
@@ -1503,7 +1541,7 @@ async fn fetch(
                     ..
                 } => return PickOutcome::skipped(MUSIC_BRAINZ_BUSY),
                 // Nothing else of the catalog is needed to fetch it: the shipped checks decide.
-                GateStart::Hold { .. } | GateStart::End { .. } => Vec::new(),
+                GateStart::Hold { .. } => Vec::new(),
             }
         }
         None => Vec::new(),
@@ -1534,7 +1572,8 @@ async fn fetch(
         target.artist,
         target.title
     );
-    // A family member's pick lands where their music goes.
+    // A family member's pick lands where their music goes; the pick stopped anyone whose music
+    // may not be added now before it got here.
     let destination = services
         .family
         .get()
@@ -1561,6 +1600,7 @@ async fn fetch(
         None,
     );
     let (picks, pick, waited_id) = (picks.clone(), copy.pick.clone(), external_id.clone());
+    let picker = user.to_string();
     tokio::spawn(async move {
         if let Err(e) = download.wait().await {
             // A pick is never held: a file its check could not judge now is thrown away, and its
@@ -1575,7 +1615,8 @@ async fn fetch(
                 None => e.root_cause().to_string(),
             };
             if let Some(tracker) = &tracker {
-                tracker.fail(provider, &waited_id, Some(&reason));
+                // The pick is the picker's own act: nobody else's want of the song ends with it.
+                tracker.fail_wants(provider, &waited_id, &[picker], Some(&reason));
             }
         }
         // However it ended, the pick was for this download and no later one.
@@ -1630,7 +1671,14 @@ async fn resolve(services: &SongFinderServices, id: &str, ct: &CancellationToken
         }
         return Some(FindTarget {
             external_id: Some(raw.clone()),
-            ..FindTarget::new(artist, title, routing.album.as_deref(), routing.duration, raw)
+            ..FindTarget::new(
+                artist,
+                title,
+                routing.album.as_deref(),
+                crate::services::common::expected_length::stored_expected(&routing)
+                    .and_then(|seconds| i32::try_from(seconds).ok()),
+                raw,
+            )
         });
     }
     library_song(resolver?, &raw, ct).await
@@ -1740,6 +1788,7 @@ async fn search_soulseek(
             &target.title,
             target.album.as_deref(),
             target.duration,
+            Some(&target.song_scope()),
             ct,
         )
         .await?;

@@ -67,13 +67,18 @@ impl Rig {
 
 /// A kept file at a temp path whose AcoustID answer is `answer`, recorded as `mapping` builds it.
 async fn rig(answer: &str, mapping: impl FnOnce(&str) -> LocalSongMapping) -> Rig {
+    rig_named(answer, mapping, "Help!.m4a").await
+}
+
+/// [`rig`] with the kept file named `file_name`, so its extension says how its tags are read.
+async fn rig_named(answer: &str, mapping: impl FnOnce(&str) -> LocalSongMapping, file_name: &str) -> Rig {
     let acoust_id = MockServer::start().await;
     Mock::given(any())
         .respond_with(ResponseTemplate::new(200).set_body_raw(answer.to_string(), "application/json"))
         .mount(&acoust_id)
         .await;
     let dir = tempfile::tempdir().expect("a temp dir");
-    let path = dir.path().join("Help!.m4a").to_string_lossy().replace('\\', "/");
+    let path = dir.path().join(file_name).to_string_lossy().replace('\\', "/");
     std::fs::write(&path, b"the audio that played").expect("written");
     let settings = Arc::new(SettingsStore::for_tests(AppSettings::default()));
     let limiter = Arc::new(
@@ -133,13 +138,52 @@ fn kept_as_heard(path: &str) -> LocalSongMapping {
                     itag: Some(140),
                 },
                 sample_id: Some("sample-1".into()),
+                seconds: None,
+                server_made: false,
             }),
             as_heard: true,
             print: Some("AQADtEqk".into()),
             seconds: Some(140),
+            server_made: false,
         }),
         ..Default::default()
     }
+}
+
+/// [`kept_as_heard`], kept as the version Octo plays: the record it was kept for is Octo's own.
+fn kept_as_octo_plays(path: &str) -> LocalSongMapping {
+    let mut mapping = kept_as_heard(path);
+    mapping.proof_mark = Some(octo_core::fingerprint::verification::AS_OCTO_PLAYS_IT.into());
+    if let Some(heart) = mapping.heart.as_mut() {
+        heart.server_made = true;
+        if let Some(heard) = heart.heard.as_mut() {
+            heard.server_made = true;
+        }
+    }
+    mapping
+}
+
+/// A kept version Octo plays is checked again as the gate reads Octo's own record: another
+/// recording than the catalog's, or nothing read, leaves it to R alone, so a copy that proves R by
+/// its own sound may replace it.
+#[tokio::test]
+async fn kept_imitations_recheck_as_server_made() {
+    let another = rig(&naming(HELP_2015), kept_as_octo_plays).await;
+    another.rechecks.song_event("soulseek", "help").await;
+    assert_eq!(
+        another.upgraded.lock().as_slice(),
+        std::slice::from_ref(&another.path),
+        "a copy proven by R alone may replace it"
+    );
+    let gate = gate_of(another.rechecks.gate_for(&another.path, "admin").await);
+    assert_eq!(gate.reading, HeardReading::NotHeard);
+    assert!(gate.heard.is_none());
+    assert_eq!(gate.r, Some(help_r()));
+
+    let unread = rig(UNKNOWN, kept_as_octo_plays).await;
+    let gate = gate_of(unread.rechecks.gate_for(&unread.path, "admin").await);
+    assert_eq!(gate.reading, HeardReading::NotHeard);
+    assert!(gate.heard.is_none());
 }
 
 fn gate_of(kept: KeptFor) -> HeartGate {
@@ -147,6 +191,36 @@ fn gate_of(kept: KeptFor) -> HeartGate {
         KeptFor::Gate(gate) => *gate,
         other => panic!("no gate: {other:?}"),
     }
+}
+
+/// A FLAC of `seconds`: its stream info, and some audio after it (the tag reader reads no length
+/// from a FLAC without any).
+fn flac_of(seconds: u64) -> Vec<u8> {
+    let mut bytes = b"fLaC".to_vec();
+    bytes.extend_from_slice(&[0x80, 0x00, 0x00, 0x22]);
+    bytes.extend_from_slice(&[0x10, 0x00, 0x10, 0x00]);
+    bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    let (sample_rate, channels_minus_one, bits_minus_one): (u64, u64, u64) = (44100, 1, 15);
+    let packed =
+        (sample_rate << 44) | (channels_minus_one << 41) | (bits_minus_one << 36) | (44100 * seconds);
+    bytes.extend_from_slice(&packed.to_be_bytes());
+    bytes.extend_from_slice(&[0u8; 16]);
+    // At least 8 kbps of audio: the tag reader gives no length to a FLAC whose audio rounds to
+    // 0 kbps.
+    bytes.extend(std::iter::repeat_n(0u8, (seconds * 1_024) as usize));
+    bytes
+}
+
+/// A heart's kept file expects the length the file itself runs, which the better copy must match.
+#[tokio::test]
+async fn a_hearts_kept_file_gate_expects_the_files_own_length() {
+    let rig = rig_named(&help_2009_240(), kept_as_heard, "Help!.flac").await;
+    std::fs::write(&rig.path, flac_of(301)).expect("written");
+    let gate = gate_of(rig.rechecks.gate_for(&rig.path, "admin").await);
+    assert_eq!(
+        gate.expected_seconds,
+        octo_core::fingerprint::heart_gate::ExpectedSeconds::Some(301)
+    );
 }
 
 /// `help-2009-240.json` replayed as the kept file's answer reads "R stays", and the search for a
@@ -220,6 +294,8 @@ async fn a_kept_file_played_again_whose_answer_now_names_r_is_upgraded_on_a_defa
                 itag: Some(140),
             },
             sample_id: None,
+            seconds: None,
+            server_made: false,
         },
         None,
     );
@@ -547,6 +623,8 @@ async fn a_kept_anyway_track_is_judged_against_its_persons_play_and_never_agains
             itag: Some(140),
         },
         sample_id: None,
+        seconds: None,
+        server_made: false,
     };
     rig.registry.remember_heard(&id, "brandon", played.clone(), None);
     let gate = gate_of(rig.rechecks.gate_for(&rig.path, "brandon").await);
@@ -570,4 +648,53 @@ async fn each_proof_checks_the_kept_file_checked_longest_ago() {
     assert_eq!(rig.lookups().await, 2, "one lookup per proof");
     let turns = rig.rechecks.checked.lock().clone();
     assert_eq!(turns.len(), 2, "both kept files, one per proof: {turns:?}");
+}
+
+#[tokio::test]
+async fn a_proof_forgets_the_items_no_longer_kept() {
+    let rig = rig(UNKNOWN, kept_as_heard).await;
+    let mut mappings = vec![rig.library.mappings.lock()[0].clone()];
+    for i in 1..5 {
+        let path = rig.path.replace("Help!.m4a", &format!("Help! ({i}).m4a"));
+        std::fs::write(&path, b"another kept file").expect("written");
+        let mut other = kept_as_heard(&path);
+        other.external_id = format!("help-{i}");
+        rig.library.mappings.lock().push(other.clone());
+        mappings.push(other);
+    }
+    for mapping in &mappings {
+        rig.rechecks.mark(&kept_item(mapping));
+        rig.rechecks.read.lock().insert(mapping.key(), Reread::Unread);
+    }
+    // The first two marked are gone from the library.
+    let gone: Vec<String> = mappings[..2].iter().map(LocalSongMapping::key).collect();
+    rig.library
+        .mappings
+        .lock()
+        .retain(|mapping| !gone.contains(&mapping.key()));
+
+    rig.rechecks.after_a_proof().await;
+
+    let checked = rig.rechecks.checked.lock().clone();
+    assert_eq!(checked.len(), 3, "{checked:?}");
+    for mapping in &mappings[..2] {
+        assert!(!checked.contains_key(&kept_item(mapping)), "{checked:?}");
+    }
+    let read = rig.rechecks.read.lock();
+    assert!(gone.iter().all(|key| !read.contains_key(key)), "no dead reading");
+    assert_eq!(read.len(), 3);
+}
+
+#[tokio::test]
+async fn a_proof_with_no_kept_files_listed_forgets_nothing() {
+    let rig = rig(UNKNOWN, kept_as_heard).await;
+    let mapping = rig.library.mappings.lock()[0].clone();
+    rig.rechecks.mark(&kept_item(&mapping));
+    rig.rechecks.read.lock().insert(mapping.key(), Reread::Unread);
+    rig.library.mappings.lock().clear();
+
+    rig.rechecks.after_a_proof().await;
+
+    assert_eq!(rig.rechecks.checked.lock().len(), 1);
+    assert_eq!(rig.rechecks.read.lock().len(), 1);
 }

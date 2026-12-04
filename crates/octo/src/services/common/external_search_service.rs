@@ -12,12 +12,13 @@ use octo_core::last_fm::last_fm_search_cleanup::LastFmSearchCleanup;
 use octo_core::last_fm::last_fm_search_ranking::LastFmSearchRanking;
 use octo_core::models::domain::{Album, Song};
 use octo_core::settings::{SettingsStore, SubsonicSettings};
+use octo_core::soulseek::catalog_length::CatalogSource;
 use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
-use crate::services::i_music_metadata_service::IMusicMetadataService;
+use crate::services::i_music_metadata_service::{CatalogHit, IMusicMetadataService};
 use crate::services::last_fm::LastFmService;
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::soulseek::soulseek_metadata_service::{parse_query, register_you_tube_row};
@@ -71,7 +72,9 @@ pub struct ExternalSearchService {
     // query the user actually meant. SupersedableBuildCoordinator adds prefix-based
     // cancellation on top of that collapsing.
     song_builds: SupersedableBuildCoordinator<(Arc<Vec<Song>>, SongSource)>,
-    album_builds: SupersedableBuildCoordinator<Arc<Vec<Album>>>,
+    /// The albums of a build, and whether Apple's catalog gave them while Deezer was quiet (such
+    /// albums answer that search only and are never kept).
+    album_builds: SupersedableBuildCoordinator<(Arc<Vec<Album>>, bool)>,
     metadata: Arc<dyn IMusicMetadataService>,
     last_fm: Option<Arc<LastFmService>>,
     /// Optional: how long a build waits for lengths, read at every build.
@@ -159,12 +162,11 @@ impl ExternalSearchService {
         }
         // Only the key, not the radio switch. Discovery in the search bar is a different
         // feature from radio, and gating it on EnableRadio made turning radio off empty
-        // the search results too.
-        //
-        // The YouTube half needs no key (D4): without one the catalogs are simply absent and
-        // the build answers from YouTube Music and the yt-dlp fallback alone; with one, the
-        // catalogs keep their priority and YouTube supplements them.
-        let last_fm = self.last_fm.clone().filter(|l| l.has_api_key());
+        // the search results too. Without a key, or with one Last.fm refuses, the catalog's rows
+        // are Deezer's own song search. The YouTube half needs no key (D4): without one the
+        // build answers from YouTube Music and the yt-dlp fallback beside Deezer's rows; with
+        // one, the catalogs keep their priority and YouTube supplements them.
+        let last_fm = self.last_fm.clone().filter(|l| l.key_usable_for("track.search"));
 
         let key = key.to_string();
         if let Some(cached) = self.recent_songs.get(&key, Instant::now()) {
@@ -255,22 +257,26 @@ impl ExternalSearchService {
         }
         let metadata = self.metadata.clone();
         let query_text = query.to_string();
-        let albums = self
+        let (albums, from_apple) = self
             .album_builds
             .run(
                 query,
                 move |token: CancellationToken| async move {
                     tokio::select! {
-                        albums = metadata.search_album_rows(&query_text, limit) => Ok(Arc::new(albums)),
+                        built = metadata.search_album_rows_raced(&query_text, limit) => {
+                            Ok((Arc::new(built.rows), built.from_apple))
+                        }
                         () = token.cancelled() => Err(anyhow::anyhow!("The operation was canceled.")),
                     }
                 },
                 ALBUM_BUILD_TIMEOUT,
-                Arc::new(Vec::new()),
+                (Arc::new(Vec::new()), false),
                 |q: &str, e: &anyhow::Error| debug!("external album search '{q}' failed: {e}"),
             )
             .await;
-        if !albums.is_empty() {
+        // Rows Apple's catalog gave while Deezer was quiet answer this search only: the next
+        // search asks Deezer again.
+        if !albums.is_empty() && !from_apple {
             self.recent_albums.put(key, albums.clone(), Instant::now());
         }
         albums
@@ -365,6 +371,10 @@ pub enum SongSource {
     Deezer,
     /// Last.fm, waited for after all: it did not answer in time and Deezer had nothing.
     LastFmLate,
+    /// Deezer's own track search: no Last.fm key is set, or Last.fm refuses it.
+    DeezerWithoutLastFm,
+    /// Deezer's own track search: Last.fm answered in time with no songs (or failed).
+    DeezerAfterLastFmEmpty,
 }
 
 impl SongSource {
@@ -375,6 +385,8 @@ impl SongSource {
             SongSource::LastFmKept => "Last.fm (kept from an earlier search)",
             SongSource::Deezer => "Deezer's track search (Last.fm did not answer in time)",
             SongSource::LastFmLate => "Last.fm (late; Deezer's track search had nothing)",
+            SongSource::DeezerWithoutLastFm => "Deezer's track search (no Last.fm key that works)",
+            SongSource::DeezerAfterLastFmEmpty => "Deezer's track search (Last.fm found nothing)",
         }
     }
 }
@@ -389,13 +401,16 @@ struct BuildShared {
 
 /// Fans out to Last.fm, then fills in the metadata a client needs to render and play
 /// the rows. Order:
-///   1. track.search hits for the query as typed, most listened first
+///   1. track.search hits for the query as typed, the best match for its words first and the
+///      most listened first among equal matches (see `LastFmSearchRanking`)
 ///   2. canonical artist's top tracks (in case (1) was thin: common for
 ///      single-word artist queries)
 ///
 /// When Last.fm has not answered within `last_fm_wait`, the rows are Deezer's own track search
-/// for the query instead, in Deezer's order, and Last.fm's answer is kept for the next search
-/// of the same words.
+/// for the query instead, the best match for its words first and in Deezer's order among equal
+/// matches (see [`ordered_hits`]), and Last.fm's answer is kept for the next search of the same
+/// words. Without a working Last.fm key, or when Last.fm finds nothing, the rows are Deezer's
+/// track search too, ordered the same way.
 ///
 /// Deduped by `SongIdentity::match_key`, so the same track cannot appear twice however its
 /// artist and title are written.
@@ -418,7 +433,7 @@ async fn build(
         let (metadata, query) = (Arc::clone(&metadata), query.clone());
         tokio::spawn(async move { metadata.search_catalog_tracks(&query, BUILD_SIZE).await })
     });
-    let (mut collected, source) = song_rows(&query, &last_fm, &metadata, last_fm_wait, &shared).await;
+    let (mut collected, source) = song_rows(&query, last_fm.as_ref(), &metadata, last_fm_wait, &shared).await;
     let searched = started.elapsed();
 
     // The YouTube half (D2/D11/D3): rows registered with their video and its length at once,
@@ -430,7 +445,7 @@ async fn build(
     // and so are YouTube Music and YouTube — the catalog row keeps its own place beside them.
     let (querys_own_rows, rest_rows) = you_tube_songs(&query, &collected, &you_tube).await;
     if !(querys_own_rows.is_empty() && rest_rows.is_empty()) {
-        collected.retain(|(artist, title)| {
+        collected.retain(|(artist, title, _)| {
             querys_own_rows
                 .iter()
                 .chain(rest_rows.iter())
@@ -445,15 +460,17 @@ async fn build(
     // dropped — a keyed production answered 60 catalog placeholders and no YouTube row at all,
     // both shim sources live. Leading, the query's own rows (the answer the query is asking
     // for, the upload first and the release beside it, W3) cannot be pushed past the cut by
-    // any catalog bulk; without a key the catalog half is empty and the order is the one it
-    // always was (D4).
+    // any catalog bulk; without a key the catalog half is Deezer's own rows, led the same
+    // way (D4).
     let mut songs = Vec::with_capacity(querys_own_rows.len() + collected.len() + rest_rows.len());
     for row in querys_own_rows {
         songs.push(row.song);
     }
-    for (artist, title) in &collected {
+    for (artist, title, seconds) in &collected {
+        // A row from the catalog's own track search is that track: its length is the catalog's.
+        let catalog = seconds.map(|seconds| (seconds, CatalogSource::Deezer));
         if let Some(hit) = metadata
-            .search_songs_by_artist_title(artist, title, 1, None)
+            .search_songs_by_artist_title(artist, title, 1, None, catalog)
             .await
             .into_iter()
             .next()
@@ -554,17 +571,21 @@ async fn build(
 }
 
 /// The artist and title of each row, deduped, at most [`BUILD_SIZE`]: Last.fm's, or Deezer's
-/// when Last.fm is late (see [`build`]). With no Last.fm key there are no catalog rows at all
-/// (D4): the build's songs are the YouTube half's alone.
+/// when Last.fm is late, has no working key or finds nothing (see [`build`]).
+/// The YouTube half joins whatever these rows are in [`build`] (D4): when no catalog answers,
+/// it is the build's songs alone.
 async fn song_rows(
     query: &str,
-    last_fm: &Option<Arc<LastFmService>>,
+    last_fm: Option<&Arc<LastFmService>>,
     metadata: &Arc<dyn IMusicMetadataService>,
     last_fm_wait: Duration,
     shared: &BuildShared,
-) -> (Vec<(String, String)>, SongSource) {
-    let Some(last_fm) = last_fm.as_ref().filter(|l| l.has_api_key()) else {
-        return (Vec::new(), SongSource::Nothing);
+) -> (Vec<(String, String, Option<i32>)>, SongSource) {
+    let Some(last_fm) = last_fm else {
+        return (
+            catalog_rows(query, metadata).await,
+            SongSource::DeezerWithoutLastFm,
+        );
     };
     if let Some(kept) = shared.last_fm_answers.get(&shared.key, Instant::now()) {
         return (last_fm_rows(query, &kept, last_fm).await, SongSource::LastFmKept);
@@ -578,10 +599,16 @@ async fn song_rows(
         tokio::time::timeout(last_fm_wait, &mut answer).await.ok()
     };
     if let Some(tracks) = in_time {
-        return (
-            last_fm_rows(query, &tracks.unwrap_or_default(), last_fm).await,
-            SongSource::LastFm,
-        );
+        let rows = last_fm_rows(query, &tracks.unwrap_or_default(), last_fm).await;
+        if rows.is_empty() {
+            // Last.fm found nothing, or failed (a refused key fails fast): Deezer may still
+            // know the song.
+            return (
+                catalog_rows(query, metadata).await,
+                SongSource::DeezerAfterLastFmEmpty,
+            );
+        }
+        return (rows, SongSource::LastFm);
     }
 
     match metadata.search_catalog_tracks(query, BUILD_SIZE).await {
@@ -599,7 +626,14 @@ async fn song_rows(
                     recent.remove(&key);
                 }
             });
-            (deduped(rows.into_iter()), SongSource::Deezer)
+            (
+                deduped(
+                    ordered_hits(query, rows)
+                        .into_iter()
+                        .map(|hit| (hit.artist, hit.title, hit.seconds)),
+                ),
+                SongSource::Deezer,
+            )
         }
         _ => (
             last_fm_rows(query, &answer.await.unwrap_or_default(), last_fm).await,
@@ -608,20 +642,48 @@ async fn song_rows(
     }
 }
 
+/// Rows from the catalog's own track search (Deezer's, or Apple's standing in): the best match
+/// for the query first, and the catalog's own order among equal matches.
+async fn catalog_rows(
+    query: &str,
+    metadata: &Arc<dyn IMusicMetadataService>,
+) -> Vec<(String, String, Option<i32>)> {
+    metadata
+        .search_catalog_tracks(query, BUILD_SIZE)
+        .await
+        .map(|rows| {
+            deduped(
+                ordered_hits(query, rows)
+                    .into_iter()
+                    .map(|hit| (hit.artist, hit.title, hit.seconds)),
+            )
+        })
+        .unwrap_or_default()
+}
+
+/// The catalog's hits with the best match for `query` first, before they are deduped, so the
+/// row kept of a song is the better placed one (see [`LastFmSearchRanking::order_catalog_rows`]).
+fn ordered_hits(query: &str, hits: Vec<CatalogHit>) -> Vec<CatalogHit> {
+    LastFmSearchRanking::order_catalog_rows(query, hits, |hit| (hit.artist.as_str(), hit.title.as_str()))
+}
+
 /// Rows from Last.fm's track.search answer: names put right, most listened first, padded with
 /// the artist's top tracks when thin.
 async fn last_fm_rows(
     query: &str,
     answer: &[SimilarTrack],
     last_fm: &LastFmService,
-) -> Vec<(String, String)> {
+) -> Vec<(String, String, Option<i32>)> {
     // Last.fm's search carries rows from mislabelled scrobbles; put their names right first,
     // or they reach the results, the player and each listener's Last.fm as they are. Then
-    // most listened first: track.search orders by fuzzy relevance, which puts a side project's
-    // song ahead of the hit everybody means. Repeated versions of a song are one row, and rows
-    // in another script than the query go last (see LastFmSearchRanking).
+    // songs titled what was typed first, then songs by the artist typed, then the songs that
+    // hold the most of the query's words, each most listened first: track.search orders by
+    // fuzzy relevance, which puts a side project's song ahead of the hit everybody means.
+    // Repeated versions of a song are one row, and rows in another script than the query go
+    // last (see LastFmSearchRanking).
     let tracks = LastFmSearchRanking::rank(query, LastFmSearchCleanup::clean(answer));
-    let mut collected = deduped(tracks.iter().map(|t| (t.artist.clone(), t.title.clone())));
+    // Last.fm's search names no catalog length of the track.
+    let mut collected = deduped(tracks.iter().map(|t| (t.artist.clone(), t.title.clone(), None)));
 
     if collected.len() < THIN_SEARCH_THRESHOLD {
         // Use the first track-search hit's artist as the canonical anchor
@@ -630,26 +692,29 @@ async fn last_fm_rows(
         let anchor = tracks.first().map_or(query, |t| t.artist.as_str());
         let top_tracks = last_fm.search_artist_top_tracks(anchor, BUILD_SIZE * 2).await;
         collected = deduped(
-            collected
-                .into_iter()
-                .chain(top_tracks.iter().map(|t| (t.artist.clone(), t.title.clone()))),
+            collected.into_iter().chain(
+                top_tracks
+                    .iter()
+                    .map(|t| (t.artist.clone(), t.title.clone(), None)),
+            ),
         );
     }
     collected
 }
 
-/// Artist and title pairs, each song once by `SongIdentity::match_key`, at most [`BUILD_SIZE`].
-fn deduped(rows: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
+/// Artist, title and catalog length rows, each song once by `SongIdentity::match_key`, at most
+/// [`BUILD_SIZE`].
+fn deduped(rows: impl Iterator<Item = (String, String, Option<i32>)>) -> Vec<(String, String, Option<i32>)> {
     // HashSet<string>(OrdinalIgnoreCase) over the match keys.
     let mut seen = HashSet::new();
     let mut collected = Vec::new();
-    for (artist, title) in rows {
+    for (artist, title, seconds) in rows {
         if collected.len() >= BUILD_SIZE as usize {
             break;
         }
         let key = SongIdentity::match_key(&artist, &title);
         if seen.insert(ordinal_ignore_case_key(&key)) {
-            collected.push((artist, title));
+            collected.push((artist, title, seconds));
         }
     }
     collected
@@ -728,7 +793,7 @@ struct YouTubeSong {
 /// nothing).
 async fn you_tube_songs(
     query: &str,
-    catalog: &[(String, String)],
+    catalog: &[(String, String, Option<i32>)],
     sources: &YouTubeSources,
 ) -> (Vec<YouTubeSong>, Vec<YouTubeSong>) {
     // Both filters at once (D2): the songs catalog answers releases, the videos one uploads,
@@ -748,7 +813,7 @@ async fn you_tube_songs(
     let matched = !exact.is_empty()
         || catalog
             .iter()
-            .any(|(artist, title)| pair_matches_query(query, artist, title));
+            .any(|(artist, title, _)| pair_matches_query(query, artist, title));
     let fallback = fallback_rows(query, matched, sources).await;
     // The query's own rows are the exact rows and, when they ran, the fallback's: the rows
     // before `rest` begins.

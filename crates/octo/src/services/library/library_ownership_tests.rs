@@ -34,6 +34,7 @@ fn c(id: &str, artist: &str, title: &str, seconds: Option<i32>) -> Candidate {
         suffix: "flac".into(),
         bit_rate: 900,
         isrcs: Vec::new(),
+        musicbrainz_id: None,
     }
 }
 
@@ -423,6 +424,70 @@ async fn a_shared_isrc_is_the_same_song_whatever_the_words() {
     );
 }
 
+/// A library copy named in another script is found by R's ids under R's names in that script:
+/// by its recording id, or by its ISRC, never by names alone. Each name is searched; only names in
+/// another script than the song's artist are.
+#[tokio::test]
+async fn a_library_copy_in_another_script_is_found() {
+    let root = Root::new();
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let ownership = LibraryOwnership::new(
+        Arc::new(SettingsStore::for_tests(AppSettings::default())),
+        None,
+        Arc::new(FakeLocalLibrary::default()),
+    );
+    let queries = asked.clone();
+    ownership.set_search(Arc::new(move |query: String| {
+        queries.lock().push(query.clone());
+        let library = match query.as_str() {
+            "千葉雄喜" => vec![
+                Candidate {
+                    musicbrainz_id: Some("REC-ODORI".into()),
+                    ..c("by-id", "千葉雄喜", "踊りたくなる", Some(163))
+                },
+                c("by-name", "千葉雄喜", "踊りたくなる", Some(163)),
+            ],
+            "ちばゆうき" => vec![coded(
+                c("by-code", "ちばゆうき", "踊りたくなる", Some(163)),
+                "TCJPC2479220",
+            )],
+            _ => Vec::new(),
+        };
+        async move { Ok(Some(library)) }.boxed()
+    }));
+    ownership.set_resolve(resolve_to_files(&root));
+    let names = vec!["千葉雄喜".to_string(), "ちばゆうき".to_string()];
+    let by_id = ownership
+        .find_by_ids_in(&LibraryScope::Shared, &names, &["rec-odori".to_string()], &[])
+        .await
+        .expect("found by its recording id");
+    assert_eq!(by_id.navidrome_id.as_deref(), Some("by-id"));
+    let by_code = ownership
+        .find_by_ids_in(&LibraryScope::Shared, &names, &[], &["TCJPC2479220".to_string()])
+        .await
+        .expect("found by its ISRC");
+    assert_eq!(by_code.navidrome_id.as_deref(), Some("by-code"));
+    assert_eq!(
+        ownership
+            .find_by_ids_in(&LibraryScope::Shared, &names, &["rec-other".to_string()], &[])
+            .await,
+        None,
+        "names alone never count"
+    );
+    assert!(asked.lock().contains(&"ちばゆうき".to_string()));
+    assert_eq!(
+        crate::services::library::heart_ownership::other_script_names(
+            &[
+                "Yuki Chiba".to_string(),
+                "千葉雄喜".to_string(),
+                "千葉雄喜".to_string()
+            ],
+            "Yuki Chiba"
+        ),
+        vec!["千葉雄喜".to_string()]
+    );
+}
+
 #[test]
 fn a_credit_written_another_way_needs_both_lengths() {
     let fonsi = c("1", "Luis Fonsi", "Despacito", Some(229));
@@ -605,5 +670,28 @@ async fn search3_isrcs_are_read() {
             vec!["GBAAA9800004".to_string()],
             Vec::new()
         ]
+    );
+}
+
+#[tokio::test]
+async fn answers_past_their_time_go_once_the_cache_is_large() {
+    let root = Root::new();
+    let ownership = ownership(&root, Some(Vec::new()), None);
+    let now = Arc::new(Mutex::new(Utc::now()));
+    let clock_now = now.clone();
+    ownership.set_clock(Clock::new(move || *clock_now.lock()));
+    for i in 0..300 {
+        let title = format!("Song {i}");
+        ownership.find(Some("A"), Some(&title), Some(200), None).await;
+    }
+    assert_eq!(ownership.cache_len(), 300);
+
+    *now.lock() += TimeDelta::minutes(3);
+    ownership.find(Some("A"), Some("One more"), Some(200), None).await;
+
+    assert_eq!(
+        ownership.cache_len(),
+        1,
+        "only the new answer is still within its time"
     );
 }

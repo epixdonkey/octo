@@ -495,8 +495,8 @@ section[data-pane].active { display: block; }
 .btn-primary:active { background-color: color-mix(in srgb, var(--accent) 85%, black); }
 
 /* A destructive action: soft red words, the glaze under them. */
-.btn-danger { color: var(--destructive); }
-.btn-danger:hover { color: #ff6961; }
+.btn-danger { color: #ff9a8f; }
+.btn-danger:hover { color: #ffb8b0; }
 .btn-danger:disabled, .btn-danger:disabled:hover { color: var(--text-muted); }
 
 /* A square button holding only an icon. */
@@ -678,7 +678,7 @@ input[type="number"].set-input { max-width: 160px; }
   letter-spacing: -0.005em;
   color: var(--ink);
 }
-.set-desc { margin: var(--s-2xs) 0 0; font-size: var(--t-meta); color: var(--text-muted); line-height: 1.5; max-width: 68ch; }
+.set-desc { margin: var(--s-2xs) 0 0; font-size: var(--t-meta); color: var(--text-muted); line-height: 1.5; max-width: 68ch; text-wrap: pretty; }
 
 .set-card,
 .settings-card,
@@ -695,7 +695,8 @@ input[type="number"].set-input { max-width: 160px; }
 }
 /* A narrow card stacks a row's text above its control, so the text keeps a readable width. */
 @container (max-width: 480px) {
-  .set-row:not(.stack):has(.seg) { flex-direction: column; align-items: stretch; gap: var(--s-l); }
+  .set-row:not(.stack):has(.seg),
+  .set-row:not(.stack):has(> input[type="number"]) { flex-direction: column; align-items: stretch; gap: var(--s-l); }
   .set-grid2 { grid-template-columns: 1fr; }
 }
 
@@ -710,6 +711,8 @@ input[type="number"].set-input { max-width: 160px; }
  * leaves a line at the top. */
 .set-card > :not([hidden]):not([type="hidden"]) ~ :not([type="hidden"]) { border-top: 1px solid var(--hairline); }
 .set-row.stack { flex-direction: column; align-items: stretch; gap: var(--s-l); }
+/* A status or a results part that a run fills in takes no room until it does. */
+.set-card > :is([id$="-backfill-status"], [id$="-backfill-results"], #library-tidy-status, #library-tidy-results):empty { display: none; }
 /* A setting that only applies under the one above it: joined to that row with no line between,
  * set in under its title, with a short rule leading back up to it. */
 .set-card > .set-row.sub:not([hidden]):not([type="hidden"]) {
@@ -733,6 +736,8 @@ input[type="number"].set-input { max-width: 160px; }
 .set-info-t { display: block; font-size: var(--t-body); font-weight: 500; color: var(--ink); line-height: 1.35; }
 .set-info-d { display: block; margin-top: var(--s-2xs); font-size: var(--t-meta); color: var(--text-muted); line-height: 1.5; max-width: 62ch; overflow-wrap: anywhere; }
 .set-opt { color: var(--text-muted); font-weight: 400; font-size: var(--t-meta); }
+/* When the weekly upgrade ran and runs next, a step apart from what the setting does. */
+#quality-upgrade-status:not(:empty) { margin-top: var(--s-s); color: var(--ink-1); }
 /* The songs downloaded ahead: what runs and what failed, close under the status line. */
 #prefetch-activity p { margin: 0; }
 
@@ -834,6 +839,9 @@ input[type="number"].set-input { max-width: 160px; }
 }
 .set-info-more p { margin: 0 0 var(--s-s); }
 .set-info-more p:last-child { margin: 0; }
+/* A note of its own after them, such as where the value is set: apart from the description, and a
+ * step brighter. */
+.set-info-more + .set-info-d { margin-top: var(--s-s); color: var(--ink-1); }
 
 /* ── More settings: the rarely needed knobs of a card, folded shut ── */
 .set-more > summary {
@@ -863,6 +871,53 @@ input[type="number"].set-input { max-width: 160px; }
 .set-more > summary:hover { color: var(--ink); }
 .set-more > summary:focus-visible { outline-offset: -3px; }
 .set-more > .set-row { border-top: 1px solid var(--hairline); }
+
+/* ── The AcoustID account row: the link's state in words, a waiting code large, then its buttons ── */
+/* The state sits under the title as close as any row's description does, and keeps the room of
+ * one line and a button before the first status read, so nothing below it jumps. */
+.acoustid-link { display: flex; flex-direction: column; gap: var(--s-l); margin-top: calc(var(--s-2xs) - var(--s-l)); }
+.acoustid-link:empty { display: block; min-height: 66px; }
+/* The two disclosures belong to the account: a quieter break above them than the next setting's. */
+#acoustid-account { padding-bottom: var(--s-m); }
+.set-card > #acoustid-paste, .set-card > #acoustid-own-app { border-top-color: transparent; }
+.set-card > #acoustid-paste[open] + #acoustid-own-app { border-top-color: var(--hairline); }
+#acoustid-paste > summary, #acoustid-own-app > summary { min-height: 36px; }
+#acoustid-own-app:not([open]) { padding-bottom: var(--s-s); }
+.acoustid-state { display: flex; flex-direction: column; gap: var(--s-s); }
+.acoustid-words {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s-m);
+  margin: 0;
+  font-size: var(--t-meta);
+  line-height: 1.5;
+  color: var(--ink-1);
+  max-width: 62ch;
+  text-wrap: pretty;
+}
+/* The dot sits on the first line's middle, not its baseline. Every state has one, so the words
+ * never move sideways between states. */
+.acoustid-words > .status-dot { align-self: flex-start; margin-top: calc((1.5em - 8px) / 2); }
+.acoustid-words > span { text-wrap: balance; }
+.acoustid-code {
+  margin: var(--s-xs) 0 0;
+  font-family: var(--mono);
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  line-height: 1.2;
+  white-space: nowrap;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+/* A code whose time ran out while AcoustID's word is awaited: still there, a step quieter. */
+.acoustid-code.is-used { color: var(--text-muted); }
+.acoustid-until { margin: 0; font-size: var(--t-label); color: var(--text-muted); }
+.acoustid-state > .field-error { margin: 0; }
+/* A warning under the words starts on their column, its mark centered on the dot's. */
+.acoustid-state > .field-warn { padding-left: calc(8px + var(--s-m)); }
+.acoustid-state > .field-warn::before { left: -2px; top: 4px; width: 12px; height: 12px; }
+.acoustid-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-m); }
 
 /* Settings and info cards outside the row system (Raw config, Config sources, About). */
 .settings-card,
@@ -904,6 +959,25 @@ input[type="number"].set-input { max-width: 160px; }
 .set-input[aria-invalid="true"]:focus {
   border-color: rgb(239 68 68 / 0.85);
   box-shadow: 0 0 0 1.5px rgb(239 68 68 / 0.30), inset 1px 1px 2px rgba(0, 0, 0, 0.35);
+}
+
+/* A field saved with a part Octo skips: a warning, with its mark, not an error. */
+.field-warn { position: relative; padding-left: 22px; color: var(--warn); }
+.field-warn::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 2px;
+  width: 15px;
+  height: 15px;
+  background: var(--warn);
+  -webkit-mask: var(--glyph-warning) center / contain no-repeat;
+  mask: var(--glyph-warning) center / contain no-repeat;
+}
+.set-input[aria-invalid="true"]:has(+ .field-warn) { border-color: rgb(255 149 0 / 0.60); }
+.set-input[aria-invalid="true"]:has(+ .field-warn):focus {
+  border-color: rgb(255 149 0 / 0.80);
+  box-shadow: 0 0 0 1.5px rgb(255 149 0 / 0.28), inset 1px 1px 2px rgba(0, 0, 0, 0.35);
 }
 
 /* ── Save bar: the foot of a settings card ── */
@@ -979,7 +1053,7 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 }
 .inline-note.error { color: #ff7b72; }
 .inline-note.info .icon { color: var(--text-secondary); }
-.set-ctrl > .inline-note, .set-row > .inline-note { margin: 0; }
+.set-ctrl > .inline-note, .set-row > .inline-note, .set-buttons > .inline-note { margin: 0; }
 .genre-preset-actions + .inline-note, .detect-list + .inline-note, .config-table + .inline-note { display: flex; }
 
 /* Loading, empty and failed: an icon and a sentence, the same everywhere. */
@@ -1029,8 +1103,30 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   border: 1px solid var(--glass-edge);
   background: var(--glass);
   color: var(--ink-1);
+  text-wrap: pretty;
 }
-.set-card > .notice { margin: 0; border-radius: 0; border-width: 1px 0 0; }
+.set-card > .notice { margin: 0; padding-left: 48px; border-radius: 0; border-width: 1px 0 0; }
+/* Its icon's ink stands on the rows' text edge. */
+.set-card > .notice::before { left: 19px; }
+#share-warnings > .notice { padding-left: 48px; }
+#share-warnings > .notice::before { left: 19px; }
+/* One that opens the card follows the card's own corners and edge. */
+.set-card > .notice:first-child { border-top-width: 0; border-radius: calc(var(--r-panel) - 1px) calc(var(--r-panel) - 1px) 0 0; }
+/* A value the notice asks for, whole on a line of its own; a click selects all of it. */
+.notice-value {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  margin: var(--s-s) 0;
+  padding: 6px 10px;
+  border-radius: var(--r-row);
+  background: rgba(0, 0, 0, 0.28);
+  color: var(--ink);
+  font-size: var(--t-meta);
+  line-height: 1.45;
+  user-select: all;
+}
+.notice-value:last-child { margin-bottom: 0; }
 .notice::before {
   content: '';
   position: absolute;
@@ -1045,6 +1141,21 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .notice-warn::before { background: var(--warn); -webkit-mask-image: var(--glyph-warning); mask-image: var(--glyph-warning); }
 .notice-error::before { background: var(--bad); -webkit-mask-image: var(--glyph-error); mask-image: var(--glyph-error); }
 .app-banner::before { top: 50%; margin-top: -9px; }
+/* Library health's run notice is one line or many, with its buttons centered beside the words, so
+ * its icon hangs on the words and sits by their first line either way. */
+#health-result::before { content: none; }
+#health-result-text { position: relative; }
+#health-result-text::before {
+  content: '';
+  position: absolute;
+  left: -28px;
+  top: 1px;
+  width: 18px;
+  height: 18px;
+  background: var(--accent);
+  -webkit-mask: var(--glyph-info) center / contain no-repeat;
+  mask: var(--glyph-info) center / contain no-repeat;
+}
 .notice a { color: var(--accent-hover); }
 .notice-warn { border-color: var(--warn-line); background: var(--warn-wash); color: var(--ink-1); }
 .notice-warn strong { color: var(--warn); }
@@ -1180,7 +1291,15 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .setup-checklist { margin-bottom: var(--s-page); }
 /* The Status page's downloads card: one line each, its glyph beside the line's first row. */
 .download-checks .set-info-t { display: flex; align-items: flex-start; gap: var(--s-m); }
-.download-checks .set-info-t > .icon { margin-top: 1.5px; color: var(--text-secondary); }
+/* The icon on the first line's cap midline. */
+.download-checks .set-info-t > .icon { margin-top: 3px; color: var(--text-secondary); }
+.download-checks .set-info-t > span { text-wrap: pretty; }
+/* On a narrow card a line with a button keeps its full width: the button goes under the words,
+ * on their column (the 16 px icon and its 8 px gap). */
+@container (max-width: 480px) {
+  .download-checks .set-row:has(> .btn) { flex-direction: column; align-items: flex-start; gap: var(--s-l); }
+  .download-checks .set-row > .btn { margin-left: 24px; }
+}
 .download-checks .is-warning .set-info-t > .icon { color: var(--warn); }
 .setup-checklist summary {
   min-height: 48px;
@@ -1273,6 +1392,9 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .config-row .value.empty { color: var(--text-faint); font-style: italic; }
 .config-row .value.secret { letter-spacing: 0.18em; color: var(--text-muted); }
 .config-loading { padding: var(--s-page); color: var(--text-muted); text-align: center; font-size: var(--t-meta); }
+/* Config sources: names and values break between their parts (the script marks them), and inside
+ * a part only when it is wider than its column. */
+#config-table .config-row :is(.key, .value) { word-break: normal; overflow-wrap: anywhere; }
 
 /* Explicit marking: the same shell, file / found / how. */
 .explicit-row { grid-template-columns: 2fr 1fr 2fr; gap: var(--s-l); }
@@ -1344,8 +1466,8 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .ask-desc { white-space: pre-line; overflow-wrap: anywhere; }
 .ask-desc:empty { display: none; }
 .ask-label { font-size: var(--t-label); color: var(--ink-2); }
-.btn-primary.btn-destructive { background: var(--destructive); }
-.btn-primary.btn-destructive:hover { background: #ff3b30; }
+.btn-primary.btn-destructive { background: var(--destructive); color: #fff; }
+.btn-primary.btn-destructive:hover { background: #d62f26; color: #fff; }
 .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
 
 /* ── Better quality: lossy songs, five columns ── */
@@ -1839,6 +1961,13 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 #notices-list .config-table { max-height: 380px; overflow-y: auto; }
 #library-actions-history, #notices-list { padding: 0 var(--s-xl); }
 #library-actions-history:not(:empty), #notices-list:not(:empty) { padding-bottom: var(--s-xl); }
+/* Their sentences wrap between words; a word longer than its column still breaks. The question's
+   Why is the longest column, so it gets the most room. */
+#library-actions-history .config-row .value,
+#notices-list .config-row .value { word-break: normal; overflow-wrap: anywhere; }
+@container (min-width: 641px) {
+  #notices-list .genre-change-row { grid-template-columns: 1.4fr 2.6fr 0.9fr 1fr; }
+}
 @container (max-width: 640px) {
   .library-action-row { grid-template-columns: 1fr 1fr; }
   .library-action-row > .source-copy { grid-column: 1 / -1; }
@@ -2006,6 +2135,8 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .dl-sub { font-size: var(--t-label); color: var(--text-muted); font-variant-numeric: tabular-nums; }
 /* A username is not a number, so it opts out of the tabular figures around it. */
 .dl-asker { font-variant-numeric: normal; }
+/* A name the server holds back reads as a placeholder, a step quieter than the names beside it. */
+.dl-asker-hidden { color: var(--text-faint); }
 
 /* How a download was tagged: folded under its row, and under "Try it on a song". */
 .dl-tagging { padding: 0 var(--s-l) 10px calc(var(--s-l) + 56px + var(--s-xl)); }
@@ -2054,13 +2185,13 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 }
 .acq-art .icon { width: 24px; height: 24px; }
 .acq-card.failed .acq-art { color: var(--warn); background: var(--warn-wash); }
-/* The title keeps the card's whole width; the state sits under it, and the details wrap
+/* The title keeps the card's whole width; the state sits under it, and the title and details wrap
  * rather than cut off. */
 .acq-head { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; }
-.acq-head .dl-title { max-width: 100%; }
+.acq-head .dl-title { max-width: 100%; white-space: normal; overflow-wrap: anywhere; line-height: 1.3; }
 .acq-card .dl-sub { margin-top: 6px; line-height: 1.45; overflow-wrap: anywhere; }
 .acq-card .acq-note { color: var(--ink-1); }
-.dl-badge.state { background: rgb(var(--accent-rgb) / 0.16); color: var(--accent); }
+.dl-badge.state { background: rgb(var(--accent-rgb) / 0.16); color: #c3d5da; }
 /* A held row waits for a person: a quiet badge with the accent dot, never the busy wash. */
 .dl-badge.waiting { display: inline-flex; align-items: center; gap: 6px; background: rgba(255, 255, 255, 0.08); color: var(--ink-1); }
 .dl-badge.waiting::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
@@ -2074,6 +2205,32 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
  * are nested cards in one glass panel (acq-card's look), and its songs are Fetched songs' rows. */
 .health-check .set-desc .health-count { color: var(--ink-1); font-weight: 600; }
 .health-ctrl { flex-wrap: wrap; justify-content: flex-end; }
+/* Who can fix a check, then the hand edit a step quieter under it. */
+.health-check .hw-who { color: var(--ink-1); }
+.health-check .hw-hand { margin-top: var(--s-m); font-size: var(--t-label); }
+/* Fix buttons sit by the title's first line, and two of them stack under the words in a narrow card. */
+.health-check .set-card > .set-row:first-child { padding-top: var(--s-2xl); }
+.health-check .set-card > .set-row:has(> .health-ctrl) { align-items: flex-start; }
+.health-check .set-row > .health-ctrl { margin-top: -8px; }
+/* The tag check's buttons sit on its title line too. */
+.health-check .set-card > .set-row:has(> .health-tag-ctrl) { align-items: flex-start; padding-top: var(--s-2xl); }
+.health-check .set-row > .health-tag-ctrl { margin-top: -8px; }
+/* A switch row's switch sits on its title line too. */
+.health-check .set-card > .set-row:has(> .switch) { align-items: flex-start; }
+.health-check .set-row > .switch { margin-top: -2px; }
+/* The by-hand line closes a fixable check's card on a row of its own, a step apart from the notes. */
+.health-check .health-hand-row { padding-top: var(--s-l); padding-bottom: var(--s-l); }
+.health-check .health-hand-row > .hw-hand { margin-top: 0; }
+/* Its divider is inset to the content edges, so the card's footer reads apart from the full-width
+ * lines between rows of controls. The row and :not([hidden]) outrank the card's own divider rule. */
+.health-check .set-card > .set-row.health-hand-row:not([hidden]) { position: relative; border-top-color: transparent; }
+.health-check .set-card > .set-row.health-hand-row::before { content: ''; position: absolute; top: -1px; left: var(--s-2xl); right: var(--s-2xl); height: 1px; background: var(--hairline); }
+/* The dashboard health card's words keep their last line from being a lone word. */
+.health-check .set-desc, .health-check .set-info-d, .health-check .set-info-more, .health-check .notice, #health-result-text { text-wrap: pretty; }
+@container (max-width: 900px) {
+  .health-check .set-card > .set-row:has(> .health-ctrl > .btn + .btn) { flex-direction: column; align-items: stretch; gap: var(--s-l); }
+  .health-check .set-card > .set-row:has(> .health-ctrl > .btn + .btn) > .health-ctrl { margin-top: 0; justify-content: flex-start; }
+}
 .health-groups {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
@@ -2111,7 +2268,23 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .health-item .dl-side { max-width: 50%; }
 .health-more { display: flex; justify-content: center; padding: var(--s-l) 0 0; }
 .health-preview { gap: var(--s-l); }
+.health-preview > .notice { margin: 0; }
 .health-plans { display: flex; flex-direction: column; gap: var(--s-l); max-height: 560px; overflow-y: auto; }
+/* When the list overflows, a soft fade at the edge with more to see; both gone when it all fits. */
+.health-plans.fade-bottom {
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 32px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 32px), transparent);
+}
+.health-plans.fade-top {
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 32px);
+  mask-image: linear-gradient(to bottom, transparent, #000 32px);
+}
+.health-plans.fade-top.fade-bottom {
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 32px, #000 calc(100% - 32px), transparent);
+  mask-image: linear-gradient(to bottom, transparent, #000 32px, #000 calc(100% - 32px), transparent);
+}
+/* The choices a preview carries sit under its plan list, above its buttons. */
+.health-choices { display: flex; flex-direction: column; gap: var(--s-l); }
 .health-plan { display: flex; flex-direction: column; gap: var(--s-s); }
 .health-diff .config-row { grid-template-columns: minmax(6.5rem, 0.8fr) repeat(var(--cols, 2), minmax(0, 1fr)); gap: var(--s-l); }
 .health-diff .config-row .key { font-family: inherit; color: var(--text-secondary); }
@@ -2204,7 +2377,9 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 }
 @container (max-width: 480px) {
   .health-check .set-card > .set-row:not(.stack) { flex-direction: column; align-items: stretch; gap: var(--s-l); }
-  .health-check .health-ctrl { justify-content: flex-start; }
+  .health-check .set-row > .health-ctrl { justify-content: flex-start; margin-top: 0; }
+  .health-check .set-row > .health-tag-ctrl { margin-top: 0; justify-content: flex-start; }
+  .health-check .set-row > .switch { margin-top: 0; }
 }
 @media (max-width: 760px) {
   .health-groups { grid-template-columns: 1fr; padding: var(--s-m); }
@@ -2213,6 +2388,9 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   .health-actions { justify-content: flex-start; }
   .health-diff .config-row { grid-template-columns: repeat(var(--cols, 2), minmax(0, 1fr)); }
   .health-diff .config-row .key { grid-column: 1 / -1; }
+  .health-diff .config-row-head > span:first-child { grid-column: 1 / -1; }
+  .health-preview-actions { flex-wrap: wrap-reverse; }
+  .health-preview-actions > .btn { flex: 1 1 auto; justify-content: center; }
 }
 @media (max-width: 760px) {
   .dl-item { flex-wrap: wrap; }
@@ -2232,9 +2410,38 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .acq-menu > summary .icon { width: 14px; height: 14px; transition: transform var(--t-card) var(--ease); }
 .acq-menu { flex: 1 1 100%; }
 .acq-menu[open] > summary .icon { transform: rotate(180deg); }
-.acq-menu-body { padding: var(--s-s) 0 0 0; }
-.acq-menu-caption { font-size: var(--t-label); color: var(--text-muted); margin-bottom: 6px; padding-left: 10px; }
+/* Its people hang on a short rule under it, so two open menus of one card stay two. */
+.acq-menu[open]:not(:last-child) { margin-bottom: var(--s-s); }
+.acq-menu-body { position: relative; margin: var(--s-m) 0 0 10px; padding-left: var(--s-l); }
+.acq-menu-body::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 2px; border-radius: 1px; background: rgba(255, 255, 255, 0.12); }
+.acq-menu-caption { font-size: var(--t-label); color: var(--text-muted); margin-bottom: 6px; }
 .acq-menu-people { display: flex; flex-wrap: wrap; gap: var(--s-s); }
+/* A name too long for the card wraps inside its button. */
+.acq-menu-people .btn { max-width: 100%; height: auto; min-height: var(--h-s); padding-block: 5px; border-radius: 14px; line-height: 18px; white-space: normal; overflow-wrap: anywhere; }
+/* Reading and nobody stand on the caption's line and edge, and reading holds the room the list
+ * takes, so the card keeps its height when the people arrive. */
+.acq-menu-body .state { align-items: flex-start; justify-content: flex-start; gap: var(--s-s); padding: 0; font-size: var(--t-label); text-align: left; }
+.acq-menu-body .state-loading { min-height: 52px; }
+.acq-menu-body .state .icon { width: 14px; height: 14px; margin-top: 2px; }
+/* A dashed ring here, where reading's ring just turned, looks like one that stopped. */
+.acq-menu-body .state-empty .icon { display: none; }
+.acq-busy { display: flex; align-items: flex-start; gap: var(--s-s); color: var(--ink-1); overflow-wrap: anywhere; }
+.acq-busy .icon { width: 14px; height: 14px; flex-shrink: 0; margin-top: 2px; animation: spin 0.9s linear infinite; }
+.acq-refused { display: flex; align-items: flex-start; gap: var(--s-s); line-height: 1.45; }
+.acq-refused .icon { width: 14px; height: 14px; flex-shrink: 0; margin-top: 2px; color: var(--bad); }
+/* What was kept or removed is said in the place of the heading's own words, which keep their room,
+ * so the list under them stays where it is when the line comes and goes. Brought into view with
+ * the heading above it. */
+#acq-wrap .set-head { display: grid; grid-template-columns: minmax(0, 1fr); }
+#acq-wrap .set-desc { grid-area: 2 / 1; transition: opacity var(--t-card) var(--ease); }
+#acq-wrap .set-head:has(> .acq-said.on) > .set-desc { opacity: 0; visibility: hidden; transition: none; }
+.acq-said { grid-area: 2 / 1; display: flex; align-self: start; align-items: flex-start; margin: var(--s-2xs) 0 0; line-height: 1.5; overflow-wrap: anywhere; scroll-margin-top: 96px; visibility: hidden; animation: none; }
+.acq-said .icon { flex-shrink: 0; margin: 2.5px 0 0 -1px; }
+.acq-said.on { visibility: visible; animation: pane-in var(--t-card) var(--ease); }
+@media (pointer: coarse) {
+  .acq-menu-body .state-loading { min-height: 68px; }
+  .acq-menu-people .btn { min-width: 60px; min-height: 44px; border-radius: 22px; }
+}
 @media (prefers-reduced-motion: reduce) { .acq-menu > summary .icon { transition: none; } }
 .acq-card.has-log { grid-column: 1 / -1; flex-wrap: wrap; align-items: flex-start; }
 .acq-log { flex: 1 1 100%; min-width: 0; padding-top: var(--s-s); border-top: 1px solid var(--hairline); }
@@ -2294,6 +2501,83 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .find-why-more { color: var(--text-muted); font-weight: 400; }
 .lossy-find { margin-top: var(--s-s); }
 .lossy-result-head .lossy-find { margin-top: 0; }
+.find-hit-actions { flex-direction: row; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: var(--s-s); }
+
+/* Try another version: the panel's title and song, then its groups. Each group is named in the
+ * small caps the other lists use; the version playing is the chosen row (the accent into black,
+ * with a filled check), the others sit together on one raised surface, and the footer is set
+ * off by a hairline. */
+.find-versions { gap: var(--s-xl); }
+.ver-head { display: flex; align-items: center; gap: var(--s-xl); }
+/* Done is centered on the title's line box, which puts it on the capitals' middle; its negative
+ * block margins keep the row the title's own height, so the song line sits close under it. */
+.ver-title-row { display: flex; align-items: center; justify-content: space-between; gap: var(--s-m); }
+.ver-title { margin: 0; min-width: 0; font-size: var(--t-section); font-weight: 650; color: var(--ink); line-height: 1.3; }
+.ver-song { margin-top: 2px; font-size: var(--t-meta); color: var(--text-muted); line-height: 1.4; overflow-wrap: anywhere; }
+.ver-done { flex-shrink: 0; margin-block: -3px; }
+.ver-body { display: flex; flex-direction: column; gap: var(--s-xl); }
+.ver-group { display: flex; flex-direction: column; gap: var(--s-s); }
+/* Names, lines and rows all start at one edge: the rows' words, inside their surface's 4 px. */
+.ver-section {
+  margin: 0; padding: 0 calc(var(--s-l) + var(--s-xs));
+  font-size: var(--t-label); font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em;
+}
+.ver-list {
+  display: flex; flex-direction: column; padding: var(--s-xs);
+  border-radius: var(--r-control); background: var(--nest); box-shadow: var(--nest-rim);
+}
+.ver-row {
+  display: flex; align-items: flex-start; gap: var(--s-l); width: 100%;
+  min-height: 56px; padding: var(--s-m) var(--s-l);
+  border: 0; border-radius: var(--r-row); background: transparent;
+  font: inherit; color: var(--ink); text-align: left;
+}
+.ver-pick { cursor: pointer; transition: background var(--t-hover) var(--ease), opacity var(--t-hover) var(--ease); }
+.ver-pick + .ver-pick, .ver-refusal + .ver-pick { box-shadow: inset 0 1px 0 var(--hairline); }
+.ver-pick:hover { background: var(--hover); }
+.ver-pick:hover + .ver-pick, .ver-pick:focus-visible + .ver-pick { box-shadow: none; }
+.ver-pick:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.ver-pick.waiting { opacity: 0.5; cursor: default; }
+.ver-pick.waiting:hover { background: transparent; }
+.ver-pick.checking { cursor: progress; }
+.ver-playing { background: var(--accent-selected); box-shadow: var(--selected-row); }
+.ver-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.ver-row-title { font-size: var(--t-body); font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
+.ver-row-detail { font-size: var(--t-meta); color: var(--text-secondary); line-height: 1.4; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.ver-row-note { font-size: var(--t-label); color: var(--ink-1); line-height: 1.4; }
+/* The mark sits on the middle of the title's capitals (a 15 px line of 1.35 has them 10 px down). */
+.ver-mark { flex-shrink: 0; width: 22px; height: 22px; margin-top: -1px; display: inline-flex; align-items: center; justify-content: center; border-radius: 50%; }
+.ver-mark .icon { width: 14px; height: 14px; }
+.ver-playing .ver-mark { background: var(--accent); color: var(--accent-ink); }
+.ver-pick .ver-mark .icon { width: 16px; height: 16px; color: var(--text-secondary); }
+.ver-spin { animation: spin 0.9s linear infinite; }
+.ver-line { display: flex; align-items: flex-start; gap: var(--s-m); padding: var(--s-xs) calc(var(--s-l) + var(--s-xs)); font-size: var(--t-meta); color: var(--text-secondary); line-height: 1.45; }
+.ver-line .icon { width: 15px; height: 15px; flex-shrink: 0; margin-top: 2px; color: var(--accent); }
+.ver-line.error { color: #ff7b72; }
+.ver-line.error .icon { color: var(--bad); }
+.ver-retry { padding: 0 calc(var(--s-l) + var(--s-xs)); }
+.ver-refusal { display: flex; align-items: flex-start; gap: var(--s-s); padding: 0 var(--s-l) var(--s-m); font-size: var(--t-meta); color: #ff7b72; line-height: 1.4; }
+.ver-refusal .icon { width: 15px; height: 15px; flex-shrink: 0; margin-top: 2px; color: var(--bad); }
+.ver-foot {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s-m) var(--s-xl);
+  padding-top: var(--s-l); border-top: 1px solid var(--hairline);
+}
+.ver-note { margin: 0; flex: 1 1 260px; font-size: var(--t-label); color: var(--text-muted); line-height: 1.45; }
+.ver-foot > .ver-refusal { flex: 1 1 100%; padding: 0; }
+@media (prefers-reduced-motion: reduce) { .ver-spin { animation: none; } }
+@media (max-width: 760px) {
+  .find-hit-actions { justify-content: flex-start; }
+  .ver-head { gap: var(--s-l); }
+  /* Buttons are 44 px tall on a phone: the same overhang keeps the row the title's height. */
+  .ver-done { margin-block: -11px; }
+  .ver-row { padding: var(--s-m); }
+  .ver-section, .ver-line, .ver-retry { padding-left: calc(var(--s-m) + var(--s-xs)); padding-right: calc(var(--s-m) + var(--s-xs)); }
+  .ver-refusal { padding-left: var(--s-m); padding-right: var(--s-m); }
+  .ver-foot { flex-direction: column; align-items: stretch; }
+  /* In a column its 260 px basis would be a height. */
+  .ver-note { flex: none; }
+  .ver-undo { min-height: 44px; justify-content: center; }
+}
 
 /* Recently removed: a song row with its days left, and Put back beside it. */
 .trash-list { padding: var(--s-m); }
@@ -2338,6 +2622,10 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   line-height: 1.65;
   resize: vertical;
   tab-size: 2;
+  /* Each line stays whole, as in a code editor, and the box scrolls sideways for a wider one. */
+  white-space: pre;
+  overflow-wrap: normal;
+  overflow-x: auto;
 }
 .raw-error {
   margin-top: var(--s-l);
@@ -2582,9 +2870,11 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   .page-header > .btn { margin-left: 52px; }
   .settings-card, .info-card, .callout { padding: var(--s-xl); }
   .set-row { padding: var(--s-l) 14px; }
+  .set-card > .notice, #share-warnings > .notice { padding-left: 42px; }
+  .set-card > .notice::before, #share-warnings > .notice::before { left: 14px; }
   /* A row with several buttons gives its words the full width and puts the buttons under them. */
   .set-row:has(> .set-buttons > .btn:not([hidden]) ~ .btn:not([hidden])) { flex-wrap: wrap; gap: var(--s-l); }
-  .set-buttons { margin-left: auto; }
+  .set-buttons { margin-left: auto; max-width: 100%; flex-wrap: wrap; justify-content: flex-end; }
   .form-actions { padding: var(--s-l) 14px; }
   #raw-form .form-actions { margin: var(--s-xl) calc(-1 * var(--s-xl)) calc(-1 * var(--s-xl)); }
 }
@@ -2687,12 +2977,61 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 }
 .update-manual { margin-top: var(--s-xl); padding-top: var(--s-xl); border-top: 1px solid var(--hairline); }
 .update-command { display: flex; align-items: flex-start; gap: var(--s-m); margin: var(--s-m) 0 var(--s-l); }
-.update-command code {
+.update-command > code {
   flex: 1 1 auto; min-width: 0; padding: 10px var(--s-l); border-radius: 10px;
   background: var(--ink-5); border: 1px solid var(--hairline);
   font-family: var(--mono); font-size: var(--t-meta); color: var(--ink-1); overflow-wrap: anywhere;
 }
 .update-command .btn { flex: 0 0 auto; }
+.update-command-box { flex: 1 1 auto; min-width: 0; border-radius: 10px; background: var(--ink-5); border: 1px solid var(--hairline); overflow: hidden; }
+.update-command-box > code {
+  display: block; margin: 0; padding: 10px var(--s-l); background: none; border: 0; border-radius: 0;
+  font-family: var(--mono); font-size: var(--t-meta); color: var(--ink-1);
+}
+.update-command > code:not(.is-script), .update-command-box > code:not(.is-script) { overflow-wrap: normal; }
+.update-command code .nobr { white-space: nowrap; }
+@media (max-width: 560px) {
+  .update-command:not(:has(code.is-script)) { flex-wrap: wrap; }
+  .update-command:not(:has(code.is-script)) > :is(code, .update-command-box) { flex-basis: 100%; }
+  .update-command:not(:has(code.is-script)) > .btn { order: -1; margin-left: auto; }
+}
+/* A native install's steps, then the same steps as one command of several lines. */
+.update-native-steps { margin: var(--s-s) 0 var(--s-l); }
+.update-command code.is-script { white-space: pre; overflow-x: auto; overflow-wrap: normal; line-height: 1.6; scrollbar-width: thin; }
+.update-command code.is-script.fade-end {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 40px), rgba(0,0,0,.45) calc(100% - 18px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 40px), rgba(0,0,0,.45) calc(100% - 18px), transparent);
+}
+.update-command code.is-script.fade-start {
+  -webkit-mask-image: linear-gradient(to right, transparent, rgba(0,0,0,.45) 18px, #000 40px);
+  mask-image: linear-gradient(to right, transparent, rgba(0,0,0,.45) 18px, #000 40px);
+}
+.update-command code.is-script.fade-start.fade-end {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 40px, #000 calc(100% - 40px), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 40px, #000 calc(100% - 40px), transparent);
+}
+.update-command:has(code.is-script) { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: var(--s-m); }
+.update-command:has(code.is-script) > .update-native-all { grid-area: 1 / 1; margin: 0; }
+.update-command:has(code.is-script) > .btn { grid-area: 1 / 2; }
+.update-command:has(code.is-script) > .update-command-box { grid-area: 2 / 1 / 3 / -1; }
+/* Code in the update card's words: whole names, soft breaks only at spaces and slashes. */
+#update-card :is(p, li) > code {
+  overflow-wrap: normal; padding: 1px 4px; margin-inline: -2px;
+  -webkit-box-decoration-break: clone; box-decoration-break: clone;
+}
+#update-card :is(p, li) > code .nobr { white-space: nowrap; }
+@media (max-width: 359px) {
+  #update-card :is(p, li) > code { overflow-wrap: anywhere; }
+  #update-card :is(p, li) > code .nobr { white-space: normal; }
+  .update-command code:not(.is-script) { overflow-wrap: anywhere; }
+  .update-command code .nobr { white-space: normal; }
+}
+.info-card :is(p, li) > code { padding: 1px 4px; margin-inline: -2px; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+/* The settings file's help: names stay whole and sit tight to the punctuation after them. */
+#raw-form .field-help :is(p, li) > code {
+  padding: 1px 4px; margin-inline: -2px; overflow-wrap: normal;
+  -webkit-box-decoration-break: clone; box-decoration-break: clone;
+}
 .info-card p.update-fine { font-size: var(--t-meta); color: var(--text-muted); }
 /* The banner's button lands here: the card clears the top of the page and its edge lights up. */
 #update-card { scroll-margin-top: var(--s-xl); }

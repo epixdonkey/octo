@@ -403,7 +403,7 @@
         <div class="set-section find-section" id="find-section">
           <div class="set-head">
             <h3 class="set-title">Find songs</h3>
-            <p class="set-desc">Look for every copy of a song on your download sources, see which one Octo would choose and why, and pick the copy to fetch yourself.</p>
+            <p class="set-desc">Look for every copy of a song on your download sources, see which one Octo would choose and why, and pick the copy to fetch yourself. For a song not in your library, Try another version picks the YouTube video it plays from, for everyone.</p>
           </div>
           <div class="set-card">
             <div class="set-row stack">
@@ -414,10 +414,15 @@
               <div id="find-results" class="find-results" aria-live="polite" hidden></div>
             </div>
             <div class="set-row stack find-look" id="find-look" aria-live="polite" hidden></div>
+            <div class="set-row stack find-versions" id="find-versions" role="region" aria-labelledby="ver-title" hidden></div>
           </div>
         </div>
         <div id="acq-wrap" class="acq-wrap" hidden>
-          <div class="set-head"><h3 class="set-title">In progress</h3><p class="set-desc">Hearted songs on their way, and any that failed in the last half hour.</p></div>
+          <div class="set-head">
+            <h3 class="set-title">In progress</h3>
+            <p class="set-desc">Hearted songs on their way, and any that failed in the last half hour.</p>
+            <div id="acq-said" class="inline-note ok acq-said" role="status"><svg class="icon" aria-hidden="true"><use href="#i-check-circle-fill"/></svg><span></span></div>
+          </div>
           <div id="acq-list" class="acq-list" aria-live="polite"></div>
         </div>
         <div class="set-head">
@@ -643,9 +648,9 @@
             </div>
             <div class="set-row">
               <div class="set-info">
-                <div class="set-info-t">Record who asked</div>
-                <div class="set-info-d">Shows who hearted a song, in Fetched songs and in the download notification.</div>
-                <div class="set-info-more">Useful on a shared library. Turned off, names stay out of both, and entries already written keep theirs. A download in progress still remembers who asked, in memory only, so the app can show that person its progress.</div>
+                <div class="set-info-t">Show who asked</div>
+                <div class="set-info-d">Shows who asked for each download in Fetched songs, the download notifications and the dashboard's In progress list.</div>
+                <div class="set-info-more">Turned off, names stay out of Fetched songs, the download notifications, the In progress list, Better quality and the Questions about downloads, including entries written while it was on; Fetched songs and Questions say Hidden where a name is held back. Downloads that finish while it is off, and the replacements Octo starts after a download while it is off, stay unnamed in Fetched songs, Library actions and the trash, even after it is turned on again. Actions a person took themselves keep their name in Library actions and the trash. The In progress menus list people as Listener 1, Listener 2 and so on. Octo still keeps each person's name with what they ask for, so each heart, hold and follow stays theirs, and the server log names them.</div>
               </div>
               <label class="switch"><input type="checkbox" id="f-record-requested-by" name="Subsonic.RecordRequestedBy" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
@@ -693,6 +698,21 @@
                      name="Subsonic.HeartDownloadSources" data-json="true" />
               <div class="set-info-d" id="heart-source-order-help"
                    role="status" aria-live="polite" hidden></div>
+            </div>
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-info-t" id="f-yt-format-label">YouTube format</div>
+                <div class="set-info-d"><span id="yt-format-help">YouTube’s best audio, kept exactly as YouTube sends it.</span></div>
+                <div class="set-info-more">Opus is the default. M4A is for players that cannot play Opus, and MP3 only for players that need MP3, since it is encoded a second time. Every download from YouTube takes it: hearts, plays, imports and family requests. Songs already in your library stay as they are, and Soulseek and Lidarr files are never changed.</div>
+              </div>
+              <div class="set-ctrl">
+                <div class="seg" data-seg-for="f-yt-format"><span class="seg-thumb"></span></div>
+                <select id="f-yt-format" name="Subsonic.YouTubeDownloadFormat" class="seg-src" hidden aria-label="YouTube download format">
+                  <option value="Opus">Opus</option>
+                  <option value="M4a">M4A</option>
+                  <option value="Mp3">MP3</option>
+                </select>
+              </div>
             </div>
           </form>
         </div>
@@ -872,6 +892,26 @@
 
         <div class="set-section">
           <div class="set-head">
+            <h3 class="set-title">Reverse proxy</h3>
+            <p class="set-desc">List a proxy or tunnel in front of Octo, so it can tell who is asking.</p>
+          </div>
+          <form data-section="trusted-proxies" class="set-card" id="trusted-proxies-form">
+            <div class="notice notice-warn" id="trusted-proxies-fix" role="status" hidden></div>
+            <div class="set-row stack">
+              <div class="set-info">
+                <div class="set-info-t">Trusted proxies</div>
+                <div class="set-info-d">Addresses or networks, separated by commas. A request from one of them may name the person behind it, and Octo passes that address on to Navidrome.</div>
+                <div class="set-info-more">This machine is trusted already. List a reverse proxy running beside Octo, such as 172.18.0.5, or a whole Docker network such as 172.18.0.0/16. The README shows what Navidrome needs too.</div>
+                <div class="set-info-d" id="trusted-proxies-environment" hidden>Set by the environment (FAMILY__TRUSTEDPROXIES). Change it there and restart Octo.</div>
+              </div>
+              <input class="set-input" id="f-trusted-proxies" name="Family.TrustedProxies" placeholder="127.0.0.0/8, ::1/128" autocomplete="off" spellcheck="false" aria-label="Trusted proxies" aria-describedby="trusted-proxies-rejected" />
+              <div class="field-error field-warn" id="trusted-proxies-rejected" role="alert" hidden></div>
+            </div>
+          </form>
+        </div>
+
+        <div class="set-section">
+          <div class="set-head">
             <h3 class="set-title">Search and discovery</h3>
             <p class="set-desc">What Octo adds to search results and to apps that keep a copy of your library.</p>
           </div>
@@ -900,8 +940,8 @@
             <div class="set-row">
               <div class="set-info">
                 <div class="set-info-t">Wait for exact song lengths</div>
-                <div class="set-info-d">Search waits a few seconds to show the YouTube length of its top songs.</div>
-                <div class="set-info-more">Turned off, results come back sooner with Deezer's length. Apps that look a song up again when it plays still get the exact one.</div>
+                <div class="set-info-d">Search, and looking a song up when it starts, wait a moment for the length of the YouTube audio that plays.</div>
+                <div class="set-info-more">Turned off, answers come back sooner with Deezer's length, and looking a song up when it starts never waits: it answers with what is known so far.</div>
               </div>
               <label class="switch"><input type="checkbox" id="f-wait-search-durations" name="Subsonic.WaitForSearchDurations" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
@@ -963,18 +1003,18 @@
         <header class="page-header">
           <div>
             <h1>Last.fm</h1>
-            <p>Powers start-from-a-song queues, dynamic and pinned stations, and search-result discovery. <a href="https://www.last.fm/api/account/create" target="_blank" rel="noopener">Get a free key →</a></p>
+            <p>Powers start-from-a-song queues, dynamic and pinned stations, and search-result discovery. From December 1, 2026 a key works only on an account with Last.fm Pro. <a href="https://www.last.fm/api/account/create" target="_blank" rel="noopener">Get a key →</a></p>
           </div>
         </header>
 
         <div id="discovery-off-banner" class="notice notice-warn" hidden>
-          <strong>Discovery is off.</strong> Octo needs a free Last.fm API key to find and recommend music. Without it, search and radio only return what's already in your library. The steps are below.
+          <strong>Last.fm is off.</strong> Without a Last.fm API key, search finds songs outside your library through Deezer, and radio uses YouTube Music, ListenBrainz and Sounds alike. A key adds Last.fm's own stations and recommendations. The steps are below.
         </div>
 
         <div class="set-section">
           <div class="set-head">
             <h3 class="set-title">Account</h3>
-            <p class="set-desc">Octo talks to Last.fm through a free API app of your own. Save checks both values with Last.fm first.</p>
+            <p class="set-desc">Octo talks to Last.fm through an API app of your own. Save checks both values with Last.fm first.</p>
           </div>
           <form data-section="lastfm" class="set-card" id="lastfm-account-form">
             <div class="set-row stack lfm-guide" id="lfm-setup-guide" hidden>
@@ -1303,7 +1343,7 @@
             <div class="set-row">
               <div class="set-info">
                 <div class="set-info-t">Download started</div>
-                <div class="set-info-d">A download began, and whether it found a FLAC or is settling for MP3.</div>
+                <div class="set-info-d">A download began, and whether it found a FLAC or is settling for YouTube.</div>
               </div>
               <label class="switch"><input type="checkbox" id="f-notify-started" name="Notifications.NotifyDownloadStarted" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
@@ -2032,7 +2072,7 @@
               <div class="set-info">
                 <div class="set-info-t">Wait for Soulseek <span class="set-opt">hours</span></div>
                 <div class="set-info-d">When slskd is up but not logged in to Soulseek, hearts wait this long for it before using the next source. 0 means don't wait.</div>
-                <div class="set-info-more">Soulseek's own server goes down for maintenance now and then, for two to four hours. Without a wait, everything hearted in that time lands as a YouTube MP3. Waiting hearts are kept across a restart.</div>
+                <div class="set-info-more">Soulseek's own server goes down for maintenance now and then, for two to four hours. Without a wait, everything hearted in that time lands as a YouTube copy. Waiting hearts are kept across a restart.</div>
               </div>
               <input class="set-input" id="f-slskd-outage-hold" name="Soulseek.OutageHoldHours" type="number" min="0" max="48" aria-label="Hours to wait for Soulseek" />
             </div>
@@ -2087,14 +2127,34 @@
               </div>
               <label class="switch"><input type="checkbox" name="Soulseek.SkipCoversAndInstrumentals" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <div class="set-row stack">
+            <div class="set-row stack acoustid-account" id="acoustid-account">
               <div class="set-info">
-                <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-acoustid"/></svg>AcoustID API key</div>
-                <div class="set-info-d">Free from <a href="https://acoustid.org/new-application" target="_blank" rel="noopener">acoustid.org/new-application</a>.</div>
-                <div class="set-info-more" id="acoustid-key-help">Octo's published images bring Octo's own key, used while this is blank; your own key takes its place. Type off to turn AcoustID off; the length check and its memory of rejected files still work.</div>
+                <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-acoustid"/></svg>AcoustID account</div>
               </div>
-              <input class="set-input" type="password" name="Soulseek.AcoustIdApiKey" autocomplete="new-password" />
+              <div class="acoustid-link" id="acoustid-link" aria-live="polite"></div>
             </div>
+            <details class="set-more" id="acoustid-paste">
+              <summary>Paste a user key instead</summary>
+              <div class="set-row stack">
+                <div class="set-info">
+                  <div class="set-info-t">AcoustID user key</div>
+                  <div class="set-info-d">Your key from <a href="https://acoustid.org/api-key" target="_blank" rel="noopener">acoustid.org/api-key</a> once signed in. Used in place of a connected account.</div>
+                </div>
+                <input class="set-input" type="password" name="Soulseek.AcoustIdUserApiKey" autocomplete="new-password" />
+                <div class="field-error field-warn" id="acoustid-pasted-refused" role="status" hidden>AcoustID does not accept this key. Fix it, or clear it and connect your account instead.</div>
+              </div>
+            </details>
+            <details class="set-more" id="acoustid-own-app">
+              <summary>Use your own AcoustID application</summary>
+              <div class="set-row stack">
+                <div class="set-info">
+                  <div class="set-info-t">AcoustID application key</div>
+                  <div class="set-info-d">Only for an application of your own at AcoustID. Most servers leave this blank.</div>
+                  <div class="set-info-more" id="acoustid-key-help">Octo's published images bring Octo's own application key, used while this is blank; your own key takes its place. Type off to turn AcoustID off; the length check and its memory of rejected files still work.</div>
+                </div>
+                <input class="set-input" type="password" name="Soulseek.AcoustIdApiKey" autocomplete="new-password" />
+              </div>
+            </details>
             <div class="set-row">
               <div class="set-info">
                 <div class="set-info-t">Minimum match score <span class="set-opt">percent</span></div>
@@ -2144,16 +2204,9 @@
                 <div class="set-info">
                   <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-acoustid"/></svg>Send confirmed fingerprints to AcoustID</div>
                   <div class="set-info-d">When you Keep a song AcoustID was unsure of, send its fingerprint so the next person gets a sure answer.</div>
-                  <div class="set-info-more">Only the fingerprint, its length, the MusicBrainz recording id and the file format leave Octo; never a file name, a path or a username. Nothing is sent in rehearsal mode, for a song AcoustID named as something else, or when no single MusicBrainz recording fits.</div>
+                  <div class="set-info-more">Needs your connected AcoustID account or a pasted user key. Only the fingerprint, its length, the MusicBrainz recording id and the file format leave Octo; never a file name, a path or a username. Nothing is sent in rehearsal mode, for a song AcoustID named as something else, or when no single MusicBrainz recording fits.</div>
                 </div>
                 <label class="switch"><input type="checkbox" name="Soulseek.SubmitConfirmedFingerprints" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
-              </div>
-              <div class="set-row stack">
-                <div class="set-info">
-                  <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-acoustid"/></svg>AcoustID user key</div>
-                  <div class="set-info-d">Your own key, from <a href="https://acoustid.org/api-key" target="_blank" rel="noopener">acoustid.org/api-key</a> once signed in. The API key above is not enough on its own.</div>
-                </div>
-                <input class="set-input" type="password" name="Soulseek.AcoustIdUserApiKey" autocomplete="new-password" />
               </div>
             </details>
           </form>
@@ -2886,8 +2939,10 @@
             </div>
             <div class="set-row">
               <div class="set-info"><div class="set-info-t">Tag check</div><div class="set-info-d" id="tag-check-status">Not loaded yet.</div></div>
-              <button class="btn btn-ghost" type="button" id="tag-check-toggle"><span>Pause</span></button>
-              <button class="btn btn-ghost" type="button" id="tag-check-reset"><svg class="icon" aria-hidden="true"><use href="#i-arrow-counter-clockwise"/></svg><span>Start over</span></button>
+              <div class="set-buttons">
+                <button class="btn btn-ghost" type="button" id="tag-check-toggle"><span>Pause</span></button>
+                <button class="btn btn-ghost" type="button" id="tag-check-reset"><svg class="icon" aria-hidden="true"><use href="#i-arrow-counter-clockwise"/></svg><span>Start over</span></button>
+              </div>
             </div>
           </form>
         </div>
@@ -2961,6 +3016,7 @@
               <div class="set-info"><div class="set-info-t">Upgrade <span class="set-opt">songs a week</span></div><div class="set-info-d">Octo looks for a lossless copy of this many MP3 and other lossy songs a week, one at a time, spread across the week, and only while nothing else is downloading. It uses Better quality, so that action must be on, and a song is only replaced when the new file really is better. <strong>0 is off.</strong></div><div class="set-info-d" id="quality-upgrade-status"></div></div>
               <input class="set-input" name="LibraryActions.UpgradePerWeek" type="number" min="0" max="500" data-number="true" aria-label="Songs to upgrade a week" />
             </div>
+            <div class="notice notice-warn" id="quality-upgrade-reason" role="status" hidden></div>
             <div class="set-row stack">
               <div class="set-info"><div class="set-info-t">Where to look for a higher quality copy</div><div class="set-info-d"><strong>Automatic</strong> asks Soulseek first, then Lidarr for what Soulseek cannot find, using whichever of the two is set up.</div><div class="set-info-more">Lidarr fetches whole albums, so Octo borrows the album: it copies out the one song, deletes the other files that search brought in, and puts the album's monitoring back as it was. A song Lidarr already manages is left to Lidarr. While Soulseek is offline, Lidarr is asked alone.</div></div>
               <select class="set-input" name="LibraryActions.UpgradeSource">
@@ -2994,7 +3050,7 @@
         <div class="set-section">
           <div class="set-head">
             <h3 class="set-title">Recent actions</h3>
-            <p class="set-desc">Every file this has moved, who asked, and where it went. Logs scroll away; this does not.</p>
+            <p class="set-desc">Every file this has moved, who asked, and where it went. Logs scroll away; this does not. With Show who asked off, a replacement Octo starts after a download names nobody.</p>
           </div>
           <div class="set-card">
             <div class="set-row">
@@ -3008,7 +3064,7 @@
         <div class="set-section">
           <div class="set-head">
             <h3 class="set-title">Questions</h3>
-            <p class="set-desc">What Octo asked, of whom, why, and how it was answered.</p>
+            <p class="set-desc">What Octo asked, of whom, why, and how it was answered. With Show who asked off, a question sent to the person who asked for a download shows them as Hidden.</p>
           </div>
           <div class="set-card">
             <div class="set-row">
@@ -3401,12 +3457,15 @@
           <pre class="update-log" id="update-log" hidden></pre>
           <div class="update-manual" id="update-manual" hidden>
             <p id="update-manual-where">To update, run this in your Octo folder:</p>
-            <div class="update-command">
-              <code id="update-command"></code>
+            <ol class="ordered-list update-native-steps" id="update-native-steps" hidden></ol>
+            <div class="update-command" id="update-command-row">
+              <p class="update-native-all" id="update-native-all" hidden>The same steps in one go:</p>
+              <div class="update-command-box"><code id="update-command"></code></div>
               <button type="button" class="btn btn-ghost" id="update-copy"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
             </div>
             <p class="update-fine" id="update-image-line">Not a git clone of Octo (docker-compose.yml copied by hand)? With <code>OCTO_IMAGE_TAG=latest</code> in <code>.env</code>: <code id="update-image-command"></code></p>
-            <p class="update-fine" id="update-helper-hint">On Linux with systemd, <code>scripts/updater/install-updater.sh</code> in the Octo folder installs a small helper, and then Update now does this for you.</p>
+            <p class="update-fine" id="update-helper-hint">On Linux with systemd, <code><span class="nobr">scripts/updater/install-updater.sh</span></code> in the Octo folder installs a small helper, and then Update now does this for you.</p>
+            <p class="update-fine" id="update-native-fine" hidden></p>
           </div>
         </div>
 

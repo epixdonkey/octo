@@ -83,13 +83,29 @@ pub(crate) fn song_bytes(seconds: f64, seed: u32) -> Vec<u8> {
 
 pub(crate) struct Rig {
     pub samples: Arc<HeardSamples>,
+    pub youtube: Arc<YouTubeResolver>,
     pub copies: Arc<PreviewCopies>,
     pub registry: Arc<ExternalIdRegistry>,
     pub resumed: Arc<Mutex<Vec<String>>>,
 }
 
-/// Heard samples in `dir`, asking the shim at `shim`, printing with [`BytePrinter`].
+/// Heard samples in `dir`, asking the shim at `shim`, printing with [`BytePrinter`]. Every busy
+/// round counts, as it did before the counting window.
 pub(crate) fn rig_in(dir: &Path, shim: &str, holds: Arc<SoulseekHoldStore>, files: usize, bytes: u64) -> Rig {
+    let rig = rig_clocked(dir, shim, holds, files, bytes, Clock::system());
+    rig.samples.set_count_window(Duration::ZERO);
+    rig
+}
+
+/// [`rig_in`] on `clock`, with the counting window as production sets it.
+pub(crate) fn rig_clocked(
+    dir: &Path,
+    shim: &str,
+    holds: Arc<SoulseekHoldStore>,
+    files: usize,
+    bytes: u64,
+    clock: Clock,
+) -> Rig {
     let youtube = Arc::new(YouTubeResolver::with_base_url(Some(shim)));
     let copies = PreviewCopies::new(dir.join("copies"), youtube.clone(), Clock::system(), || 0);
     let prefetch_dir = dir.join("prefetch");
@@ -104,11 +120,11 @@ pub(crate) fn rig_in(dir: &Path, shim: &str, holds: Arc<SoulseekHoldStore>, file
             scratch: dir.join("copies").join("scratch"),
             settings: Arc::new(SettingsStore::for_tests(AppSettings::default())),
             registry: registry.clone(),
-            youtube,
+            youtube: youtube.clone(),
             copies: copies.clone(),
             prefetch,
             holds,
-            clock: Clock::system(),
+            clock,
         },
         files,
         bytes,
@@ -119,6 +135,7 @@ pub(crate) fn rig_in(dir: &Path, shim: &str, holds: Arc<SoulseekHoldStore>, file
     samples.on_resume(Arc::new(move |key: &str| seen.lock().push(key.to_string())));
     Rig {
         samples,
+        youtube,
         copies,
         registry,
         resumed,
@@ -143,6 +160,8 @@ fn heard(source: HeardSource) -> HeardRecord {
         heard_at: Utc::now(),
         source,
         sample_id: None,
+        seconds: None,
+        server_made: false,
     }
 }
 
@@ -201,6 +220,79 @@ async fn asked(server: &MockServer, endpoint: &str) -> Vec<String> {
                 .map(|(_, v)| v.into_owned())
         })
         .collect()
+}
+
+/// A heart held "not yet proven", whose holder's imitation of a play YouTube did not answer for.
+fn busy_hold(holds: &SoulseekHoldStore, id: &str) -> HeldAcquisition {
+    holds.hold(HeldAcquisition {
+        kind: HeldKind::Track,
+        provider: "soulseek".into(),
+        external_id: id.into(),
+        requested_by: Some("anna".into()),
+        held_since_utc: Utc::now(),
+        origin: Some(AcquisitionOrigin::Heart),
+        waiting_for: Some(WaitingFor::NotYetProven),
+        holders: vec![Holder {
+            user: "anna".into(),
+            imitation_busy: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    })
+}
+
+/// The busy imitations' holds Octo's last run left are the wake's list at its start.
+#[tokio::test]
+async fn the_wake_list_is_rebuilt_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let holds = memory_holds();
+    let busy = busy_hold(&holds, "help");
+    shim_hold(&holds, "yesterday", "anna", HEARD);
+    let rig = rig_in(
+        dir.path(),
+        "http://127.0.0.1:9",
+        holds,
+        SCRATCH_FILES,
+        SCRATCH_BYTES,
+    );
+    assert_eq!(rig.samples.busy_imitations(), [busy.key()]);
+}
+
+/// While YouTube answers, the busy imitations run again one at a time: the oldest first; a busy
+/// answer ends the drain until the next proof; an answer that is not busy hands on to the next.
+#[tokio::test]
+async fn a_busy_imitation_waits_and_youtube_wakes_one_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let holds = memory_holds();
+    let a = busy_hold(&holds, "a");
+    let b = busy_hold(&holds, "b");
+    let rig = rig_in(
+        dir.path(),
+        "http://127.0.0.1:9",
+        holds.clone(),
+        SCRATCH_FILES,
+        SCRATCH_BYTES,
+    );
+    let resumed = || rig.resumed.lock().clone();
+
+    rig.samples.stream_ok();
+    assert_eq!(resumed(), [a.key()], "one at a time, the oldest first");
+    rig.samples.imitation_answered(&a.base_key(), true);
+    rig.samples.imitation_run_ended(&a.key());
+    assert_eq!(resumed(), [a.key()], "a busy answer ends the drain");
+
+    rig.samples.stream_ok();
+    assert_eq!(resumed(), [a.key(), a.key()], "the next proof wakes it again");
+    rig.samples.imitation_answered(&a.base_key(), false);
+    let answered = holds
+        .update(&a.key(), |record| record.holders[0].imitation_busy = false)
+        .expect("held");
+    rig.samples.imitation_filed(&answered);
+    rig.samples.imitation_run_ended(&a.key());
+    assert_eq!(resumed(), [a.key(), a.key(), b.key()], "an answer hands on");
+    rig.samples.imitation_run_ended(&b.key());
+    assert_eq!(resumed().len(), 3, "nothing loops");
+    assert_eq!(rig.samples.busy_imitations(), [b.key()]);
 }
 
 /// A heart held for the shim: `user` heard `video`.
@@ -987,5 +1079,195 @@ async fn a_top_up_prints_the_heard_video_once_fetched_fresh() {
     assert_eq!(asked(&shim, "/stream").await.len(), 1);
 }
 
+#[tokio::test]
+async fn no_room_imitates_from_scratch() {
+    let shim = MockServer::start().await;
+    let bytes = song_bytes(200.0, 5);
+    Mock::given(path("/stream"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(bytes.clone(), "audio/mp4"))
+        .mount(&shim)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig_in(
+        dir.path(),
+        &shim.uri(),
+        memory_holds(),
+        SCRATCH_FILES,
+        SCRATCH_BYTES,
+    );
+    rig.copies.set_disk_for_tests(1, 2);
+    assert_eq!(
+        rig.copies.imitation_copy(HEARD, None, "run-1").await,
+        crate::services::prefetch::preview_copies::ImitationCopy::NoRoom
+    );
+    assert!(
+        asked(&shim, "/stream").await.is_empty(),
+        "no fill starts under the floor"
+    );
+
+    let ScratchPrint::Ready {
+        size,
+        content_type,
+        sample_id,
+    } = rig.samples.scratch_print(HEARD, Some(140), Some(200)).await
+    else {
+        panic!("prints from one scratch fetch");
+    };
+    assert_eq!(size, bytes.len() as u64, "the size the stream's answer names");
+    assert_eq!(content_type, "audio/mp4");
+    assert_eq!(
+        sample_id,
+        sample_id_of(&HeardSource::Video {
+            id: HEARD.into(),
+            size: Some(size),
+            content_type: "audio/mp4".into(),
+            itag: Some(140),
+        })
+    );
+    let stored = rig.samples.prints(&sample_id).expect("the prints are stored");
+    assert!(stored.whole && stored.reaches_end);
+    assert_eq!(asked(&shim, "/stream").await.len(), 1, "one fetch");
+    assert_eq!(rig.samples.scratch_use().0, 0, "the scratch file is gone");
+    assert_eq!(rig.copies.sizes(), (0, 0), "nothing is written to the store");
+    assert!(!rig.copies.is_ready(HEARD));
+    let left: Vec<PathBuf> = std::fs::read_dir(dir.path().join("copies"))
+        .unwrap()
+        .flatten()
+        .map(|item| item.path())
+        .filter(|path| path.is_file())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[tokio::test]
+async fn the_shim_round_hands_a_gone_video_to_its_song() {
+    let shim = MockServer::start().await;
+    facts(&shim, PROBE, fresh_ok()).await;
+    facts(&shim, HEARD, fresh_gone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let holds = memory_holds();
+    let rig = rig_in(
+        dir.path(),
+        &shim.uri(),
+        holds.clone(),
+        SCRATCH_FILES,
+        SCRATCH_BYTES,
+    );
+    let handed: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let seen = handed.clone();
+    rig.samples.on_gone(Arc::new(move |id: &str, video: &str| {
+        seen.lock().push((id.to_string(), video.to_string()));
+    }));
+    let key = shim_hold(&holds, "song", "anna", HEARD);
+    rig.samples.wait_for_shim(&key, "anna", HEARD);
+    one_round(&rig.samples).await;
+    assert!(handed.lock().is_empty(), "one gone answer is not gone");
+    one_round(&rig.samples).await;
+    assert_eq!(*handed.lock(), vec![("song".to_string(), HEARD.to_string())]);
+    assert_eq!(*rig.resumed.lock(), std::slice::from_ref(&key));
+}
+
+#[tokio::test]
+async fn a_silent_shim_is_crowding_for_scratch_prints() {
+    let shim = MockServer::start().await;
+    Mock::given(path("/stream"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(song_bytes(10.0, 1), "audio/mp4")
+                .set_delay(Duration::from_secs(5)),
+        )
+        .mount(&shim)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig_in(
+        dir.path(),
+        &shim.uri(),
+        memory_holds(),
+        SCRATCH_FILES,
+        SCRATCH_BYTES,
+    );
+    rig.copies.set_open_wait(Duration::from_millis(20));
+    let began = std::time::Instant::now();
+    assert_eq!(
+        rig.samples.scratch_print(HEARD, None, Some(10)).await,
+        ScratchPrint::Busy
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "the open waits as long as a fill's: {:?}",
+        began.elapsed()
+    );
+    assert_eq!(
+        asked(&shim, "/stream").await.len(),
+        1 + IMITATION_BUSY_RETRIES,
+        "asked again at once, three times"
+    );
+    assert!(
+        asked(&shim, "/facts").await.is_empty(),
+        "crowding is never asked about"
+    );
+    assert_eq!(rig.samples.scratch_use().0, 0);
+}
+
+#[tokio::test]
+async fn a_video_confirmed_gone_leaves_the_first_answers() {
+    let shim = MockServer::start().await;
+    facts(&shim, PROBE, fresh_ok()).await;
+    facts(&shim, HEARD, fresh_gone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let holds = memory_holds();
+    let rig = rig_in(
+        dir.path(),
+        &shim.uri(),
+        holds.clone(),
+        SCRATCH_FILES,
+        SCRATCH_BYTES,
+    );
+    let key = shim_hold(&holds, "song", "anna", HEARD);
+    rig.samples.wait_for_shim(&key, "anna", HEARD);
+    one_round(&rig.samples).await;
+    assert!(
+        rig.samples.rounds.lock().first_gone.contains_key(HEARD),
+        "one answer is not gone yet"
+    );
+
+    one_round(&rig.samples).await;
+
+    assert!(rig.samples.is_gone(HEARD));
+    assert!(rig.samples.rounds.lock().first_gone.is_empty());
+}
+
+#[tokio::test]
+async fn a_round_that_panics_ends_and_the_next_event_runs_one() {
+    let shim = MockServer::start().await;
+    facts(&shim, PROBE, fresh_ok()).await;
+    facts(&shim, HEARD, fresh_ok()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let holds = memory_holds();
+    let rig = rig_in(
+        dir.path(),
+        &shim.uri(),
+        holds.clone(),
+        SCRATCH_FILES,
+        SCRATCH_BYTES,
+    );
+    let key = shim_hold(&holds, "song", "anna", HEARD);
+    rig.samples.wait_for_shim(&key, "anna", HEARD);
+    rig.samples.rounds.lock().panic_next = true;
+
+    one_round(&rig.samples).await;
+
+    assert!(
+        rig.resumed.lock().is_empty(),
+        "the round that panicked resumed nothing"
+    );
+    assert_eq!(rig.samples.shim_waits(), 1);
+    one_round(&rig.samples).await;
+    assert_eq!(*rig.resumed.lock(), std::slice::from_ref(&key));
+}
+
 #[path = "heard_samples_keep_tests.rs"]
 mod keep;
+
+#[path = "heard_samples_waits_tests.rs"]
+mod waits;

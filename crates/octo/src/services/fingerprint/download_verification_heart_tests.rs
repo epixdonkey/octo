@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::Utc;
 use octo_core::fingerprint::acoust_id_client::parse_answer;
 use octo_core::fingerprint::heart_release::{CatalogAlbum, CatalogAlbumHit, CatalogTrack};
 use octo_core::settings::{AppSettings, SoulseekSettings};
@@ -56,6 +57,7 @@ struct Heart {
     _shim: MockServer,
     _deezer: MockServer,
     limiter: Arc<AcoustIdRateLimiter>,
+    settings: Arc<SettingsStore>,
     _dir: tempfile::TempDir,
 }
 
@@ -100,7 +102,7 @@ async fn heart(person: Duration, music_brainz: Option<Arc<MusicBrainzClient>>) -
     let clip = CatalogClip::new(
         Arc::new(DeezerMetadataService::with_base_url(
             Arc::new(DeezerRateLimitHandler::new(Arc::new(DeezerRateLimiter::new()))),
-            settings,
+            settings.clone(),
             deezer.uri(),
         )),
         rig.samples.clone(),
@@ -114,6 +116,15 @@ async fn heart(person: Duration, music_brainz: Option<Arc<MusicBrainzClient>>) -
         catalog: Arc::new(NoCatalog),
         holds: holds.clone(),
         rejected: Arc::new(RejectedPeerRegistry::in_memory()),
+        picker: crate::services::soulseek::song_video_pick::VideoPicker::new(
+            Arc::new(YouTubeResolver::with_base_url(Some(&shim.uri()))),
+            rig.registry.clone(),
+            Some(rig.samples.clone()),
+            Arc::new(RejectedPeerRegistry::in_memory()),
+        ),
+        copies: rig.copies.clone(),
+        lane: Arc::new(crate::services::fingerprint::imitation_play::ImitationLane::new()),
+        checked: Arc::new(crate::services::fingerprint::checked_videos::CheckedVideos::for_tests()),
     });
     Heart {
         service,
@@ -123,6 +134,7 @@ async fn heart(person: Duration, music_brainz: Option<Arc<MusicBrainzClient>>) -
         _shim: shim,
         _deezer: deezer,
         limiter,
+        settings,
         _dir: dir,
     }
 }
@@ -162,6 +174,17 @@ fn heard_help(heart: &Heart, reaches_end: bool) -> HeardRecord {
         heard_at: Utc::now(),
         source,
         sample_id: Some(sample_id),
+        seconds: None,
+        server_made: false,
+    }
+}
+
+/// `user` played `VIDEO`, whose whole print is stored, and the play's stream answer said the
+/// video runs 139 s, which the record keeps.
+fn played_help(heart: &Heart) -> HeardRecord {
+    HeardRecord {
+        seconds: Some(139),
+        ..heard_help(heart, false)
     }
 }
 
@@ -204,13 +227,13 @@ fn waits(built: &GateBuild) -> Option<(WaitingFor, String)> {
         GateBuild::Hold {
             waiting_for, line, ..
         } => Some((*waiting_for, line.clone())),
-        GateBuild::Ready(_) | GateBuild::End { .. } => None,
+        GateBuild::Ready(_) => None,
     }
 }
 
 fn gate_of(built: GateBuild) -> HeartGate {
     match built {
-        GateBuild::Ready(gate) | GateBuild::Hold { gate, .. } | GateBuild::End { gate, .. } => gate,
+        GateBuild::Ready(gate) | GateBuild::Hold { gate, .. } => gate,
     }
 }
 
@@ -221,7 +244,7 @@ async fn a_heart_behind_a_backed_off_person_gap_holds_at_once() {
     let heart = heart(AcoustIdRateLimiter::PERSON_GAP, None).await;
     acoust_id_answers(&heart, ResponseTemplate::new(503)).await;
     let id = heart.rig.registry.register(help(Some(139)));
-    let record = heard_help(&heart, false);
+    let record = played_help(&heart);
     // Another heart's lookup met a busy AcoustID: the person gap doubled to 4 s.
     let first = build(&heart, &id, AcquisitionOrigin::Heart, Some(record.clone())).await;
     assert_eq!(
@@ -252,7 +275,7 @@ async fn at_the_starting_gap_a_hearts_lookup_waits_its_turn() {
     let heart = heart(Duration::from_millis(300), None).await;
     acoust_id_answers(&heart, ok(r#"{"status":"ok","results":[]}"#)).await;
     let id = heart.rig.registry.register(help(Some(139)));
-    let record = heard_help(&heart, false);
+    let record = played_help(&heart);
     let first = build(&heart, &id, AcquisitionOrigin::Heart, Some(record.clone())).await;
     assert_eq!(waits(&first), None);
     let started = std::time::Instant::now();
@@ -290,6 +313,7 @@ async fn a_family_request_never_holds_for_music_brainz() {
     let r = gate.r.expect("the routing's names");
     assert!(r.ids.is_empty());
     assert_eq!(r.title, "Help!");
+    assert!(r.names_only, "checked by the routing's names alone");
 
     let held = build(&heart, &id, AcquisitionOrigin::Heart, None).await;
     match held {
@@ -315,13 +339,7 @@ async fn a_heard_answer_of_another_song_refuses_the_video_and_holds() {
     )
     .await;
     let id = heart.rig.registry.register(help(Some(139)));
-    let built = build(
-        &heart,
-        &id,
-        AcquisitionOrigin::Heart,
-        Some(heard_help(&heart, false)),
-    )
-    .await;
+    let built = build(&heart, &id, AcquisitionOrigin::Heart, Some(played_help(&heart))).await;
     assert_eq!(
         waits(&built),
         Some((WaitingFor::NotYetProven, ANOTHER_SONG_PLAYED.to_string()))
@@ -350,13 +368,7 @@ async fn the_recording_that_played_becomes_r() {
     )
     .await;
     let id = heart.rig.registry.register(help(Some(139)));
-    let built = build(
-        &heart,
-        &id,
-        AcquisitionOrigin::Heart,
-        Some(heard_help(&heart, false)),
-    )
-    .await;
+    let built = build(&heart, &id, AcquisitionOrigin::Heart, Some(played_help(&heart))).await;
     let GateBuild::Ready(gate) = built else {
         panic!("held: {built:?}");
     };
@@ -384,19 +396,43 @@ async fn a_heard_sample_answered_with_code_3_runs_the_clip_check() {
     )
     .await;
     let id = heart.rig.registry.register(help(Some(139)));
-    let built = build(
-        &heart,
-        &id,
-        AcquisitionOrigin::Heart,
-        Some(heard_help(&heart, false)),
-    )
-    .await;
+    let built = build(&heart, &id, AcquisitionOrigin::Heart, Some(played_help(&heart))).await;
     assert_eq!(
         waits(&built),
         Some((WaitingFor::AcoustIdOff, COULD_NOT_TELL.to_string()))
     );
     assert_eq!(gate_of(built).reading, HeardReading::Clip(ClipReading::NoClip));
     assert_eq!(lookups(&heart).await, 1);
+}
+
+/// The hold's line says AcoustID is off by whether AcoustID can be used when the hold is made,
+/// never by one lookup's outcome: a code 3 that came back as AcoustID was switched off says off.
+#[tokio::test]
+async fn the_off_line_reads_whether_acoustid_can_be_used_now() {
+    struct OffWhileAnswering(Arc<SettingsStore>);
+    impl wiremock::Respond for OffWhileAnswering {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            let mut off = (*self.0.current()).clone();
+            off.soulseek.acoust_id_api_key = "off".into();
+            self.0.set(off);
+            ResponseTemplate::new(400)
+                .set_body_string(r#"{"status":"error","error":{"code":3,"message":"invalid fingerprint"}}"#)
+        }
+    }
+    let heart = heart(Duration::from_millis(10), None).await;
+    Mock::given(path("/v2/lookup"))
+        .respond_with(OffWhileAnswering(heart.settings.clone()))
+        .mount(&heart.acoust_id)
+        .await;
+    let id = heart.rig.registry.register(help(Some(139)));
+    let built = build(&heart, &id, AcquisitionOrigin::Heart, Some(played_help(&heart))).await;
+    assert_eq!(
+        waits(&built),
+        Some((
+            WaitingFor::AcoustIdOff,
+            waiting_line(WaitingFor::AcoustIdOff).to_string()
+        ))
+    );
 }
 
 /// AcoustID on, and its heard answer names another song too faintly to believe (one submission):
@@ -412,13 +448,7 @@ async fn a_faint_other_song_the_clip_cannot_settle_holds_saying_octo_could_not_t
     )
     .await;
     let id = heart.rig.registry.register(help(Some(139)));
-    let built = build(
-        &heart,
-        &id,
-        AcquisitionOrigin::Heart,
-        Some(heard_help(&heart, false)),
-    )
-    .await;
+    let built = build(&heart, &id, AcquisitionOrigin::Heart, Some(played_help(&heart))).await;
     assert_eq!(
         waits(&built),
         Some((WaitingFor::AcoustIdOff, COULD_NOT_TELL.to_string()))
@@ -485,36 +515,61 @@ async fn a_print_that_reached_the_end_gives_the_length() {
     assert!(String::from_utf8_lossy(&sent[0].body).contains("duration=139"));
 }
 
-/// A heart never played whose song names no recording and has no video to stand in can never be
-/// proven: it ends with the plain line instead of waiting. With a video whose stand-in names
-/// nothing it holds "not yet proven" for a play, with its line.
+/// A heart that heard a 465 s video of a song whose catalog track runs 526 s sends AcoustID the
+/// 465 s it heard, and its gate keeps the heard length apart from the catalog's expectation.
 #[tokio::test]
-async fn a_heart_never_played_with_nothing_to_prove_ends_and_with_a_video_holds_until_a_play() {
+async fn a_heard_lookup_sends_the_heard_length_and_the_gate_expects_the_catalogs() {
+    use octo_core::fingerprint::heart_gate::ExpectedSeconds;
+    use octo_core::soulseek::catalog_length::CatalogSource;
     let heart = heart(Duration::from_millis(10), None).await;
+    acoust_id_answers(&heart, ok(r#"{"status":"ok","results":[]}"#)).await;
+    let id = heart.rig.registry.register(help(None));
+    heart
+        .rig
+        .registry
+        .remember_catalog(&id, Some(526), CatalogSource::Deezer);
+    let record = HeardRecord {
+        seconds: Some(465),
+        ..heard_help(&heart, false)
+    };
+    let built = build(&heart, &id, AcquisitionOrigin::Heart, Some(record)).await;
+    let sent = heart.acoust_id.received_requests().await.unwrap_or_default();
+    assert_eq!(sent.len(), 1);
+    assert!(String::from_utf8_lossy(&sent[0].body).contains("duration=465"));
+    let gate = gate_of(built);
+    assert_eq!(gate.heard_seconds, Some(465));
+    assert_eq!(gate.expected_seconds, ExpectedSeconds::Some(526));
+}
+
+/// A heart never played whose song names no recording and that YouTube has no video of never ends:
+/// it holds "not yet proven" with the line that says so, waiting for a video or a play.
+#[tokio::test]
+async fn a_heart_never_played_with_no_video_and_no_recording_holds_until_a_play() {
+    let heart = heart(Duration::from_millis(10), None).await;
+    Mock::given(path("/ytm/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(r#"{"tracks":[]}"#, "application/json"))
+        .mount(&heart._shim)
+        .await;
+    Mock::given(path("/search"))
+        .respond_with(ResponseTemplate::new(404).set_body_raw(r#"{"error":"no_hit"}"#, "application/json"))
+        .mount(&heart._shim)
+        .await;
     let id = heart.rig.registry.register(SoulseekRouting {
         you_tube_id: None,
         ..help(Some(139))
     });
     let built = build(&heart, &id, AcquisitionOrigin::Heart, None).await;
-    let GateBuild::End { gate, line } = built else {
-        panic!("it did not end: {built:?}");
-    };
-    assert_eq!(
-        line,
-        crate::services::common::heart_acquisition_coordinator::HEARD_GONE
-    );
-    assert_eq!(gate.reading, HeardReading::NotHeard);
-
-    let with_video = heart.rig.registry.register(SoulseekRouting {
-        title: Some("Ticket to Ride".into()),
-        ..help(Some(190))
-    });
-    let built = build(&heart, &with_video, AcquisitionOrigin::Heart, None).await;
     assert_eq!(
         waits(&built),
-        Some((WaitingFor::NotYetProven, NEVER_PLAYED.to_string()))
+        Some((
+            WaitingFor::NotYetProven,
+            crate::services::common::heart_acquisition_coordinator::NO_VIDEO_YET.to_string()
+        ))
     );
-    assert_eq!(gate_of(built).reading, HeardReading::NotHeard);
+    let gate = gate_of(built);
+    assert_eq!(gate.reading, HeardReading::NotHeard);
+    assert!(gate.heard.is_none());
+    assert_eq!(lookups(&heart).await, 0, "nothing was heard to look up");
 }
 
 /// A play is built as its own gate and judged by A1 alone when nothing played; an import's gate
@@ -548,7 +603,7 @@ async fn an_unreachable_acoust_id_holds_and_is_asked_again_at_the_limiters_pace(
     let id = heart.rig.registry.register(help(Some(139)));
     let holder = Holder {
         user: "brandon".into(),
-        heard: Some(heard_help(&heart, false)),
+        heard: Some(played_help(&heart)),
         ..Default::default()
     };
     let gates: &dyn HeartGates = heart.service.as_ref();
@@ -653,6 +708,89 @@ fn contexts_that_disagree_give_their_overlap_unless_the_answer_reads_clear_for_o
     );
 }
 
+/// R names its listened catalog track's length: an identity's R carries it, an overlap keeps it
+/// only when every candidate's fits the first's, and two people heard from two albums whose
+/// tracks run 524 s and 530 s each get their own expectation, the download the first gate's.
+#[tokio::test]
+async fn each_gate_expects_its_own_catalog_tracks_length() {
+    use crate::services::common::expected_length::{DownloadAsk, ExpectedOutcome, after_r, expected_for};
+    use octo_core::fingerprint::heart_gate::ExpectedSeconds;
+    use octo_core::fingerprint::heart_release::catalog_track_seconds;
+
+    let song = HeartSong {
+        disc: Some(1),
+        position: Some(2),
+        ..help_song()
+    };
+    let track = |position: u32, seconds: u32| CatalogTrack {
+        id: format!("t{position}"),
+        title: "Help!".into(),
+        disc: Some(1),
+        position: Some(position),
+        isrc: String::new(),
+        seconds,
+        explicit: None,
+    };
+    assert_eq!(
+        catalog_track_seconds(&song, &[track(1, 300), track(2, 524)]),
+        Some(524)
+    );
+    assert_eq!(
+        catalog_track_seconds(&song, &[track(2, 0)]),
+        None,
+        "no length above zero"
+    );
+    assert_eq!(
+        catalog_track_seconds(&help_song(), &[track(2, 524)]),
+        None,
+        "no place"
+    );
+
+    let identity = |seconds: u32| HeardIdentity {
+        recordings: vec![HELP_2009.into()],
+        recordings_uncapped: vec![HELP_2009.into()],
+        catalog_seconds: Some(seconds),
+        ..Default::default()
+    };
+    let (a, b) = (r_of(&song, &identity(524)), r_of(&song, &identity(530)));
+    assert_eq!((a.catalog_seconds, b.catalog_seconds), (Some(524), Some(530)));
+    assert_eq!(
+        overlap(&song, &[a.clone(), b.clone()]).catalog_seconds,
+        Some(524),
+        "they fit"
+    );
+    let far = r_of(&song, &identity(600));
+    assert_eq!(
+        overlap(&song, &[a.clone(), far]).catalog_seconds,
+        None,
+        "they do not fit"
+    );
+
+    // Each person's gate keeps its own R's length; the download takes the first gate's.
+    let routing = help(Some(465));
+    let gate = |user: &str, r: &HeardRecording| HeartGate {
+        user: user.into(),
+        origin: AcquisitionOrigin::Heart,
+        r: Some(r.clone()),
+        heard: None,
+        heard_seconds: None,
+        expected_seconds: after_r(&routing, ExpectedOutcome::None, r.catalog_seconds).stored(),
+        legacy_heard_seconds: None,
+        reading: HeardReading::NotHeard,
+    };
+    let gates = vec![gate("ann", &a), gate("bob", &b)];
+    assert_eq!(gates[0].expected_seconds, ExpectedSeconds::Some(524));
+    assert_eq!(gates[1].expected_seconds, ExpectedSeconds::Some(530));
+    let waits = DownloadAsk {
+        may_wait: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        expected_for(waits, &gates, Some(&routing), None).await,
+        ExpectedOutcome::Value(524)
+    );
+}
+
 fn context(user: &str, album: &str, listed: i64, played: Option<i64>) -> AlbumContext {
     let at = |seconds: i64| chrono::DateTime::from_timestamp(seconds, 0).expect("a time");
     AlbumContext {
@@ -719,10 +857,13 @@ fn a_kept_files_verdict_claims_only_what_the_sound_proved() {
                 itag: None,
             },
             sample_id: None,
+            seconds: None,
+            server_made: false,
         }),
         heard_seconds: None,
+        expected_seconds: ExpectedSeconds::NotComputed,
+        legacy_heard_seconds: None,
         reading: HeardReading::OnlyHeardOrMaster,
-        stand_in: None,
     };
     let shipped = VerificationResult {
         verdict: VerificationVerdict::Confirmed,
@@ -744,12 +885,7 @@ fn a_kept_files_verdict_claims_only_what_the_sound_proved() {
     );
     assert_eq!(as_heard.recording_id, None);
     assert!(!as_heard.tags_authoritative);
-    assert_eq!(
-        as_heard.proof,
-        RecordingProof::AsHeard {
-            video_id: Some(VIDEO.into())
-        }
-    );
+    assert_eq!(as_heard.proof, RecordingProof::as_heard(Some(VIDEO.into())));
     let mut song = octo_core::models::domain::Song::default();
     as_heard.apply_tags_to(&mut song);
     assert_eq!(song.music_brainz_recording_id, None);
@@ -788,8 +924,10 @@ async fn a_busy_answer_backs_the_person_pace_off() {
     assert!(!heart.service.client.backing_off(LookupClass::Bulk));
 }
 
+/// The video a heart's imitation takes is the one a play's start takes: the pin, until a person
+/// chooses another version, which it then is; the old video's stream facts stay that video's.
 #[test]
-fn a_hearts_stand_in_is_the_chosen_version_with_no_facts_of_the_video_it_leaves() {
+fn a_hearts_imitation_takes_the_chosen_version_with_no_facts_of_the_video_it_leaves() {
     let registry = crate::services::soulseek::ExternalIdRegistry::in_memory();
     let id = registry.register(SoulseekRouting {
         kind: RoutingKind::Song,
@@ -811,15 +949,16 @@ fn a_hearts_stand_in_is_the_chosen_version_with_no_facts_of_the_video_it_leaves(
     );
     let at = chrono::Utc::now();
     let routing = || registry.lookup(&id).expect("registered").snapshot();
-    let pinned = stand_in_record(&registry, &id, &routing(), at).expect("a video");
     assert_eq!(
-        pinned.source,
-        HeardSource::Video {
-            id: "old".into(),
-            size: Some(4_000_000),
-            content_type: "audio/webm".into(),
-            itag: Some(251),
-        }
+        crate::services::soulseek::song_video_pick::song_video(&registry, &routing()).as_deref(),
+        Some("old")
+    );
+    assert_eq!(
+        registry
+            .song_stream_facts(&id)
+            .and_then(|facts| facts.itag)
+            .as_deref(),
+        Some("251")
     );
 
     registry
@@ -833,15 +972,308 @@ fn a_hearts_stand_in_is_the_chosen_version_with_no_facts_of_the_video_it_leaves(
             },
         )
         .expect("stored");
-    let chosen = stand_in_record(&registry, &id, &routing(), at).expect("a video");
     assert_eq!(
-        chosen.source,
-        HeardSource::Video {
-            id: "new".into(),
-            size: None,
-            content_type: "audio/mp4".into(),
-            itag: None,
+        crate::services::soulseek::song_video_pick::song_video(&registry, &routing()).as_deref(),
+        Some("new"),
+        "the chosen video"
+    );
+    assert_eq!(
+        routing().you_tube_id.as_deref(),
+        Some("old"),
+        "nothing of the old video is taken for the new one until a start applies it"
+    );
+}
+
+/// R's MusicBrainz names, its recording titles and whether it was checked by names only reach
+/// every R: an identity's are R's, the overlap of two contexts holds both sets, the routing's
+/// names alone hold none, and an R that became the recording that played keeps the catalog's and
+/// adds that recording's credited names and title.
+#[test]
+fn asked_names_reach_every_r_site() {
+    let song = HeartSong {
+        artist: "Yuki Chiba".into(),
+        title: "Odoritakunaru".into(),
+        isrc: "JPXX02400001".into(),
+        ..HeartSong::default()
+    };
+    let identity = HeardIdentity {
+        recordings: vec!["rec-odori".into()],
+        recordings_uncapped: vec!["rec-odori".into()],
+        artist_ids: vec!["chiba".into()],
+        artist_names: vec!["千葉雄喜".into(), "Yuki Chiba".into()],
+        mb_titles: vec!["踊りたくなる".into()],
+        names_only: true,
+        ..HeardIdentity::default()
+    };
+    let r = r_of(&song, &identity);
+    assert_eq!(r.artist_names, ["千葉雄喜", "Yuki Chiba"]);
+    assert_eq!(r.mb_titles, ["踊りたくなる"]);
+    assert!(r.names_only);
+
+    let named = named_r(&song);
+    assert!(named.artist_names.is_empty() && named.mb_titles.is_empty() && !named.names_only);
+
+    let other = HeardRecording {
+        artist_names: vec!["Yuki Chiba".into(), "チバユウキ".into()],
+        mb_titles: vec!["Odoritakunaru".into()],
+        names_only: false,
+        ..r.clone()
+    };
+    let both = overlap(&song, &[r.clone(), other]);
+    assert_eq!(both.artist_names, ["千葉雄喜", "Yuki Chiba", "チバユウキ"]);
+    assert_eq!(both.mb_titles, ["踊りたくなる", "Odoritakunaru"]);
+    assert!(both.names_only);
+
+    let dominant = WeighedRecording {
+        id: "rec-live".into(),
+        title: "踊りたくなる (Live)".into(),
+        artists: vec![octo_core::fingerprint::acoust_id_client::AnswerArtist {
+            id: Some("chiba".into()),
+            name: "千葉雄喜 feat. KOHH".into(),
+        }],
+        ..WeighedRecording::default()
+    };
+    let (again, _) = became(&AcoustIdAnswer::default(), &dominant, &[], &r, 0.85);
+    assert_eq!(
+        again.artist_names,
+        ["千葉雄喜", "Yuki Chiba", "千葉雄喜 feat. KOHH"]
+    );
+    assert_eq!(again.mb_titles, ["踊りたくなる", "踊りたくなる (Live)"]);
+    assert!(!again.names_only);
+}
+
+/// An import's gate asks MusicBrainz on the background lane, which asks a busy question once,
+/// where a heart's gate asks on the heart lane, which asks it again three times; both hold for
+/// MusicBrainz.
+#[tokio::test]
+async fn an_import_gate_asks_on_the_background_lane() {
+    for (origin, sent) in [(AcquisitionOrigin::Import, 1), (AcquisitionOrigin::Heart, 4)] {
+        let music_brainz_server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&music_brainz_server)
+            .await;
+        let base = Url::parse(&format!("{}/ws/2/", music_brainz_server.uri())).expect("parses");
+        let quick = Duration::from_millis(5);
+        let music_brainz = Arc::new(MusicBrainzClient::with_base_url(base).with_pace(
+            quick,
+            Duration::from_millis(200),
+            quick,
+        ));
+        let heart = heart(Duration::from_millis(10), Some(music_brainz)).await;
+        let id = heart.rig.registry.register(SoulseekRouting {
+            isrc: Some("GBAYE0601465".into()),
+            ..help(Some(139))
+        });
+        let built = build(&heart, &id, origin, None).await;
+        assert!(
+            matches!(
+                built,
+                GateBuild::Hold {
+                    waiting_for: WaitingFor::MusicBrainz,
+                    ..
+                }
+            ),
+            "{origin:?}: {built:?}"
+        );
+        let asked = music_brainz_server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .len();
+        assert_eq!(asked, sent, "{origin:?}");
+    }
+}
+
+/// The whole print a heard lookup takes is kept for the record's own sample, in place of a whole
+/// print of another sample the prints carried. Fails without `whole_of` in the lookup
+/// (`get_or_insert` keeps the other sample's print).
+#[tokio::test]
+async fn a_heard_lookup_replaces_another_samples_whole_print() {
+    let heart = heart(Duration::from_millis(10), None).await;
+    acoust_id_answers(&heart, ok(r#"{"status":"ok","results":[]}"#)).await;
+    Mock::given(path("/stream"))
+        .and(query_param("fresh", "1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("X-Octo-Fresh", "1")
+                .set_body_raw(song_bytes(300.0, 7), "audio/mp4"),
+        )
+        .mount(&heart._shim)
+        .await;
+    let id = heart.rig.registry.register(help(None));
+    let record = heard_help(&heart, false);
+    let mut prints = ClipPrints {
+        whole_heard: Some(vec![7; 10]),
+        whole_of: Some("another sample".into()),
+        ..Default::default()
+    };
+
+    heart
+        .service
+        .build_heart_gate(
+            "soulseek",
+            &id,
+            "brandon",
+            AcquisitionOrigin::Heart,
+            Some(record.clone()),
+            &mut prints,
+        )
+        .await;
+
+    assert!(
+        prints
+            .whole_heard
+            .as_ref()
+            .is_some_and(|items| *items != vec![7; 10]),
+        "the record's own whole print replaced another sample's"
+    );
+    assert_eq!(prints.whole_of, record.sample_id.clone());
+}
+
+/// Prints a hold keeps are read back only while the sample stored beside the whole print is the
+/// sample of the record its holder carries: a labeled print of the holder's record is read; a
+/// print with no record, and a print stored with no sample (a hold kept before the sample was
+/// stored), are never read, so they are taken again. Fails without the stored sample check (the
+/// unlabeled print is slid over the record's audio).
+#[tokio::test]
+async fn prints_from_a_hold_take_the_holders_record_sample() {
+    let heart = heart(Duration::from_millis(10), None).await;
+    let record = heard_help(&heart, true);
+    let cases = [
+        ("help", Some(record.clone()), record.sample_id.clone()),
+        ("yesterday", None, None),
+        ("walrus", Some(record.clone()), None),
+    ];
+    for (song, heard, whole_heard_of) in cases {
+        heart.holds.hold(HeldAcquisition {
+            kind: HeldKind::Track,
+            provider: "soulseek".into(),
+            external_id: song.into(),
+            held_since_utc: Utc::now(),
+            waiting_for: Some(WaitingFor::AcoustIdOff),
+            holders: vec![Holder {
+                user: "anna".into(),
+                heard,
+                whole_heard_print: Some(vec![1, 2, 3]),
+                whole_heard_of,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    }
+    let anna = Holder {
+        user: "anna".into(),
+        ..Default::default()
+    };
+
+    let prints = heart.service.prints_for("soulseek", "help", &anna);
+    assert_eq!(prints.whole_heard, Some(vec![1, 2, 3]));
+    assert_eq!(
+        prints.whole_of, record.sample_id,
+        "the sample of the holder's record"
+    );
+
+    let prints = heart.service.prints_for("soulseek", "yesterday", &anna);
+    assert_eq!(prints.whole_heard, None, "no record, no whole print read");
+    assert_eq!(prints.whole_of, None);
+
+    let prints = heart.service.prints_for("soulseek", "walrus", &anna);
+    assert_eq!(
+        prints.whole_heard, None,
+        "a print stored with no sample is never read"
+    );
+    assert_eq!(prints.whole_of, None);
+}
+
+/// A hold filed for the shim keeps the video its holder's wait asks about and joins the rounds
+/// with it, whichever way the person heard it: a video, a copy fetched ahead (its video), or never
+/// (the video Octo's imitation waits on); a holder with no video at all waits with none.
+#[tokio::test]
+async fn a_hold_filed_for_the_shim_names_its_video_whichever_way_it_was_heard() {
+    use crate::services::prefetch::store::{AheadSidecar, file_name, prepare_folder, write_sidecar};
+    use octo_core::fingerprint::heart_gate::{HeardRecord, HeardSource};
+
+    let heart = heart(Duration::from_millis(10), None).await;
+    let gates: &dyn HeartGates = heart.service.as_ref();
+    let heard_of = |source: HeardSource| HeardRecord {
+        heard_at: Utc::now(),
+        source,
+        sample_id: None,
+        seconds: None,
+        server_made: false,
+    };
+    let folder = heart._dir.path().join("prefetch");
+    prepare_folder(&folder).expect("made");
+    let file = folder.join(file_name("soulseek", "copy-song", "m4a"));
+    std::fs::write(&file, b"x").expect("written");
+    let ready_at = Utc::now();
+    write_sidecar(
+        &file,
+        &AheadSidecar {
+            provider: "soulseek".into(),
+            external_id: "copy-song".into(),
+            ready_at: Some(ready_at),
+            video_id: Some("COPYVIDEO01".into()),
+            ..Default::default()
         },
-        "the chosen video, with none of the old video's size or format"
+    )
+    .expect("written");
+    let anna = |heard: Option<HeardRecord>, imitation_video: Option<&str>| Holder {
+        user: "anna".into(),
+        heard,
+        imitation_video: imitation_video.map(str::to_string),
+        ..Default::default()
+    };
+    let cases: Vec<(&str, Holder, Option<&str>)> = vec![
+        (
+            "copy-song",
+            anna(
+                Some(heard_of(HeardSource::Copy {
+                    key: "soulseek:copy-song".into(),
+                    ready_at: Some(ready_at),
+                    source_file: None,
+                })),
+                None,
+            ),
+            Some("COPYVIDEO01"),
+        ),
+        (
+            "video-song",
+            anna(
+                Some(heard_of(HeardSource::Video {
+                    id: "HEARDVIDEO1".into(),
+                    size: Some(10),
+                    content_type: "audio/mp4".into(),
+                    itag: None,
+                })),
+                None,
+            ),
+            Some("HEARDVIDEO1"),
+        ),
+        ("made-song", anna(None, Some("MADEVIDEO01")), Some("MADEVIDEO01")),
+        ("blank-song", anna(None, None), None),
+    ];
+
+    for (song, holder, video) in cases {
+        let record = heart.holds.hold(HeldAcquisition {
+            kind: HeldKind::Track,
+            provider: "soulseek".into(),
+            external_id: song.into(),
+            requested_by: Some("anna".into()),
+            held_since_utc: Utc::now(),
+            origin: Some(AcquisitionOrigin::Heart),
+            waiting_for: Some(WaitingFor::Shim),
+            holders: vec![holder],
+            ..Default::default()
+        });
+        gates.on_filed(&record, "anna");
+        let kept = heart.holds.get(&record.key()).expect("held");
+        assert_eq!(kept.holders[0].shim_video.as_deref(), video, "{song}");
+    }
+    assert_eq!(
+        heart.rig.samples.shim_waits(),
+        4,
+        "every hold waits for a round, one of them with no video"
     );
 }

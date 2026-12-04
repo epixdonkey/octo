@@ -79,6 +79,10 @@ const REMOVE_CHUNK: usize = 100;
 const ADD_CHUNK: usize = 500;
 /// How many songs are asked about at once.
 const AT_ONCE: usize = 8;
+/// How long a playlist's files stay in `gone/` after Navidrome stopped listing it.
+const KEEP_ASIDE_FOR: TimeDelta = TimeDelta::days(180);
+/// The age sweep of `gone/` runs at most once in this long.
+const GONE_SWEEP_EVERY: TimeDelta = TimeDelta::days(1);
 
 /// Why a held-playlist operation was refused. Subsonic routes answer [`HeldError::code`] and
 /// [`HeldError::message`] (with `octoConflict: true` when [`HeldError::conflict`]); native routes
@@ -688,6 +692,10 @@ pub struct HeldPlaylists {
     live_creates: Mutex<HashSet<u64>>,
     /// Owners with a gone check in flight.
     gone_running: Mutex<HashSet<String>>,
+    /// When the age sweep of `gone/` last ran, by the service clock.
+    last_gone_sweep: Mutex<Option<DateTime<Utc>>>,
+    /// Whether an unreadable `gone/kept-since.json` was warned about.
+    kept_since_warned: std::sync::atomic::AtomicBool,
     flush_wanted: Notify,
     binder: Binder,
     #[cfg(test)]
@@ -1136,6 +1144,8 @@ impl HeldPlaylists {
             locks: Mutex::new(HashMap::new()),
             live_creates: Mutex::new(HashSet::new()),
             gone_running: Mutex::new(HashSet::new()),
+            last_gone_sweep: Mutex::new(None),
+            kept_since_warned: std::sync::atomic::AtomicBool::new(false),
             flush_wanted: Notify::new(),
             binder: Binder::default(),
             #[cfg(test)]
@@ -1907,6 +1917,7 @@ impl HeldPlaylists {
         let record = match (&before.replaced, kept.replaced) {
             (None, Some(mut record)) => {
                 record.gone_seen = false;
+                record.gone_seen_utc = None;
                 RecordChange::Set(record)
             }
             _ => RecordChange::Keep,
@@ -1922,11 +1933,13 @@ impl HeldPlaylists {
                     pending: None,
                     changed: aside.changed,
                     gone_seen: false,
+                    gone_seen_utc: None,
                     revision: 0,
                 });
                 let mut after = base.clone();
                 after.entries = merge::move_back_entries(&base.entries, &aside.entries);
                 after.gone_seen = false;
+                after.gone_seen_utc = None;
                 self.restamp(Some(&base), &mut after, None);
                 Some(after)
             }
@@ -1957,6 +1970,7 @@ impl HeldPlaylists {
             pending: None,
             changed: changed.unwrap_or(now),
             gone_seen: false,
+            gone_seen_utc: None,
             revision: 0,
         }
     }
@@ -2215,6 +2229,7 @@ impl HeldPlaylists {
                 revision: 0,
                 for_revision: 0,
                 gone_seen: false,
+                gone_seen_utc: None,
             })
         } else if before.replaced.is_some() {
             RecordChange::Clear
@@ -2347,6 +2362,7 @@ impl HeldPlaylists {
             pending: None,
             changed: self.clock.now(),
             gone_seen: false,
+            gone_seen_utc: None,
             revision: 0,
         };
         if ids_of(&raw) != library {
@@ -2695,7 +2711,8 @@ impl HeldPlaylists {
     }
 
     /// The start sweep: a locked sync of every held playlist (seed copies refreshed with `peek`,
-    /// the bind check), then the family seed copies refreshed. Resolves when done.
+    /// the bind check), then the family seed copies refreshed, then the age sweep of `gone/`.
+    /// Resolves when done.
     pub async fn start_sweep(self: &Arc<Self>) {
         for id in self.held_ids() {
             let swept = self
@@ -2711,6 +2728,7 @@ impl HeldPlaylists {
             family.refresh_seeds();
             family.publish_kept();
         }
+        self.forget_old_gone().await;
     }
 
     /// The worker: the start sweep and the attach pass, then the store's flush pass each time a
@@ -2734,8 +2752,9 @@ impl HeldPlaylists {
     // ---- gone playlists --------------------------------------------------------------------------
 
     /// Starts a gone check for `owner` after their `getPlaylists` (`listed`: the ids the answer
-    /// listed; `placed`: the playlist ids the owner has placed in folders). One check runs per
-    /// owner; `None` when one is already in flight.
+    /// listed; `placed`: the playlist ids the owner has placed in folders), then the age sweep of
+    /// `gone/` (at most once a day). One check runs per owner; `None` when one is already in
+    /// flight.
     pub fn check_gone(
         self: &Arc<Self>,
         owner: &str,
@@ -2755,7 +2774,9 @@ impl HeldPlaylists {
                 }
             }
             let _running = Running(Arc::clone(&this), owner.clone());
-            this.gone_pass(&owner, listed, placed).await
+            let report = this.gone_pass(&owner, listed, placed).await;
+            this.forget_old_gone().await;
+            report
         }))
     }
 
@@ -2849,14 +2870,17 @@ impl HeldPlaylists {
             |playlist| playlist.gone_seen,
         );
         if !seen {
+            let now = self.clock.now();
             let after = before.held.clone().map(|mut playlist| {
                 playlist.gone_seen = true;
+                playlist.gone_seen_utc = Some(now);
                 playlist
             });
             let record = match (&before.held, &before.replaced) {
                 (None, Some(record)) => {
                     let mut record = record.clone();
                     record.gone_seen = true;
+                    record.gone_seen_utc = Some(now);
                     RecordChange::Set(record)
                 }
                 _ => RecordChange::Keep,
@@ -2864,7 +2888,7 @@ impl HeldPlaylists {
             let _ = self.commit(guard, &before, after, record, &[]);
             return;
         }
-        let moved = match self.store.move_to_gone(id) {
+        let moved = match self.store.move_to_gone(id, self.clock.now()) {
             Ok(moved) => moved,
             Err(error) => {
                 warn!("PLAYLISTS {id} could not be kept aside: {error}");
@@ -2887,6 +2911,7 @@ impl HeldPlaylists {
         {
             let mut after = playlist;
             after.gone_seen = false;
+            after.gone_seen_utc = None;
             let _ = self.commit(guard, &before, Some(after), RecordChange::Keep, &[]);
         } else if before.held.is_none()
             && let Some(record) = before.replaced.clone()
@@ -2894,7 +2919,84 @@ impl HeldPlaylists {
         {
             let mut record = record;
             record.gone_seen = false;
+            record.gone_seen_utc = None;
             let _ = self.commit(guard, &before, None, RecordChange::Set(record), &[]);
+        }
+    }
+
+    /// The age sweep of `gone/`, at most once a day by the service clock. Every kept-aside
+    /// playlist gets a first missing time (now, for files an older build kept aside), and one
+    /// missing for more than 180 days is asked about once more under its lock: still gone, its
+    /// files are deleted; answering again, it is moved back; no answer, it waits for the next
+    /// day. An unreadable `gone/kept-since.json` deletes nothing and is left as it is.
+    pub async fn forget_old_gone(self: &Arc<Self>) {
+        let now = self.clock.now();
+        {
+            let mut last = self.last_gone_sweep.lock();
+            if last.is_some_and(|ran| now - ran < GONE_SWEEP_EVERY) {
+                return;
+            }
+            *last = Some(now);
+        }
+        let since = match self.store.stamp_kept_since(now) {
+            Ok(since) => since,
+            Err(error) => {
+                if !self
+                    .kept_since_warned
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    warn!("PLAYLISTS kept-aside files are not aged, so none is deleted: {error}");
+                }
+                return;
+            }
+        };
+        for (id, missing_since) in since {
+            if now - missing_since <= KEEP_ASIDE_FOR {
+                continue;
+            }
+            let checked = self
+                .spawn_locked(&id, move |this, guard| async move {
+                    this.forget_if_still_gone(&guard, now).await;
+                    Ok(())
+                })
+                .await;
+            if let Err(error) = checked {
+                info!("PLAYLISTS {id}'s kept-aside files were not checked for their age ({error:?})");
+            }
+        }
+    }
+
+    /// One kept-aside playlist past its 180 days, under its lock: its time is read again (a
+    /// move-back since leaves none), then Navidrome is asked once more.
+    async fn forget_if_still_gone(&self, guard: &PlaylistGuard, now: DateTime<Utc>) {
+        let id = guard.id().to_string();
+        let aged = self.store.kept_since().is_ok_and(|since| {
+            since
+                .get(&id)
+                .is_some_and(|missing| now - *missing > KEEP_ASIDE_FOR)
+        });
+        if !aged {
+            return;
+        }
+        match self.nav().playlist_info(&id).await {
+            Ok(None) => {
+                if let Err(error) = self.store.forget_gone(&id) {
+                    warn!("PLAYLISTS {id}'s kept-aside files could not be deleted: {error}");
+                    return;
+                }
+                self.aside.lock().remove(&id);
+                info!(
+                    "PLAYLISTS {id} has been gone from Navidrome for 180 days, so its kept-aside files were deleted."
+                );
+            }
+            Ok(Some(_)) => {
+                if let RawRead::Rows(raw) = self.read_raw(&id).await
+                    && let Err(error) = self.move_back(guard, &raw).await
+                {
+                    info!("PLAYLISTS {id} could not be moved back yet ({error:?})");
+                }
+            }
+            Err(_) => {}
         }
     }
 }
@@ -2937,6 +3039,21 @@ impl HeldPlaylists {
 
     pub(crate) fn is_aside(&self, id: &str) -> bool {
         self.aside.lock().contains(id)
+    }
+
+    /// The playlists with files in `gone/`, read from the folder.
+    pub(crate) fn gone_on_disk(&self) -> Vec<String> {
+        self.store.gone_ids()
+    }
+
+    /// `gone/kept-since.json` as it is on disk.
+    pub(crate) fn kept_since(&self) -> Result<std::collections::BTreeMap<String, DateTime<Utc>>, String> {
+        self.store.kept_since()
+    }
+
+    /// How many times `gone/kept-since.json` was read.
+    pub(crate) fn kept_since_reads(&self) -> usize {
+        self.store.kept_since_reads()
     }
 }
 

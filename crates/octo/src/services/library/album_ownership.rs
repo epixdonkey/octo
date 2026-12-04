@@ -2,7 +2,7 @@
 //! it is judged against.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::FutureExt;
@@ -10,6 +10,7 @@ use futures::future::{BoxFuture, Shared};
 use indexmap::IndexMap;
 use octo_core::common::dotnet::is_null_or_white_space;
 use octo_core::common::song_identity::{ArtistAgreement, SongIdentity, SongMatchOptions, SongRef};
+use octo_core::metadata::apple_as_deezer::apple_id;
 use octo_core::models::domain::Album;
 use regex::Regex;
 use tracing::debug;
@@ -47,6 +48,61 @@ pub struct LibraryAlbumIndex {
     artists: HashSet<String>,
     song_count: usize,
     rows: Vec<Arc<LibrarySongRow>>,
+    /// Whether no Navidrome scan ran or changed the library while it was read.
+    pub still: bool,
+    /// The rows by id and by file name, built the first time one is asked for.
+    lookup: OnceLock<RowLookup>,
+}
+
+// One lookup entry is a hash and a row position, 16 bytes.
+const _: () = assert!(std::mem::size_of::<(u64, u32)>() == 16);
+
+/// The positions of rows, sorted by a hash of a key: the id, or the file name. A hit is only a
+/// candidate until the row's own key is compared.
+#[derive(Debug, Default)]
+struct RowLookup {
+    by_id: Box<[(u64, u32)]>,
+    by_name: Box<[(u64, u32)]>,
+}
+
+impl RowLookup {
+    fn of(rows: &[Arc<LibrarySongRow>]) -> RowLookup {
+        let sorted = |key: &dyn Fn(&LibrarySongRow) -> &str| {
+            let mut entries: Vec<(u64, u32)> = rows
+                .iter()
+                .enumerate()
+                .map(|(at, row)| (key_hash(key(row)), at as u32))
+                .collect();
+            entries.sort_unstable();
+            entries.into_boxed_slice()
+        };
+        RowLookup {
+            by_id: sorted(&|row| row.id.as_str()),
+            by_name: sorted(&|row| file_name(&row.path)),
+        }
+    }
+
+    /// The positions of the rows whose key hashes as `key` does.
+    fn candidates<'a>(entries: &'a [(u64, u32)], key: &str) -> impl Iterator<Item = usize> + 'a {
+        let hash = key_hash(key);
+        let start = entries.partition_point(|(known, _)| *known < hash);
+        entries[start..]
+            .iter()
+            .take_while(move |(known, _)| *known == hash)
+            .map(|(_, at)| *at as usize)
+    }
+}
+
+fn key_hash(key: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The last part of a path, after its last `/` or `\`.
+pub fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
 /// A length within the ownership tolerance, and the lookup reading: a credit written another way
@@ -113,6 +169,12 @@ impl LibraryAlbumIndex {
         index
     }
 
+    /// The index marked as built from a read no scan touched.
+    pub fn with_still(mut self, still: bool) -> Self {
+        self.still = still;
+        self
+    }
+
     /// How many songs the library has.
     pub fn song_count(&self) -> usize {
         self.song_count
@@ -121,6 +183,25 @@ impl LibraryAlbumIndex {
     /// Every row as it was read, for the checks that look at the whole library (Library health).
     pub fn rows(&self) -> &[Arc<LibrarySongRow>] {
         &self.rows
+    }
+
+    /// The row of a song, by its Navidrome id.
+    pub fn row_by_id(&self, id: &str) -> Option<&Arc<LibrarySongRow>> {
+        let lookup = self.lookup.get_or_init(|| RowLookup::of(&self.rows));
+        RowLookup::candidates(&lookup.by_id, id)
+            .map(|at| &self.rows[at])
+            .find(|row| row.id == id)
+    }
+
+    /// The rows whose file has this name (the last part of the path, after `/` or `\`).
+    pub fn rows_named<'a, 'n>(
+        &'a self,
+        name: &'n str,
+    ) -> impl Iterator<Item = &'a Arc<LibrarySongRow>> + use<'a, 'n> {
+        let lookup = self.lookup.get_or_init(|| RowLookup::of(&self.rows));
+        RowLookup::candidates(&lookup.by_name, name)
+            .map(|at| &self.rows[at])
+            .filter(move |row| file_name(&row.path) == name)
     }
 
     /// Every album in the library.
@@ -372,6 +453,20 @@ impl Standing {
     }
 }
 
+/// The catalog album an outside album was registered for, when its tracklist may be asked. An
+/// Apple album (listed while Deezer was quiet) is left alone while Deezer is the one answering
+/// searches: its tracklist would ask Apple again for an album that goes out uncounted.
+fn catalog_album_id(
+    ids: &ExternalIdRegistry,
+    deezer: &DeezerMetadataService,
+    album: &Album,
+) -> Option<String> {
+    ids.lookup(&album.id)
+        .and_then(|routing| routing.lock().external_album_id.clone())
+        .filter(|id| !id.is_empty())
+        .filter(|id| apple_id(id).is_none() || deezer.searches_stand_in())
+}
+
 /// A tracklist read on its own task, which runs on when the request stops waiting.
 type Running = Shared<BoxFuture<'static, Option<Vec<CatalogTrack>>>>;
 
@@ -439,11 +534,8 @@ impl AlbumOwnership {
     ) -> Self {
         let deezer_id = {
             let ids = Arc::clone(&ids);
-            move |album: &Album| {
-                ids.lookup(&album.id)
-                    .and_then(|routing| routing.lock().external_album_id.clone())
-                    .filter(|id| !id.is_empty())
-            }
+            let deezer = Arc::clone(&deezer);
+            move |album: &Album| catalog_album_id(&ids, &deezer, album)
         };
         let tracklist_id = deezer_id.clone();
         let tracklist_deezer = Arc::clone(&deezer);

@@ -13,9 +13,9 @@
 //! A listener's lists are those of their own chart country, then the same lists for each country
 //! they pinned (`Popular right now · Japan`). They are made one after another (six lists searched
 //! at once would ask Navidrome two dozen searches at a time), only those that are due, a song on
-//! two lists is searched once, a list is listed as soon as its chart is known while search
-//! discovery is on (the warm worker fetches the charts at start, so an app's first look after a
-//! restart has them), and a list's change time moves only when its songs do.
+//! two lists is searched once, a list is listed once it is made (the first look waits for the
+//! first lists a moment, and the warm worker fetches the charts at start, so they are made fast),
+//! and a list's change time moves only when its songs do.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -35,7 +35,7 @@ use octo_core::library::generated_playlist_service::{period_index, playlist_id, 
 use octo_core::models::domain::Song;
 use octo_core::models::radio::{LastFmRadioStation, LastFmRadioTrack};
 use octo_core::settings::{ExplicitFilter, SettingsStore};
-use octo_core::soulseek::LengthSource;
+use octo_core::soulseek::catalog_length::CatalogSource;
 use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
 use octo_subsonic::SubsonicResponseBuilder;
 use octo_subsonic::subsonic_request_parser::Parameters;
@@ -275,25 +275,17 @@ impl ChartPlaylistService {
         if !any_made && let Some(building) = building {
             let _ = tokio::time::timeout(FIRST_LIST_WAIT, building).await;
         }
-        let discovery = self.inner.settings.current().subsonic.enable_search_discovery;
+        // A list is listed once it is made, so its count and its length come from the same rows.
         let mut lists = Vec::new();
-        for (list, name) in self.charts_for(username).await {
-            let made = self.current(username, &list);
-            let chart = split_list(&list).0;
-            let pool = match &made {
-                Some(made) if !made.entries.is_empty() => made.entries.len(),
-                _ if discovery => {
-                    let country = self.country_for(username, &list).await;
-                    match self.inner.top_songs.peek_chart_in(country, chart).await {
-                        Some(source) => source.songs.len().min(chart_settings::max_songs(chart)),
-                        None => 0,
-                    }
-                }
-                _ => 0,
+        for (list, _) in self.charts_for(username).await {
+            let Some(made) = self
+                .current(username, &list)
+                .filter(|made| !made.entries.is_empty())
+            else {
+                continue;
             };
-            if pool > 0 {
-                lists.push(self.playlist(username, &list, made.map_or(name, |m| m.name), pool));
-            }
+            let pool = made.entries.len();
+            lists.push(self.playlist(username, &list, made.name, pool));
         }
         lists
     }
@@ -390,6 +382,11 @@ impl ChartPlaylistService {
             .unwrap_or_default()
     }
 
+    /// The list's rows as last made, for its count and length in a listing. Never makes one.
+    pub fn made_entries(&self, username: &str, chart: &str) -> Option<Vec<Value>> {
+        self.current(username, chart).map(|made| made.entries)
+    }
+
     /// Outside songs play by their id, which Octo remembers in memory for a while. A list holds
     /// still for hours, so before it is handed out each of its outside songs is made known again
     /// if it was forgotten: the same song gives the same id.
@@ -431,7 +428,8 @@ impl ChartPlaylistService {
                 duration: song.duration,
                 ..Default::default()
             });
-            registry.remember_length(&id, song.duration, LengthSource::Deezer);
+            // A chart row is the catalog's track: its length is the catalog's.
+            registry.remember_catalog(&id, song.duration, CatalogSource::Deezer);
         }
     }
 
@@ -461,6 +459,11 @@ impl ChartPlaylistService {
                             title: song.title.clone(),
                             album: Some(song.album.clone()),
                             duration: song.duration,
+                            catalog_seconds: song.duration.filter(|seconds| *seconds > 0),
+                            catalog_from: song
+                                .duration
+                                .filter(|seconds| *seconds > 0)
+                                .map(|_| CatalogSource::Deezer),
                             source: TRACK_SOURCE.to_string(),
                             resolved_id: Some(song.id.clone()),
                             external_provider: song.external_provider.clone(),
@@ -750,7 +753,7 @@ impl ChartPlaylistService {
                 explicit_filter,
                 skip_covers_and_instrumentals,
                 count,
-                |song| Value::Object(self.inner.responses.convert_song_to_json(song)),
+                |song| Value::Object(self.inner.responses.convert_song_to_json_stored(song)),
             );
             let hash = entries_hash(&entries);
             let now = self.inner.clock.now();

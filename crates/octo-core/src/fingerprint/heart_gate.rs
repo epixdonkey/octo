@@ -12,9 +12,10 @@ use crate::common::{SongIdentity, SongMatchOptions, SongTitle};
 use crate::fingerprint::acoust_id_client::{AcoustIdAnswer, AcoustIdOutcome, AnswerRecording};
 use crate::fingerprint::clip_check;
 use crate::fingerprint::heart_release::MOST_HEARD_RECORDINGS;
+use crate::fingerprint::name_check::SongSays;
 use crate::fingerprint::verification::{
     AnswerReading, MIN_SHARE, MIN_SOURCES_TO_CONFIRM, Reading, SongName, WeighedRecording,
-    believed_other_song, is_same_song, length_fits, one_recording, r_song, read_answer, same_song,
+    believed_other_song, r_song, read_answer, recording_says, same_song, song_says,
 };
 use crate::models::domain::explicit_status;
 
@@ -182,8 +183,8 @@ impl HeardSource {
     }
 }
 
-/// One person's heard source of a song: when it was first served to them, what it was, and the
-/// heard-sample store's id for its prints once they were taken.
+/// One person's heard source of a song: when it was first served to them, what it was, the
+/// heard-sample store's id for its prints once they were taken, and its own length once known.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct HeardRecord {
@@ -192,6 +193,13 @@ pub struct HeardRecord {
     pub source: HeardSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_id: Option<String>,
+    /// The heard audio's own length in whole seconds, as the play's answer or its copy named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<i32>,
+    /// Octo made this record itself, streaming the song as a play would, so nobody heard it. Never
+    /// written here: a holder and a gate write such a record under a key of its own.
+    #[serde(skip)]
+    pub server_made: bool,
 }
 
 /// A heard record with the person it belongs to, as a routing keeps one per person.
@@ -268,6 +276,25 @@ pub struct HeardRecording {
     /// the catalog does not say.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explicit: Option<i32>,
+    /// The MusicBrainz names and aliases of R's decisive artists, search hints left out. Written
+    /// only when known.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub artist_names: Vec<String>,
+    /// The titles of R's recordings, as MusicBrainz writes them. Written only when known.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mb_titles: Vec<String>,
+    /// R was built from the song's names alone because MusicBrainz did not answer. Written only
+    /// when true.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub names_only: bool,
+    /// MusicBrainz answered R's ISRC with no recording filed under it: a code it does not know,
+    /// or one it lists none for. Written only when true.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub isrc_unlisted: bool,
+    /// The catalog's length in whole seconds of the track the person listened from: what a
+    /// download of the heart expects when the song's own catalog length is not known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_seconds: Option<u32>,
 }
 
 impl HeardRecording {
@@ -275,18 +302,6 @@ impl HeardRecording {
     pub fn holds(&self, id: &str) -> bool {
         self.ids.iter().any(|known| known.eq_ignore_ascii_case(id))
     }
-}
-
-/// A heart's stand-in when it was never played: the pinned video, fetched only to help find R and
-/// never counted as heard.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct StandIn {
-    pub video_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sample_id: Option<String>,
-    /// Its print is what a download's print is compared with.
-    pub is_reference: bool,
 }
 
 /// What the catalog's clip check read of the heard audio, with AcoustID off or unable to read it.
@@ -363,25 +378,199 @@ pub enum HeardReading {
 }
 
 /// One heart's or play's gate: whose it is, why it runs, R, what the person heard and what that
-/// audio said. Every file a heart or a play downloads is judged against its own gate.
+/// audio said. Every file a heart or a play downloads is judged against its own gate. Written
+/// through `HeartGateWire`, so a record Octo made itself never reaches a file as a listen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[serde(from = "HeartGateWire", into = "HeartGateWire")]
 pub struct HeartGate {
     pub user: String,
     pub origin: AcquisitionOrigin,
     /// R. None when neither the catalog nor an answer gave an identity.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub r: Option<HeardRecording>,
-    /// What this person heard of the song.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// What this person heard of the song, or Octo's own imitation of a play (`server_made`),
+    /// which nobody heard.
     pub heard: Option<HeardRecord>,
-    /// The song's played length in whole seconds, which a lookup of the heard audio sends.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The heard audio's own length in whole seconds: what played, which a lookup of the heard
+    /// audio sends and a file proven by the heard print is held to. Never the catalog's.
     pub heard_seconds: Option<i32>,
+    /// What this gate's files are checked against: the catalog's length for the track asked for,
+    /// or a replacement's own stated length.
+    pub expected_seconds: ExpectedSeconds,
+    /// The `HeardSeconds` a gate saved by an older build carried, written back unchanged until the
+    /// expectation is worked out.
+    pub legacy_heard_seconds: Option<i32>,
     pub reading: HeardReading,
-    /// A never-played heart's stand-in, when one was fetched.
+}
+
+/// A gate as a file carries it. A listen goes under `Heard` with its reading under `Reading`; a
+/// record Octo made itself goes under `Imitation`, its reading under `ImitationReading`, beside a
+/// `Reading` of `NotHeard`, so an older build reads a gate that heard nothing.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct HeartGateWire {
+    user: String,
+    origin: AcquisitionOrigin,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stand_in: Option<StandIn>,
+    r: Option<HeardRecording>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    heard: Option<HeardRecord>,
+    /// The expectation once more, for older builds, which read it as the song's length; read here
+    /// only by [`ExpectedSeconds::loaded`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    heard_seconds: Option<i32>,
+    /// The heard audio's own length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    heard_audio_seconds: Option<i32>,
+    /// The expectation: absent while not worked out, 0 for none, else the length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_seconds: Option<u32>,
+    reading: HeardReading,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    imitation: Option<HeardRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    imitation_reading: Option<HeardReading>,
+}
+
+impl From<HeartGateWire> for HeartGate {
+    /// A listen under `Heard` wins over a record under `Imitation`; a record under `Imitation` is
+    /// Octo's own, read with the reading written beside it.
+    fn from(wire: HeartGateWire) -> Self {
+        let (heard, reading) = match (wire.heard, wire.imitation) {
+            (Some(heard), _) => (Some(heard), wire.reading),
+            (None, Some(mut made)) => {
+                made.server_made = true;
+                (Some(made), wire.imitation_reading.unwrap_or(wire.reading))
+            }
+            (None, None) => (None, wire.reading),
+        };
+        let (expected_seconds, legacy_heard_seconds) = ExpectedSeconds::loaded(
+            wire.origin,
+            heard.as_ref().filter(|heard| !heard.server_made),
+            wire.expected_seconds,
+            wire.heard_seconds,
+        );
+        HeartGate {
+            user: wire.user,
+            origin: wire.origin,
+            r: wire.r,
+            heard,
+            heard_seconds: wire.heard_audio_seconds,
+            expected_seconds,
+            legacy_heard_seconds,
+            reading,
+        }
+    }
+}
+
+impl From<HeartGate> for HeartGateWire {
+    fn from(gate: HeartGate) -> Self {
+        let made = gate.heard.as_ref().is_some_and(|heard| heard.server_made);
+        let (heard, imitation, reading, imitation_reading) = if made {
+            (None, gate.heard, HeardReading::NotHeard, Some(gate.reading))
+        } else {
+            (gate.heard, None, gate.reading, None)
+        };
+        HeartGateWire {
+            user: gate.user,
+            origin: gate.origin,
+            r: gate.r,
+            heard,
+            heard_seconds: gate.expected_seconds.rollback(gate.legacy_heard_seconds),
+            heard_audio_seconds: gate.heard_seconds,
+            expected_seconds: gate.expected_seconds.to_wire(),
+            reading,
+            imitation,
+            imitation_reading,
+        }
+    }
+}
+
+/// What one gate's files are checked against, in whole seconds: not worked out yet, worked out
+/// with nothing found, or the length. Saved as `ExpectedSeconds`: absent, 0, or the value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExpectedSeconds {
+    /// Not worked out yet, as a gate's builder or an older build left it; it is worked out
+    /// before the gate first judges a file.
+    #[default]
+    NotComputed,
+    /// Worked out, and nothing gave a length.
+    None,
+    /// The length.
+    Some(u32),
+}
+
+impl ExpectedSeconds {
+    /// A worked-out expectation: the length, or none for a missing or zero one.
+    pub fn of(seconds: Option<u32>) -> ExpectedSeconds {
+        match seconds.filter(|seconds| *seconds > 0) {
+            Some(seconds) => ExpectedSeconds::Some(seconds),
+            None => ExpectedSeconds::None,
+        }
+    }
+
+    /// The length, once worked out and found.
+    pub fn value(self) -> Option<u32> {
+        match self {
+            ExpectedSeconds::Some(seconds) => Some(seconds),
+            ExpectedSeconds::NotComputed | ExpectedSeconds::None => None,
+        }
+    }
+
+    /// Whether it was worked out.
+    pub fn is_computed(self) -> bool {
+        self != ExpectedSeconds::NotComputed
+    }
+
+    /// The saved form: absent while not worked out, 0 for none, else the length.
+    pub fn to_wire(self) -> Option<u32> {
+        match self {
+            ExpectedSeconds::NotComputed => None,
+            ExpectedSeconds::None => Some(0),
+            ExpectedSeconds::Some(seconds) => Some(seconds),
+        }
+    }
+
+    /// The expectation a saved form names.
+    pub fn from_wire(saved: Option<u32>) -> ExpectedSeconds {
+        match saved {
+            None => ExpectedSeconds::NotComputed,
+            Some(seconds) => ExpectedSeconds::of(Some(seconds)),
+        }
+    }
+
+    /// What a saved gate's expectation reads as, and the `HeardSeconds` an older build wrote,
+    /// kept to be written back. A gate saved with `ExpectedSeconds` reads it. A gate an older
+    /// build saved is worked out again before its first use whatever its `HeardSeconds` holds,
+    /// and keeps that number meanwhile; the one exception is an album heart's track nobody
+    /// played, whose `HeardSeconds` was the album track's own catalog length and is the
+    /// expectation.
+    pub fn loaded(
+        origin: AcquisitionOrigin,
+        heard: Option<&HeardRecord>,
+        saved: Option<u32>,
+        heard_seconds: Option<i32>,
+    ) -> (ExpectedSeconds, Option<i32>) {
+        if saved.is_some() {
+            return (ExpectedSeconds::from_wire(saved), None);
+        }
+        let older = heard_seconds.filter(|seconds| *seconds > 0);
+        match older.and_then(|seconds| u32::try_from(seconds).ok()) {
+            Some(seconds) if origin == AcquisitionOrigin::AlbumHeart && heard.is_none() => {
+                (ExpectedSeconds::Some(seconds), None)
+            }
+            _ => (ExpectedSeconds::NotComputed, older),
+        }
+    }
+
+    /// The `HeardSeconds` written for older builds, which read it as the song's length: the
+    /// expectation once worked out, else the number an older build saved.
+    pub fn rollback(self, older: Option<i32>) -> Option<i32> {
+        match self {
+            ExpectedSeconds::NotComputed => older,
+            ExpectedSeconds::None => None,
+            ExpectedSeconds::Some(seconds) => i32::try_from(seconds).ok(),
+        }
+    }
 }
 
 /// How a file was accepted.
@@ -559,16 +748,6 @@ pub enum HeardAnswerReading {
     OnlyHeardOrMaster,
 }
 
-/// What a never-played heart's stand-in says about R.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StandInReading {
-    /// The recording R narrows to (with a catalog R) or becomes (with none), when one recording
-    /// from the stand-in's answer qualifies.
-    pub recording: Option<WeighedRecording>,
-    /// The stand-in's print is what a download's print is compared with.
-    pub is_reference: bool,
-}
-
 /// What a file's own labels say against R.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LabelCheck {
@@ -598,6 +777,10 @@ pub enum ImportJudgement {
 /// - AcoustID has not answered: [`HeardAnswerReading::Busy`];
 /// - AcoustID is off or could not read the sample: [`HeardAnswerReading::NeedsClip`], since only
 ///   the catalog's clip can then say what played;
+/// - the answer's dominant recording is outside R (or any recording, when R names none) and its
+///   names cannot tell whether it is R's song ([`SongSays::CantTell`]): the catalog's clip decides
+///   ([`HeardAnswerReading::NeedsClip`]), ahead of every branch that keeps R or the heard audio,
+///   so R never becomes such a recording;
 /// - the answer's dominant recording is a believed different song (another song at most of the
 ///   weight wins over R's sliver of it): [`HeardAnswerReading::AnotherSong`];
 /// - the reading is clear or ambiguous (with R's recording ids known), or R's recordings hold at
@@ -623,6 +806,10 @@ pub fn read_heard_answer(
     let Some(dominant) = reading.dominant() else {
         return HeardAnswerReading::OnlyHeardOrMaster;
     };
+    // An R that names no recording holds none, so every dominant recording is outside it.
+    if !r.holds(&dominant.id) && recording_says(&reading, r, dominant) == SongSays::CantTell {
+        return HeardAnswerReading::NeedsClip;
+    }
     if believed_other_song(&reading, r, dominant) {
         return HeardAnswerReading::AnotherSong;
     }
@@ -648,7 +835,9 @@ pub fn read_heard_answer(
 /// The R a heard answer's dominant recording D makes: D first, then the recordings MusicBrainz
 /// files under D's codes with D's note (`duplicates`, as the caller fetched them), at most
 /// [`MOST_HEARD_RECORDINGS`] ids, with every one of them kept as R's duplicates. R's ISRCs and
-/// artist ids become D's; its title and artist stay the catalog's, which say what the same song is.
+/// artist ids become D's; its title and artist stay the catalog's, which say what the same song is,
+/// and its MusicBrainz names and recording titles are the catalog's with D's credited names and
+/// D's title added.
 /// The answer is read again against that R, and D's id is the tag a file kept as heard may carry
 /// only when that reading is clear and D carries at least [`MIN_SOURCES_TO_CONFIRM`] submissions
 /// of its own. Otherwise R may be another mix than the one heard, so it is marked `from_unclear`
@@ -682,6 +871,14 @@ pub fn became(
         from_unclear: false,
         tag_isrcs: Vec::new(),
         explicit: catalog.explicit,
+        artist_names: with_texts(
+            &catalog.artist_names,
+            dominant.artists.iter().map(|artist| artist.name.as_str()),
+        ),
+        mb_titles: with_texts(&catalog.mb_titles, [dominant.title.as_str()]),
+        names_only: false,
+        isrc_unlisted: false,
+        catalog_seconds: catalog.catalog_seconds,
     };
     let again = read_answer(answer, &r, min_score);
     let tag = (again.reading == Reading::Clear && dominant.weight >= i64::from(MIN_SOURCES_TO_CONFIRM))
@@ -691,6 +888,17 @@ pub fn became(
         r.tag_isrcs = heard_codes(answer, id);
     }
     (r, tag)
+}
+
+/// `known`, then each of `more` that is not blank and not in it yet, in order.
+fn with_texts<'a>(known: &[String], more: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut texts = known.to_vec();
+    for text in more.into_iter().map(str::trim).filter(|text| !text.is_empty()) {
+        if !texts.iter().any(|kept| kept == text) {
+            texts.push(text.to_string());
+        }
+    }
+    texts
 }
 
 /// The ISRCs a file kept as heard may carry beside the heard answer's recording `recording_id`:
@@ -719,36 +927,6 @@ pub fn heard_codes(answer: &AcoustIdAnswer, recording_id: &str) -> Vec<String> {
         }
     }
     codes
-}
-
-/// What a never-played heart's stand-in (the pinned video, fetched only to help find R) says.
-/// With a catalog R, the stand-in may only narrow R to the one recording its answer gives, and
-/// only when that recording is already R's; its print is the reference a download is compared
-/// with only when its answer reads clear or ambiguous against R. With no catalog R (no ids), the
-/// one recording its answer gives becomes R when its length fits the song's, and the stand-in is
-/// then the reference.
-pub fn read_stand_in(
-    answer: &AcoustIdAnswer,
-    r: &HeardRecording,
-    heard_seconds: Option<i32>,
-    min_score: f64,
-) -> StandInReading {
-    let reading = read_answer(answer, r, min_score);
-    let one = one_recording(&reading, r);
-    if !r.ids.is_empty() {
-        return StandInReading {
-            recording: one.filter(|found| r.holds(&found.id)).cloned(),
-            is_reference: matches!(reading.reading, Reading::Clear | Reading::Ambiguous),
-        };
-    }
-    let fits = one.filter(|found| match (found.duration_seconds, heard_seconds) {
-        (Some(length), Some(heard)) if heard > 0 => length_fits(length, f64::from(heard)),
-        _ => true,
-    });
-    StandInReading {
-        is_reference: fits.is_some(),
-        recording: fits.cloned(),
-    }
 }
 
 /// Whether a candidate is the very audio that played, by identity alone: a prefetched copy under
@@ -811,7 +989,8 @@ pub fn is_heard_audio(heard: &HeardSource, candidate: &HeardSource) -> bool {
 /// - An ISRC label names R when it is one of R's ISRCs, or when in the file's answer R's
 ///   recordings carry it (one carried by R's and another recording too is neutral, since
 ///   MusicBrainz files one code under more than one mix); otherwise it names another recording,
-///   another song when no recording of R's song in the answer carries it. With no answer that
+///   another song when every recording of the answer that carries it names another song
+///   ([`SongSays::Other`]). With no answer that
 ///   links anything, a code other than R's is asked of MusicBrainz, and names another recording
 ///   unless one it lists is R's, another song when every one it lists is.
 /// - A `MUSICBRAINZ_TRACKID` label is asked of MusicBrainz first, unless it is already R's or one
@@ -848,8 +1027,8 @@ impl HeartGate {
     /// wins:
     ///
     /// 1. Proof 2: a file whose print is over the match line against the heard audio's is refused
-    ///    (never when the stream stood in with another song, and for a never-played heart only
-    ///    against a stand-in that is its reference).
+    ///    (never when the stream stood in with another song, nor for a heart nothing was heard
+    ///    of).
     /// 2. What played is not settled yet: the heard lookup is busy, or with AcoustID off the
     ///    catalog's clip did not read "this song". The file waits for that, whatever else it is.
     /// 3. A0: the file is the very audio that played.
@@ -864,12 +1043,11 @@ impl HeartGate {
     /// 8. The same take: a file steps 5 to 7 would keep the heard copy for, or refuse as another
     ///    recording of R's song, no entry or an unlinked fingerprint, is accepted when it is the
     ///    take that played; and a file of a heart never played they leave "not yet proven" when
-    ///    it is the take of the catalog's track ([`HeartGate::same_take`]). Ahead of it, a heart
-    ///    never played whose stand-in is the reference checks the file against the stand-in's
-    ///    master ([`HeartGate::stand_in_master`]).
+    ///    it is the take of the catalog's track ([`HeartGate::same_take`]).
     ///
-    /// Before the file's reading names another recording, a dominant recording of R's song
-    /// outside R is asked of MusicBrainz, since AcoustID never follows MusicBrainz's merges.
+    /// Before the file's reading names another recording, a dominant recording outside R that may
+    /// be R's song (its names say so, or cannot tell) is asked of MusicBrainz, since AcoustID
+    /// never follows MusicBrainz's merges.
     /// Undecided keeps the heard copy when something was heard, else holds "not yet proven".
     pub fn judge(&self, facts: &FileFacts, min_score: f64) -> Judgement {
         let catalog = self.r.clone().unwrap_or_default();
@@ -904,58 +1082,10 @@ impl HeartGate {
         };
         let findings = label_findings(reading.as_ref(), facts, &r);
         let exact = self.exact_verdict(facts, reading.as_ref(), &r, &findings);
-        if let Some(judgement) = self.stand_in_master(&exact, facts, reading.as_ref(), &r, &findings) {
-            return judgement;
-        }
         if self.same_take(&exact, facts, reading.as_ref(), &r, &findings) {
             return accept(Acceptance::SameTake, self.heard_tag(&r));
         }
         exact
-    }
-
-    /// A heart never played whose stand-in is the reference: where the exact rule leaves its
-    /// file not yet proven, or refuses it for no entry or an unlinked fingerprint, the heard
-    /// master's check runs against the stand-in's audio, as a played heart's does against the
-    /// heard audio, and the same master accepts the file, explicit song or not. Only a file
-    /// AcoustID read, whose labels name nothing else, as long as the song, and whose own names
-    /// add no version is checked; another song never is. The stand-in's busy shim holds, and any
-    /// other answer leaves the file to the same take and the exact rule. None when the check does
-    /// not apply or did not accept.
-    fn stand_in_master(
-        &self,
-        exact: &Judgement,
-        facts: &FileFacts,
-        reading: Option<&AnswerReading>,
-        r: &HeardRecording,
-        findings: &[LabelCheck],
-    ) -> Option<Judgement> {
-        let reading = reading?;
-        let checked = matches!(
-            exact,
-            Judgement::Verdict(
-                GateVerdict::Undecided(Undecided::NotYetProven)
-                    | GateVerdict::Refuse(Refusal::NoEntry | Refusal::Unknown)
-            )
-        ) && self.never_played_heart()
-            && self
-                .stand_in
-                .as_ref()
-                .is_some_and(|stand_in| stand_in.is_reference)
-            && findings.iter().all(|finding| *finding == LabelCheck::Clean)
-            && reading
-                .dominant()
-                .is_none_or(|dominant| same_song(reading, r, dominant))
-            && self.same_length(facts.seconds)
-            && !names_another_version(&facts.names, r);
-        if !checked {
-            return None;
-        }
-        match facts.heard_master {
-            None => Some(Judgement::Needs(Need::HeardMaster)),
-            Some(HeardMaster::Same) => Some(accept(Acceptance::HeardMaster, self.heard_tag(r))),
-            Some(HeardMaster::Busy) => Some(hold(WaitingFor::Shim)),
-            Some(HeardMaster::Differs | HeardMaster::Undecided | HeardMaster::HeardGone) => None,
-        }
     }
 
     /// A heart (or a hearted album's track) nobody played: nothing was heard of it.
@@ -1042,16 +1172,18 @@ impl HeartGate {
     ///   heard: the file's distance from it can refuse it (proof 2) and is at most
     ///   [`SAME_TAKE_AT_MOST`];
     /// - where the exact rule leaves a heart never played "not yet proven", the catalog's track
-    ///   is what the person chose: with a stand-in that is the reference, the file's distance from
-    ///   its print is at most [`SAME_TAKE_AT_MOST`]; with none, the file's own reading is
-    ///   ambiguous with R's recordings among it carrying at least [`MIN_SOURCES_TO_CONFIRM`]
-    ///   submissions, or clear against an R built on a reading that was not clear.
+    ///   is what the person chose: the file's own reading is ambiguous with R's recordings among
+    ///   it carrying at least [`MIN_SOURCES_TO_CONFIRM`] submissions and its dominant recording
+    ///   one of R's or one whose names say it is R's song ([`SongSays::Same`]), or clear against
+    ///   an R built on a reading that was not clear.
     ///
     /// Then all of these hold:
     ///
     /// - AcoustID read the file: with AcoustID off, busy or unable to read it, nothing changes;
     /// - the file's length is within the larger of [`SAME_TAKE_LENGTH_SECONDS`] and
-    ///   [`SAME_TAKE_LENGTH_SHARE`] of the song's ([`HeartGate::heard_seconds`]);
+    ///   [`SAME_TAKE_LENGTH_SHARE`] of the heard audio's for a file the heard print proves
+    ///   ([`HeartGate::heard_seconds`], else the expectation), and of the expectation
+    ///   ([`HeartGate::expected_seconds`]) for any other;
     /// - its advisory tag does not say the other words than the song's: a file tagged clean is
     ///   not an explicit song's, nor a file tagged explicit the clean edit's
     ///   ([`advisory_opposes`]); a file with no advisory tag says nothing;
@@ -1075,53 +1207,69 @@ impl HeartGate {
                     .heard_distance
                     .is_some_and(|distance| distance <= SAME_TAKE_AT_MOST)
         };
-        let sounds_like = if same_take_may_replace(exact) {
-            self.heard_usable() && near_reference()
+        // A file the heard print proves is held to the heard audio's length; a heart never played
+        // is held to the catalog's track the person chose.
+        let (sounds_like, basis) = if same_take_may_replace(exact) {
+            (self.heard_usable() && near_reference(), LengthBasis::Heard)
         } else if *exact == Judgement::Verdict(GateVerdict::Undecided(Undecided::NotYetProven))
             && self.never_played_heart()
         {
-            match &self.stand_in {
-                Some(stand_in) if stand_in.is_reference => near_reference(),
-                // R's recordings among the candidates carry at least two submissions: a lone
-                // submission is one person's word, and proves nothing.
-                _ => match reading.reading {
-                    Reading::Ambiguous => {
-                        reading
+            // R's recordings among the candidates carry at least two submissions: a lone
+            // submission is one person's word, and proves nothing.
+            let sounds_like = match reading.reading {
+                // A file led by a recording outside R is the catalog's take only when its names
+                // say it is R's song: one whose names cannot tell may be another song.
+                Reading::Ambiguous => {
+                    let led_by_the_song = reading.dominant().is_none_or(|dominant| {
+                        r.holds(&dominant.id) || recording_says(reading, r, dominant) == SongSays::Same
+                    });
+                    led_by_the_song
+                        && reading
                             .recordings
                             .iter()
                             .filter(|found| r.holds(&found.id))
                             .map(|found| found.weight)
                             .sum::<i64>()
                             >= i64::from(MIN_SOURCES_TO_CONFIRM)
-                    }
-                    Reading::Clear => r.from_unclear,
-                    _ => false,
-                },
-            }
+                }
+                Reading::Clear => r.from_unclear,
+                _ => false,
+            };
+            (sounds_like, LengthBasis::Expected)
         } else {
-            false
+            (false, LengthBasis::Expected)
         };
         sounds_like
-            && self.same_length(facts.seconds)
+            && self.same_length(facts.seconds, basis)
             && !advisory_opposes(r.explicit, facts.advisory)
             && !findings.contains(&LabelCheck::NamesAnother { other_song: true })
             && reading
                 .dominant()
-                .is_none_or(|dominant| same_song(reading, r, dominant))
+                .is_none_or(|dominant| recording_says(reading, r, dominant) != SongSays::Other)
             && !names_another_version(&facts.names, r)
     }
 
     /// Whether a file of `seconds` is as long as the song: within the larger of
-    /// [`SAME_TAKE_LENGTH_SECONDS`] and [`SAME_TAKE_LENGTH_SHARE`] of its length. Never when
-    /// either length is unknown.
-    fn same_length(&self, seconds: Option<f64>) -> bool {
-        let (Some(file), Some(song)) = (
-            seconds.filter(|seconds| *seconds > 0.0),
-            self.heard_seconds.filter(|seconds| *seconds > 0),
-        ) else {
+    /// [`SAME_TAKE_LENGTH_SECONDS`] and [`SAME_TAKE_LENGTH_SHARE`] of its length. The song's
+    /// length is the heard audio's own for [`LengthBasis::Heard`] (the expectation while that is
+    /// unknown), else the expectation. Never when either length is unknown.
+    fn same_length(&self, seconds: Option<f64>, basis: LengthBasis) -> bool {
+        let expected = self
+            .expected_seconds
+            .value()
+            .filter(|seconds| *seconds > 0)
+            .map(f64::from);
+        let song = match basis {
+            LengthBasis::Heard => self
+                .heard_seconds
+                .filter(|seconds| *seconds > 0)
+                .map(f64::from)
+                .or(expected),
+            LengthBasis::Expected => expected,
+        };
+        let (Some(file), Some(song)) = (seconds.filter(|seconds| *seconds > 0.0), song) else {
             return false;
         };
-        let song = f64::from(song);
         (file - song).abs() <= (SAME_TAKE_LENGTH_SHARE * song).max(SAME_TAKE_LENGTH_SECONDS)
     }
 
@@ -1132,17 +1280,15 @@ impl HeartGate {
     }
 
     /// Whether a file's distance from the reference print can refuse it: not when what played was
-    /// another song (or, with AcoustID off, may have been), and for a heart never played only when
-    /// its stand-in is the reference.
+    /// another song (or, with AcoustID off, may have been), and never for a heart nothing was
+    /// heard of.
     fn proof_two_applies(&self) -> bool {
-        match &self.reading {
-            HeardReading::AnotherSong | HeardReading::Clip(ClipReading::AnotherSongOrTake) => false,
-            HeardReading::NotHeard => self
-                .stand_in
-                .as_ref()
-                .is_some_and(|stand_in| stand_in.is_reference),
-            _ => true,
-        }
+        !matches!(
+            self.reading,
+            HeardReading::AnotherSong
+                | HeardReading::Clip(ClipReading::AnotherSongOrTake)
+                | HeardReading::NotHeard
+        )
     }
 
     /// The tags a file kept as the heard audio or the heard master may carry: the recording the
@@ -1159,6 +1305,15 @@ impl HeartGate {
             _ => TagClaim::AsHeard,
         }
     }
+}
+
+/// Which length a file's own length is held to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LengthBasis {
+    /// The heard audio's, for a file the heard print proves.
+    Heard,
+    /// The expectation.
+    Expected,
 }
 
 /// Whether the exact rule's verdict is one a same-take file of something heard is accepted in
@@ -1231,8 +1386,9 @@ fn names_another_version(names: &FileNames, r: &HeardRecording) -> bool {
         .any(|title| versions(title).iter().any(|version| !heard.contains(version)))
 }
 
-/// The file's own reading against R. When it names another recording because a recording of R's
-/// song outside R dominates, MusicBrainz is asked what that recording is now: a merged-away id of
+/// The file's own reading against R. When it names another recording because a recording outside
+/// R dominates whose names say it is R's song, or cannot tell, MusicBrainz is asked what that
+/// recording is now: a merged-away id of
 /// one of R's recordings counts as R's (the R returned holds it), and a question MusicBrainz gave
 /// up on leaves the reading ambiguous, since that recording may still be R's.
 fn file_reading(
@@ -1245,7 +1401,9 @@ fn file_reading(
     let Some(dominant) = reading
         .dominant()
         .filter(|_| reading.reading == Reading::Another)
-        .filter(|dominant| !r.holds(&dominant.id) && same_song(&reading, r, dominant))
+        .filter(|dominant| {
+            !r.holds(&dominant.id) && recording_says(&reading, r, dominant) != SongSays::Other
+        })
     else {
         return Ok((reading, r.clone()));
     };
@@ -1317,7 +1475,7 @@ fn recording_label(
                     .recordings
                     .iter()
                     .find(|found| found.id.eq_ignore_ascii_case(current) || found.id.eq_ignore_ascii_case(id))
-                    .is_some_and(|found| !same_song(reading, r, found))
+                    .is_some_and(|found| recording_says(reading, r, found) == SongSays::Other)
             }),
         },
     }
@@ -1342,7 +1500,10 @@ fn isrc_label(
             return LabelCheck::Clean;
         }
         return LabelCheck::NamesAnother {
-            other_song: !carriers.is_empty() && !carriers.iter().any(|found| same_song(reading, r, found)),
+            other_song: !carriers.is_empty()
+                && carriers
+                    .iter()
+                    .all(|found| recording_says(reading, r, found) == SongSays::Other),
         };
     }
     match facts
@@ -1370,8 +1531,11 @@ fn isrc_label(
             let song = r_song(&nothing_read, r);
             LabelCheck::NamesAnother {
                 other_song: !listed.is_empty()
-                    && song
-                        .is_some_and(|song| listed.iter().all(|found| !is_same_song(&song_of(found), &song))),
+                    && song.is_some_and(|song| {
+                        listed
+                            .iter()
+                            .all(|found| song_says(&song_of(found), &song) == SongSays::Other)
+                    }),
             }
         }
     }
@@ -1445,6 +1609,7 @@ fn song_of(recording: &AnswerRecording) -> SongName {
             .iter()
             .filter_map(|artist| artist.id.clone())
             .collect(),
+        ..Default::default()
     }
 }
 

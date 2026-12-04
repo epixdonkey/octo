@@ -8,15 +8,23 @@ use octo_core::fingerprint::heart_gate::{
     AcquisitionOrigin, FileFacts, GateVerdict, HeardReading, HeardRecording, HeardSource, HeartGate,
     ImportJudgement, Refusal, TagClaim, Undecided, WaitingFor, import_judgement,
 };
-use octo_core::fingerprint::verification::{RecordingProof, read_answer};
+use octo_core::fingerprint::name_check::{ArtistTest, AskedIdentity, NameDecision};
+use octo_core::fingerprint::verification::{RecordingProof, length_fits, read_answer};
+use octo_core::soulseek::ProvenIds;
 
 use super::*;
 use crate::services::common::album_gates::{self, AlbumGateTrack, TrackCheck};
-use crate::services::common::heart_acquisition_coordinator::{KEEP_WAITS_FOR_YOUTUBE, waiting_line};
+use crate::services::common::heart_acquisition_coordinator::{
+    KEEP_WAITS_FOR_YOUTUBE, KEEP_WAITS_FOR_YOUTUBE_BY_OCTO, VIDEO_CHANGED, waiting_line, waiting_line_for,
+};
 use crate::services::common::song_finder::ACOUST_ID_BUSY;
 use crate::services::common::soulseek_hold_store::held_root;
 use crate::services::common::{AcquisitionHeld, GateOutcome, HeldAcquisition, HeldKind, PlayOutcome};
+use crate::services::fingerprint::catalog_clip::ClipPrints;
+use crate::services::fingerprint::download_verification_service::GateBuild;
 use crate::services::fingerprint::download_verification_service::{HeartCandidate, HeartCheck, LabelSource};
+use octo_core::fingerprint::heart_gate::HeardRecord;
+use octo_core::settings::YouTubeDownloadFormat;
 
 /// What a source's check point did with one downloaded file.
 #[derive(Debug)]
@@ -66,8 +74,17 @@ pub(crate) fn only_heard_or_master(download: &TrackDownload) -> bool {
             .all(|gate| gate.reading == HeardReading::OnlyHeardOrMaster)
 }
 
-/// The words a gate's verdict leaves in the downloads log.
-fn verdict_words(verdict: &GateVerdict) -> (&'static str, &'static str) {
+/// Whether a gate's record is one Octo made itself, which nobody heard.
+fn made_by_octo(gate: &HeartGate) -> bool {
+    gate.heard.as_ref().is_some_and(|heard| heard.server_made)
+}
+
+/// The words a gate's verdict leaves in the downloads log; `made` for a gate whose record Octo
+/// made itself, told by the version Octo plays for the song.
+fn verdict_words(verdict: &GateVerdict, made: bool) -> (&'static str, &'static str) {
+    if made {
+        return made_verdict_words(verdict);
+    }
     match verdict {
         GateVerdict::Accept { by, .. } => match by {
             octo_core::fingerprint::heart_gate::Acceptance::HeardAudio => {
@@ -108,8 +125,73 @@ fn verdict_words(verdict: &GateVerdict) -> (&'static str, &'static str) {
     }
 }
 
+/// [`verdict_words`] for a gate whose record Octo made itself.
+fn made_verdict_words(verdict: &GateVerdict) -> (&'static str, &'static str) {
+    match verdict {
+        GateVerdict::Accept { by, .. } => match by {
+            octo_core::fingerprint::heart_gate::Acceptance::HeardAudio => (
+                "The audio Octo plays for this song",
+                "Kept as the copy Octo plays",
+            ),
+            octo_core::fingerprint::heart_gate::Acceptance::Sound => (
+                "AcoustID: the recording Octo plays for this song",
+                "Its sound proves the version",
+            ),
+            octo_core::fingerprint::heart_gate::Acceptance::HeardMaster => (
+                "The master Octo plays for this song",
+                "It matches the song's YouTube audio, window by window",
+            ),
+            octo_core::fingerprint::heart_gate::Acceptance::SameTake => (
+                "The same take as the song's YouTube audio",
+                "It sounds like the song's YouTube audio and runs as long, and names no other version",
+            ),
+        },
+        GateVerdict::Refuse(refusal) => (
+            "Not the version Octo plays for this song; thrown away",
+            match refusal {
+                Refusal::DiffersFromHeard => "It does not sound like the song's YouTube audio",
+                Refusal::Label => "Its own tags name another recording",
+                Refusal::AnotherRecording => "AcoustID names another recording",
+                Refusal::NoEntry => {
+                    "AcoustID has no entry for its sound, and it is not the master Octo plays"
+                }
+                Refusal::Unknown => "AcoustID cannot say what it is, and it is not the master Octo plays",
+                Refusal::Unreadable => "AcoustID could not check it by its sound",
+            },
+        ),
+        GateVerdict::Undecided(Undecided::KeepHeardCopy) => (
+            "Not provably the version Octo plays for this song; thrown away",
+            "AcoustID cannot tell this version apart, and it is not the master Octo plays",
+        ),
+        GateVerdict::Undecided(Undecided::NotYetProven) => (
+            "Not provably the version Octo plays for this song; thrown away",
+            "Nothing proves it yet",
+        ),
+        GateVerdict::Hold(_) => ("Waiting before it is kept", "Moved aside until it can be checked"),
+    }
+}
+
+/// The YouTube note of a download whose every gate's record Octo made itself.
+pub(crate) const ONLY_THE_VERSION_OCTO_PLAYS: &str =
+    "Only the version Octo plays for this song, or its very master, can be kept";
+
+/// A copy that landed for someone else, judged for a gate whose record Octo made itself.
+const LANDED_IS_OCTO_PLAYS: &str = "The copy that landed for someone else is the version Octo plays";
+
+/// A copy that landed for someone else, not proven for a gate whose record Octo made itself.
+const LANDED_NOT_OCTO_PLAYS: &str =
+    "The copy that landed for someone else is not provably the version Octo plays";
+
+/// The line a row holds with while a file of `gate` waits for `waiting_for`.
+fn file_line_for(gate: &HeartGate, waiting_for: WaitingFor) -> &'static str {
+    match waiting_for {
+        WaitingFor::AcoustId => "Waiting for AcoustID",
+        other => waiting_line_for(other, made_by_octo(gate)),
+    }
+}
+
 /// The words a gate's verdict leaves in the downloads log for its own file: a heart never played
-/// heard nothing, so its same take and its stand-in's master are told by the song it hearted.
+/// heard nothing, so its same take and its master are told by the song it hearted.
 fn gate_words(gate: &HeartGate, verdict: &GateVerdict) -> (&'static str, &'static str) {
     match verdict {
         GateVerdict::Accept {
@@ -126,7 +208,7 @@ fn gate_words(gate: &HeartGate, verdict: &GateVerdict) -> (&'static str, &'stati
             "The same recording as the song you hearted",
             "It matches the song's own audio, window by window",
         ),
-        other => verdict_words(other),
+        other => verdict_words(other, made_by_octo(gate)),
     }
 }
 
@@ -140,7 +222,7 @@ pub(crate) fn record_joiner(
     let outcome = match verdict {
         GateVerdict::Accept { .. } => GateOutcome::Accepted,
         GateVerdict::Hold(waiting) => GateOutcome::Held(*waiting),
-        other => GateOutcome::NotAccepted(not_kept(verdict_words(other).1)),
+        other => GateOutcome::NotAccepted(not_kept(verdict_words(other, made_by_octo(gate)).1)),
     };
     ledger.record(&gate.user, gate.origin, outcome);
     if let GateVerdict::Accept { by, .. } = verdict {
@@ -177,7 +259,7 @@ fn album_track_verdict(
     let r = gate.r.clone().unwrap_or_default();
     let track = AlbumGateTrack {
         title: song.title.clone(),
-        duration_seconds: song.duration.or(gate.heard_seconds),
+        duration_seconds: crate::services::common::expected_length::as_i32(&gate.expected_seconds),
         ..Default::default()
     };
     album_gates::album_verdict(TrackCheck {
@@ -189,6 +271,284 @@ fn album_track_verdict(
     })
 }
 
+/// Why a file named in another script is not kept, as the rest of a sentence about the file.
+pub(crate) const OTHER_SCRIPT_UNFIT: &str =
+    "is named in another script, and its recording cannot be believed at the song's length";
+/// Why a file a search by its title alone found is refused by its own tags.
+pub(crate) const ANOTHER_ARTIST_BY_TAGS: &str = "is by another artist, by its own tags";
+/// What a file a search by its title alone found, whose tags do not say it is the song's
+/// artist's, is asked about with.
+const TITLE_ONLY_WORDS: &str = "found by its title alone, and its own tags do not name the song's artist";
+/// What a download whose R came from names alone is asked about with.
+const NAMES_ONLY_WORDS: &str = "checked by names only: MusicBrainz did not answer";
+/// What confirms a file named in another script whose recording the song's video is proven to be.
+const PROVEN_BY_ITS_VIDEO: &str = "the song's YouTube audio is proven by its sound to be this recording";
+/// What confirms a file named in another script that sounds like the song's proven video.
+pub(crate) const PROVEN_STREAM_AGREES: &str =
+    "it sounds like the song's YouTube audio, which its sound proved is this song";
+/// How long a download whose R came from names alone waits for MusicBrainz once more.
+pub(crate) const NAMES_ONLY_WAIT: Duration = Duration::from_secs(10);
+
+/// The song a download asked for, by the R of its own origin's gates (their union), never a
+/// joiner's.
+pub(crate) fn asked_identity(origin: Option<AcquisitionOrigin>, gates: &[HeartGate]) -> AskedIdentity {
+    let mut identity = AskedIdentity::default();
+    for r in gates
+        .iter()
+        .filter(|gate| Some(gate.origin) == origin)
+        .filter_map(|gate| gate.r.as_ref())
+    {
+        identity.merge(&AskedIdentity::from_r(r));
+    }
+    identity
+}
+
+/// Asks once more, within `wait`, for the R of each of the download's own gates that came from
+/// names alone, the first time it is called for a download (`done`). An R with recordings and not
+/// from names takes the old one's place. The gates whose R changed.
+pub(crate) async fn rerun_names_only<F, Fut>(
+    gates: &mut [HeartGate],
+    origin: Option<AcquisitionOrigin>,
+    done: &mut bool,
+    wait: Duration,
+    rebuild: F,
+) -> Vec<HeartGate>
+where
+    F: Fn(HeartGate) -> Fut,
+    Fut: Future<Output = Option<HeardRecording>>,
+{
+    let mut rebuilt = Vec::new();
+    if *done {
+        return rebuilt;
+    }
+    *done = true;
+    for gate in gates
+        .iter_mut()
+        .filter(|gate| Some(gate.origin) == origin && gate.r.as_ref().is_some_and(|r| r.names_only))
+    {
+        if let Ok(Some(r)) = tokio::time::timeout(wait, rebuild(gate.clone())).await
+            && !r.names_only
+            && !r.ids.is_empty()
+        {
+            gate.r = Some(r);
+            rebuilt.push(gate.clone());
+        }
+    }
+    rebuilt
+}
+
+/// What a file named in another script comes to.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum OtherScriptSays {
+    /// Kept by this verdict: confirmed by proven ids, kept unproven, or any other verdict as it was.
+    Settled(VerificationResult),
+    /// Not kept, and nothing remembered against it: its recording cannot be believed at the
+    /// song's length.
+    Drop(VerificationResult),
+}
+
+/// A file AcoustID names in another script: confirmed when the song's video (`video`, its video
+/// now) is proven by its sound to be that very recording (`proven`); kept unproven when the
+/// recording can be believed and the file runs the song's catalog length (`catalog_seconds`);
+/// otherwise dropped. Every other verdict is settled as it is.
+pub(crate) fn settle_other_script(
+    verdict: VerificationResult,
+    proven: Option<&ProvenIds>,
+    video: Option<&str>,
+    catalog_seconds: Option<i32>,
+) -> OtherScriptSays {
+    if verdict.verdict != VerificationVerdict::Inconclusive
+        || verdict.reason != InconclusiveReason::OtherScript
+    {
+        return OtherScriptSays::Settled(verdict);
+    }
+    let named = verdict.recording_id.clone().filter(|id| !id.is_empty());
+    let proven_recording = proven
+        .filter(|proven| video.is_some_and(|video| video == proven.video))
+        .and_then(|proven| proven.recording.clone());
+    if let (Some(named), Some(proven_recording)) = (&named, &proven_recording)
+        && named.eq_ignore_ascii_case(proven_recording)
+    {
+        let recording = proven_recording.clone();
+        return OtherScriptSays::Settled(confirmed_by_proof(verdict, &recording, PROVEN_BY_ITS_VIDEO));
+    }
+    let believed = named.as_deref().is_some_and(|named| {
+        verdict.lookup.as_ref().is_some_and(|lookup| {
+            lookup.results.iter().any(|result| {
+                result.recordings.iter().any(|recording| {
+                    recording.recording_id.eq_ignore_ascii_case(named)
+                        && trustworthy(recording, result, verdict.duration_seconds)
+                })
+            })
+        })
+    });
+    let fits = match (
+        catalog_seconds.filter(|seconds| *seconds > 0),
+        Some(verdict.duration_seconds).filter(|seconds| *seconds > 0),
+    ) {
+        (Some(catalog), Some(file)) => length_fits(f64::from(file), f64::from(catalog)),
+        _ => false,
+    };
+    if believed && fits {
+        OtherScriptSays::Settled(unproven(verdict))
+    } else {
+        OtherScriptSays::Drop(verdict)
+    }
+}
+
+/// The recording the video `video` is proven by its sound to be, when it is one of the asked
+/// recordings.
+pub(crate) fn proven_asked(
+    routing: &SoulseekRouting,
+    video: &str,
+    identity: &AskedIdentity,
+) -> Option<String> {
+    let proven = routing.proven.as_ref().filter(|proven| proven.video == video)?;
+    proven
+        .recording
+        .clone()
+        .filter(|recording| identity.holds_recording(recording))
+}
+
+/// `verdict` confirmed as `recording` by a proof of sound, in `evidence`'s words. No names come
+/// with it: the file is tagged with the recording id alone.
+pub(crate) fn confirmed_by_proof(
+    verdict: VerificationResult,
+    recording: &str,
+    evidence: &str,
+) -> VerificationResult {
+    VerificationResult {
+        verdict: VerificationVerdict::Confirmed,
+        reason: InconclusiveReason::None,
+        recording_id: Some(recording.to_string()),
+        evidence: Some(evidence.to_string()),
+        ..verdict
+    }
+}
+
+/// `verdict` kept with nothing proving it is the song: no recording tags, the row says so.
+pub(crate) fn unproven(verdict: VerificationResult) -> VerificationResult {
+    VerificationResult {
+        proof: RecordingProof::SongNotProven,
+        ..verdict
+    }
+}
+
+/// A download whose R came from names alone (and still has no recording) is never confirmed by
+/// names: a verdict they would confirm, other than by an ISRC, is asked about instead.
+pub(crate) fn names_only_settled(
+    verdict: VerificationResult,
+    identity: &AskedIdentity,
+) -> VerificationResult {
+    if !identity.names_only
+        || !identity.recordings.is_empty()
+        || verdict.verdict != VerificationVerdict::Confirmed
+        || verdict.by_code
+    {
+        return verdict;
+    }
+    unproven(VerificationResult {
+        verdict: VerificationVerdict::Inconclusive,
+        reason: InconclusiveReason::NamesOnly,
+        evidence: Some(NAMES_ONLY_WORDS.to_string()),
+        r#match: None,
+        ..verdict
+    })
+}
+
+/// What a file a search by its title alone found comes to by its own tags.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum TitleOnlySays {
+    Keep(VerificationResult),
+    Refuse(VerificationResult),
+}
+
+/// A file only the search by title alone found, short of a confirmation: its own artist
+/// (`own_artist`) is held to the song's by the name rule. Another artist refuses it; the song's
+/// keeps it as it was; anything else (no artist tag, names that cannot be compared) keeps it
+/// unproven, for Review.
+pub(crate) fn title_only_says(
+    verdict: VerificationResult,
+    own_artist: Option<&str>,
+    artist: &str,
+    title: &str,
+    identity: &AskedIdentity,
+) -> TitleOnlySays {
+    if verdict.verdict == VerificationVerdict::Confirmed {
+        return TitleOnlySays::Keep(verdict);
+    }
+    let decision = match own_artist {
+        Some(own) => octo_core::fingerprint::name_check::artist_decision(
+            identity,
+            artist,
+            title,
+            own,
+            &[],
+            &[],
+            ArtistTest::Shipped,
+        ),
+        None => NameDecision::CantTell,
+    };
+    match decision {
+        NameDecision::Agree => TitleOnlySays::Keep(verdict),
+        NameDecision::Differ => TitleOnlySays::Refuse(verdict),
+        NameDecision::CantTell if verdict.needs_review() => TitleOnlySays::Keep(unproven(verdict)),
+        NameDecision::CantTell => TitleOnlySays::Keep(unproven(VerificationResult {
+            verdict: VerificationVerdict::Inconclusive,
+            reason: InconclusiveReason::SourceDisagreed,
+            evidence: Some(TITLE_ONLY_WORDS.to_string()),
+            ..verdict
+        })),
+    }
+}
+
+/// The artist a file's own tags name: its artist, else its album artist, a placeholder read as
+/// none. None when it names none or its labels cannot be read.
+pub(crate) fn own_artist(path: &str, labels: &LabelSource) -> Option<String> {
+    let from = match labels {
+        LabelSource::TheFile => path.to_string(),
+        LabelSource::Delivered(delivered) => delivered.to_string_lossy().into_owned(),
+        LabelSource::None => return None,
+    };
+    let file = TagFile::open(&from).ok()?;
+    let named = |name: Option<String>| name.filter(|name| !SongIdentity::is_placeholder_artist(name));
+    named(file.first_performer()).or_else(|| named(file.first_album_artist()))
+}
+
+/// The R the import rule holds a file to: the first R with recordings among the gates of the
+/// download's own origin. None for a replacement the rule does not hold, whose R is the catalog's.
+pub(crate) fn import_r(
+    origin: Option<AcquisitionOrigin>,
+    gates: &[HeartGate],
+    import_rule: bool,
+) -> Option<HeardRecording> {
+    if origin == Some(AcquisitionOrigin::Replacement) && !import_rule {
+        return None;
+    }
+    gates
+        .iter()
+        .filter(|gate| Some(gate.origin) == origin)
+        .filter_map(|gate| gate.r.clone())
+        .find(|r| !r.ids.is_empty())
+}
+
+/// The downloads log's line for a file kept with nothing proving it is the song.
+fn log_unproven(base: &BaseDownloadService, track_key: &str, verdict: &VerificationResult) {
+    let detail = match verdict.reason {
+        InconclusiveReason::OtherScript => {
+            "AcoustID names it in another script, so its names can neither confirm nor refuse it"
+        }
+        InconclusiveReason::NamesOnly => "Checked by names only: MusicBrainz did not answer",
+        _ => "Found by its title alone, and its own tags do not name the song's artist",
+    };
+    base.log_step(
+        track_key,
+        acquisition_event_kinds::CHECK,
+        "Not proven to be this song",
+        Some(detail),
+    );
+}
+
 /// The line a row holds with while a file waits for `waiting_for`.
 fn file_line(waiting_for: WaitingFor) -> &'static str {
     match waiting_for {
@@ -198,6 +558,13 @@ fn file_line(waiting_for: WaitingFor) -> &'static str {
 }
 
 impl SoulseekDownloadService {
+    /// The song's routing as it is now, for working out a joiner's expectation.
+    fn routing_of(&self, download: &TrackDownload) -> Option<SoulseekRouting> {
+        self.id_registry
+            .peek_song(&download.track_id)
+            .map(|shared| shared.snapshot())
+    }
+
     /// Judges one downloaded file at a source's check point. `peer` is the Soulseek peer and file
     /// it came from, when it did; `identity` is the file's own identity when it is a copy of the
     /// kind heard audio is.
@@ -236,7 +603,7 @@ impl SoulseekDownloadService {
         labels: LabelSource,
     ) -> FileJudged {
         // Everyone who joined the request since the download started is judged too.
-        download.refresh_gates();
+        download.refresh_settled(Some(routing)).await;
         if gated(download) {
             return self.judge_by_gates(base, download, path, identity, labels).await;
         }
@@ -263,7 +630,7 @@ impl SoulseekDownloadService {
         labels: LabelSource,
     ) {
         // The request's gates now: a heart that joined after the download started is a joiner too.
-        let gates = download.current_gates();
+        let gates = download.current_settled(self.routing_of(download).as_ref()).await;
         let joiners: Vec<&HeartGate> = gates.iter().filter(|gate| personal(gate)).collect();
         if gated(download) || joiners.is_empty() {
             return;
@@ -313,7 +680,8 @@ impl SoulseekDownloadService {
         download: &mut TrackDownload,
         path: &str,
     ) -> Option<bool> {
-        download.refresh_gates();
+        let routing = self.routing_of(download);
+        download.refresh_settled(routing.as_ref()).await;
         let (proven_somehow, _heard) = self.own_play_gate(download).await;
         if !proven_somehow {
             return Some(false);
@@ -342,10 +710,13 @@ impl SoulseekDownloadService {
                 check.verdict = album_track_verdict(gate, &check, &download.song, title.as_deref(), *seconds);
             }
             let accepted = matches!(check.verdict, GateVerdict::Accept { .. });
-            let text = if accepted {
-                "The copy that landed for someone else is the version you heard"
-            } else {
-                "The copy that landed for someone else is not provably the version you heard"
+            let text = match (accepted, made_by_octo(gate)) {
+                (true, false) => "The copy that landed for someone else is the version you heard",
+                (false, false) => {
+                    "The copy that landed for someone else is not provably the version you heard"
+                }
+                (true, true) => LANDED_IS_OCTO_PLAYS,
+                (false, true) => LANDED_NOT_OCTO_PLAYS,
             };
             base.log_step_heard(
                 &track_key,
@@ -416,10 +787,10 @@ impl SoulseekDownloadService {
             checks.push((gate.clone(), check));
         }
         let ledger = &download.ledger;
-        let outcome_of = |verdict: &GateVerdict| match verdict {
+        let outcome_of = |gate: &HeartGate, verdict: &GateVerdict| match verdict {
             GateVerdict::Accept { .. } => GateOutcome::Accepted,
             GateVerdict::Hold(waiting) => GateOutcome::Held(*waiting),
-            other => GateOutcome::NotAccepted(verdict_words(other).1.to_string()),
+            other => GateOutcome::NotAccepted(verdict_words(other, made_by_octo(gate)).1.to_string()),
         };
 
         if let Some((gate, check)) = checks
@@ -427,7 +798,7 @@ impl SoulseekDownloadService {
             .find(|(_, check)| matches!(check.verdict, GateVerdict::Accept { .. }))
         {
             for (other, its) in &checks {
-                ledger.record(&other.user, other.origin, outcome_of(&its.verdict));
+                ledger.record(&other.user, other.origin, outcome_of(other, &its.verdict));
                 if let GateVerdict::Accept { by, .. } = its.verdict {
                     ledger.record_accepted(&other.user, other.origin, by);
                 }
@@ -475,7 +846,7 @@ impl SoulseekDownloadService {
                 if gate.origin == AcquisitionOrigin::AlbumHeart && waiting_for == WaitingFor::NotYetProven {
                     album_gates::tracks_wait_line(1)
                 } else {
-                    file_line(waiting_for).to_string()
+                    file_line_for(gate, waiting_for).to_string()
                 };
             let Some(moved) = move_to_hold(base, &download.song, path) else {
                 return FileJudged::Refuse {
@@ -486,7 +857,7 @@ impl SoulseekDownloadService {
                 };
             };
             for (gate, check) in &checks {
-                ledger.record(&gate.user, gate.origin, outcome_of(&check.verdict));
+                ledger.record(&gate.user, gate.origin, outcome_of(gate, &check.verdict));
             }
             return FileJudged::Hold(AcquisitionHeld {
                 waiting_for,
@@ -501,8 +872,8 @@ impl SoulseekDownloadService {
             .gates
             .iter()
             .all(|gate| gate.origin == AcquisitionOrigin::Play);
-        let (_, first) = &checks[0];
-        let reason = not_kept(verdict_words(&first.verdict).1);
+        let (first_gate, first) = &checks[0];
+        let reason = not_kept(verdict_words(&first.verdict, made_by_octo(first_gate)).1);
         if plays_only
             && checks
                 .iter()
@@ -539,9 +910,13 @@ impl SoulseekDownloadService {
         }
     }
 
-    /// Every other origin: the shipped checks exactly as they are, run on the origin's class (an
-    /// import's and a replacement's only when their bulk turn is free at once, else the file
-    /// waits in the one hold path), with the AcoustID reading's refusals added when the gate
+    /// Every other origin: the shipped checks, held to the song the download's own gates' R
+    /// names (ids before names), run on the origin's class (an import's and a replacement's only
+    /// when their bulk turn is free at once, else the file waits in the one hold path). A file
+    /// named in another script is confirmed only by proven ids and lands unproven only when its
+    /// recording can be believed at the song's length; a names-only R confirms nothing by names;
+    /// a title-only hit is held to the song's artist by its own tags. The AcoustID reading's
+    /// refusals are added when the gate
     /// carries R: a reading of another recording, or a label naming another, refuses a file the
     /// shipped check would confirm. A confirmed file the reading cannot settle lands as "version
     /// not proven", with no recording tags.
@@ -554,7 +929,7 @@ impl SoulseekDownloadService {
         length_known: bool,
         labels: &LabelSource,
     ) -> FileJudged {
-        let (_, title) = names(routing);
+        let (artist, title) = names(routing);
         let track_key = download.song.external_id.clone().unwrap_or_default();
         let class = download
             .origin
@@ -565,17 +940,20 @@ impl SoulseekDownloadService {
         );
         let isrc = download.song.isrc.clone().or(routing.isrc.clone());
         let takes = self.verification.takes_for_routing(routing);
+        // The song the download asked for, by its own gates' R.
+        let identity = self.shipped_identity(routing, download).await;
         // The tags the shipped checks hold the file to are its own labels, never what Lidarr's
         // import wrote.
         let asked = AcoustIdRateLimiter::with_class(
             class,
-            self.verification.verify_labeled(
+            self.verification.verify_labeled_with(
                 path,
                 labels,
                 routing.artist.as_deref(),
                 routing.title.as_deref(),
                 isrc.as_deref(),
                 &takes,
+                &identity,
             ),
         );
         let (mut verdict, turned_away) = if bulk {
@@ -655,24 +1033,161 @@ impl SoulseekDownloadService {
             };
         }
 
-        match self
-            .refused_by_preview_on(base, routing, &track_key, path, verdict, length_known, bulk)
+        let kept = match self
+            .refused_by_preview_on(
+                base,
+                routing,
+                &track_key,
+                path,
+                verdict,
+                length_known,
+                bulk,
+                &identity,
+            )
             .await
         {
-            PreviewSays::Keep(kept) => FileJudged::Keep(kept),
-            PreviewSays::Refuse(reason) => FileJudged::Refuse {
-                verdict: VerificationResult {
-                    deny_reason: reason.clone(),
-                    ..Default::default()
-                },
-                reason,
-                shared: true,
-                refused: Vec::new(),
-            },
+            PreviewSays::Keep(kept) => kept,
+            PreviewSays::Refuse(reason) => {
+                return FileJudged::Refuse {
+                    verdict: VerificationResult {
+                        deny_reason: reason.clone(),
+                        ..Default::default()
+                    },
+                    reason,
+                    shared: true,
+                    refused: Vec::new(),
+                };
+            }
+        };
+        let video = self.id_registry.song_video(routing);
+        let kept = match settle_other_script(
+            kept,
+            routing.proven.as_ref(),
+            video.as_deref(),
+            routing.duration,
+        ) {
+            OtherScriptSays::Settled(kept) => kept,
+            OtherScriptSays::Drop(verdict) => {
+                info!(
+                    "The file of {track_key} is named in another script and its recording cannot be believed at the song's length; it is thrown away and nothing is remembered: {path}"
+                );
+                base.log_step(
+                    &track_key,
+                    acquisition_event_kinds::CHECK,
+                    "Named in another script; thrown away",
+                    Some("Its recording cannot be believed at the song's length, so it is not kept"),
+                );
+                return FileJudged::Refuse {
+                    reason: OTHER_SCRIPT_UNFIT.to_string(),
+                    shared: false,
+                    verdict,
+                    refused: Vec::new(),
+                };
+            }
+        };
+        let kept = names_only_settled(kept, &identity);
+        let kept = if download.artist_free && self.verification.remembers_rejections() {
+            match title_only_says(
+                kept,
+                own_artist(path, labels).as_deref(),
+                &artist,
+                &title,
+                &identity,
+            ) {
+                TitleOnlySays::Keep(kept) => kept,
+                TitleOnlySays::Refuse(verdict) => {
+                    warn!(
+                        "The file of {track_key} came from a search by its title alone and its own tags name another artist; refusing it: {path}"
+                    );
+                    base.log_step(
+                        &track_key,
+                        acquisition_event_kinds::CHECK,
+                        "Another artist; thrown away",
+                        Some("Its own tags name another artist than the song's"),
+                    );
+                    return FileJudged::Refuse {
+                        reason: ANOTHER_ARTIST_BY_TAGS.to_string(),
+                        shared: true,
+                        verdict: VerificationResult {
+                            deny_reason: ANOTHER_ARTIST_BY_TAGS.to_string(),
+                            ..verdict
+                        },
+                        refused: Vec::new(),
+                    };
+                }
+            }
+        } else {
+            kept
+        };
+        if kept.proof == RecordingProof::SongNotProven {
+            log_unproven(base, &track_key, &kept);
         }
+        FileJudged::Keep(kept)
     }
 
-    /// The import rule, for an origin that keeps the shipped checks and whose gate carries R: true
+    /// The song a shipped download asked for, by its own gates' R. An R from names alone, with no
+    /// recording, is asked of MusicBrainz once more (within [`NAMES_ONLY_WAIT`]), once per
+    /// download; an R that then names recordings takes its place on the download and its request.
+    /// What MusicBrainz is known to have said of the routing artist joins it, never asked: the ids
+    /// a search by the artist's name found (which only agree), and R's artists' names when R
+    /// carries none.
+    pub(crate) async fn shipped_identity(
+        &self,
+        routing: &SoulseekRouting,
+        download: &mut TrackDownload,
+    ) -> AskedIdentity {
+        let mut identity = asked_identity(download.origin, &download.gates);
+        if identity.names_only && identity.recordings.is_empty() {
+            let provider = download.song.external_provider.clone().unwrap_or_default();
+            let external_id = download.song.external_id.clone().unwrap_or_default();
+            let verification = Arc::clone(&self.verification);
+            let rebuilt = rerun_names_only(
+                &mut download.gates,
+                download.origin,
+                &mut download.names_rerun,
+                NAMES_ONLY_WAIT,
+                |gate: HeartGate| {
+                    let verification = Arc::clone(&verification);
+                    let (provider, external_id) = (provider.clone(), external_id.clone());
+                    async move {
+                        let mut prints = ClipPrints::default();
+                        match verification
+                            .build_heart_gate(
+                                &provider,
+                                &external_id,
+                                &gate.user,
+                                gate.origin,
+                                None,
+                                &mut prints,
+                            )
+                            .await
+                        {
+                            GateBuild::Ready(built) => built.r,
+                            _ => None,
+                        }
+                    }
+                },
+            )
+            .await;
+            for gate in &rebuilt {
+                download.live_gates.put(gate);
+            }
+            identity = asked_identity(download.origin, &download.gates);
+        }
+        let known = self.verification.known_names(
+            routing.artist.as_deref().unwrap_or_default(),
+            &identity.artist_ids,
+        );
+        identity.searched_artist_ids = known.searched_ids;
+        if identity.artist_names.is_empty() {
+            identity.artist_names = known.artist_names;
+        }
+        identity
+    }
+
+    /// The import rule, for an origin that keeps the shipped checks and whose own gate carries R
+    /// (a replacement's only when its R is the original's own recording or it is a Wrong version,
+    /// see [`import_r`]): true
     /// when AcoustID's reading names another recording, or one of the file's own labels (read from
     /// `labels`) does, so the file is refused whatever the shipped check said. A confirmed file
     /// the reading cannot settle is marked "version not proven", and carries no recording tags.
@@ -685,12 +1200,7 @@ impl SoulseekDownloadService {
         labels: &LabelSource,
     ) -> bool {
         let track_key = download.song.external_id.clone().unwrap_or_default();
-        let Some(r) = download
-            .gates
-            .first()
-            .and_then(|gate| gate.r.clone())
-            .filter(|r| !r.ids.is_empty())
-        else {
+        let Some(r) = import_r(download.origin, &download.gates, download.import_rule) else {
             return false;
         };
         let Some(answer) = verdict.lookup.as_ref().and_then(|lookup| lookup.answer.clone()) else {
@@ -813,9 +1323,10 @@ impl SoulseekDownloadService {
 impl SoulseekDownloadService {
     /// A0 for a heart's or a play's own heard video: a whole copy of that video's own stream at the
     /// heard format and size, remuxed without re-encoding (AAC in mp4 stays `.m4a`, Opus in webm
-    /// becomes `.opus`) so the library holds the very audio stream that played, then judged with
-    /// its own identity. None when no gate heard a video or no such copy is had now; the error when
-    /// the file waits or a play's is not proven. The shim's MP3 transcode is never this.
+    /// becomes `.opus`), then judged with its own identity. Kept, it lands as that video's audio
+    /// in the server's YouTube download format (`you_tube_audio::heard_in_format`). None when no
+    /// gate heard a video or no such copy is had now; the error when the file waits or a play's is
+    /// not proven.
     pub(crate) async fn heard_stream_copy(
         &self,
         base: &BaseDownloadService,
@@ -824,17 +1335,24 @@ impl SoulseekDownloadService {
         incoming: &str,
     ) -> Option<anyhow::Result<String>> {
         let copies = self.preview_copies.clone()?;
-        let heard: Vec<HeardSource> = download
+        let heard: Vec<(String, HeardRecord)> = download
             .gates
             .iter()
             .filter(|gate| !matches!(gate.reading, HeardReading::NotHeard | HeardReading::AnotherSong))
-            .filter_map(|gate| gate.heard.as_ref())
-            .map(|heard| heard.source.clone())
-            .filter(|source| source.video_id().is_some())
+            .filter_map(|gate| gate.heard.clone().map(|heard| (gate.user.clone(), heard)))
+            .filter(|(_, heard)| heard.source.video_id().is_some())
             .collect();
         let length_known = routing.duration.is_some_and(|s| s > 0);
+        let made_users: Vec<String> = download
+            .gates
+            .iter()
+            .filter(|gate| made_by_octo(gate))
+            .map(|gate| gate.user.clone())
+            .collect();
+        let format = base.settings().current().subsonic.you_tube_download_format;
         let mut busy = false;
-        for source in heard {
+        for (user, record) in heard {
+            let source = record.source.clone();
             let HeardSource::Video {
                 id,
                 itag,
@@ -844,42 +1362,101 @@ impl SoulseekDownloadService {
             else {
                 continue;
             };
-            let copy = match copies.heard_copy(&source).await {
-                crate::services::prefetch::HeardCopy::Ready(copy) => copy,
-                crate::services::prefetch::HeardCopy::Busy => {
-                    busy = true;
-                    continue;
+            let made = record.server_made;
+            // The version Octo plays is the song's video as a play's start takes it now (or, while
+            // that is one the person's imitation may not take, the one it took): one Octo made its
+            // record of before the song moved on is not it.
+            if made && !self.still_made_video(download, &user, id) {
+                info!(
+                    "The song of {} plays another video than {id} now; the keep checks that one",
+                    download.track_id
+                );
+                return Some(Err(AcquisitionHeld {
+                    waiting_for: WaitingFor::NotYetProven,
+                    line: VIDEO_CHANGED.to_string(),
+                    files: Vec::new(),
+                    lidarr: Vec::new(),
+                    users: made_users,
                 }
-                crate::services::prefetch::HeardCopy::Gone => continue,
-            };
-            let Ok(size) = std::fs::metadata(&copy).map(|meta| meta.len()) else {
-                continue;
-            };
-            let kind = copies
-                .copy_facts(id)
-                .filter(|(known, _)| *known == size)
-                .map(|(_, kind)| kind)
-                .unwrap_or_else(|| content_type.clone());
-            let identity = HeardSource::Video {
-                id: id.clone(),
-                size: Some(size),
-                content_type: kind.clone(),
-                itag: *itag,
-            };
-            let Some(remuxed) = remux_audio(&copy, &kind, incoming, id).await else {
-                continue;
+                .into()));
+            }
+            // What is judged, by what identity, and whether it already is in the server's format.
+            let (remuxed, identity, in_format) = if made {
+                // Nobody heard particular bytes of the stream Octo made its record of: any copy of
+                // that very video is it.
+                match self.made_copy(&copies, id, format, incoming).await {
+                    MadeCopy::Here(remuxed, identity) => (remuxed, identity, false),
+                    MadeCopy::Fetched(landed, identity) => (landed, identity, true),
+                    MadeCopy::NotNow => {
+                        busy = true;
+                        continue;
+                    }
+                    MadeCopy::Gone => continue,
+                }
+            } else {
+                let copy = match copies.heard_copy(&source).await {
+                    crate::services::prefetch::HeardCopy::Ready(copy) => copy,
+                    crate::services::prefetch::HeardCopy::Busy => {
+                        busy = true;
+                        continue;
+                    }
+                    crate::services::prefetch::HeardCopy::Gone => continue,
+                };
+                let Ok(size) = std::fs::metadata(&copy).map(|meta| meta.len()) else {
+                    continue;
+                };
+                let kind = copies
+                    .copy_facts(id)
+                    .filter(|(known, _)| *known == size)
+                    .map(|(_, kind)| kind)
+                    .unwrap_or_else(|| content_type.clone());
+                let identity = HeardSource::Video {
+                    id: id.clone(),
+                    size: Some(size),
+                    content_type: kind.clone(),
+                    itag: *itag,
+                };
+                let Some(remuxed) = remux_audio(&copy, &kind, incoming, id).await else {
+                    continue;
+                };
+                (remuxed, identity, false)
             };
             match self
                 .judge_file(base, routing, download, &remuxed, Some(identity), length_known)
                 .await
             {
                 FileJudged::Keep(verdict) => {
-                    info!("Kept the stream of video {id} that played, as it is: {remuxed}");
+                    if made {
+                        info!("Kept video {id}, the version Octo plays, as it is: {remuxed}");
+                    } else {
+                        info!("Kept the stream of video {id} that played, as it is: {remuxed}");
+                    }
+                    // The proof is the video; the file is that video's audio in the server's
+                    // YouTube download format, which a fresh fetch already is.
+                    let landed = if in_format {
+                        remuxed.clone()
+                    } else {
+                        super::you_tube_audio::heard_in_format(
+                            self.youtube.as_ref(),
+                            &remuxed,
+                            id,
+                            format,
+                            incoming,
+                            super::you_tube_audio::FETCH_STALL,
+                        )
+                        .await
+                    };
+                    base.log_step(
+                        download.song.external_id.as_deref().unwrap_or_default(),
+                        acquisition_event_kinds::TRANSFER,
+                        &format!("Saved as {}", super::you_tube_audio::label_of(&landed)),
+                        Some(super::you_tube_audio::saved_how(&landed)),
+                    );
                     download.fetched_from = Some("YouTube".to_string());
                     download.fetched_video = Some(id.clone());
                     verdict.apply_tags_to(&mut download.song);
                     download.song.verification = Some(Box::new(verdict));
-                    return Some(Ok(remuxed));
+                    return Some(Ok(landed));
                 }
                 FileJudged::Hold(held) => return Some(Err(held.into())),
                 FileJudged::NotProven(_) => {
@@ -898,9 +1475,14 @@ impl SoulseekDownloadService {
                 "YouTube does not answer for the heard video of {}; the keep waits for it",
                 download.track_id
             );
+            let line = if download.gates.iter().all(made_by_octo) {
+                KEEP_WAITS_FOR_YOUTUBE_BY_OCTO
+            } else {
+                KEEP_WAITS_FOR_YOUTUBE
+            };
             return Some(Err(AcquisitionHeld {
                 waiting_for: WaitingFor::Shim,
-                line: KEEP_WAITS_FOR_YOUTUBE.to_string(),
+                line: line.to_string(),
                 files: Vec::new(),
                 lidarr: Vec::new(),
                 users: download.gates.iter().map(|gate| gate.user.clone()).collect(),
@@ -908,6 +1490,69 @@ impl SoulseekDownloadService {
             .into()));
         }
         None
+    }
+
+    /// Whether the record Octo made of `video` for `user` is still the version Octo plays for the
+    /// song of `download` ([`DownloadVerificationService::still_made_video`]).
+    fn still_made_video(&self, download: &TrackDownload, user: &str, video: &str) -> bool {
+        let Some(id) = download.song.external_id.as_deref() else {
+            return false;
+        };
+        self.verification.still_made_video(
+            crate::services::soulseek::SoulseekMetadataService::PROVIDER_NAME,
+            id,
+            user,
+            video,
+        )
+    }
+
+    /// A whole copy of the video `id` for a keep of the version Octo plays, whatever its size and
+    /// format: the complete copy here, remuxed into `incoming`; else the video's audio fetched
+    /// once fresh in the server's YouTube download `format` straight into `incoming`, never into
+    /// the copies (every receive bounded by [`super::you_tube_audio::FETCH_STALL`]).
+    async fn made_copy(
+        &self,
+        copies: &PreviewCopies,
+        id: &str,
+        format: YouTubeDownloadFormat,
+        incoming: &str,
+    ) -> MadeCopy {
+        if let Some(copy) = copies.copy_path_of(id, None, None) {
+            let kind = copies
+                .copy_facts(id)
+                .map(|(_, kind)| kind)
+                .unwrap_or_else(|| "audio/mp4".to_string());
+            if let Some(remuxed) = remux_audio(&copy, &kind, incoming, id).await {
+                let identity = HeardSource::Video {
+                    id: id.to_string(),
+                    size: std::fs::metadata(&copy).map(|meta| meta.len()).ok(),
+                    content_type: kind,
+                    itag: None,
+                };
+                return MadeCopy::Here(remuxed, identity);
+            }
+        }
+        match super::you_tube_audio::fetch(
+            self.youtube.as_ref(),
+            id,
+            format,
+            incoming,
+            super::you_tube_audio::FETCH_STALL,
+        )
+        .await
+        {
+            super::you_tube_audio::YouTubeAudio::Saved(landed) => {
+                let identity = HeardSource::Video {
+                    id: id.to_string(),
+                    size: std::fs::metadata(&landed).map(|meta| meta.len()).ok(),
+                    content_type: landed_type(&landed).to_string(),
+                    itag: None,
+                };
+                MadeCopy::Fetched(landed, identity)
+            }
+            super::you_tube_audio::YouTubeAudio::Gone => MadeCopy::Gone,
+            super::you_tube_audio::YouTubeAudio::NotNow => MadeCopy::NotNow,
+        }
     }
 
     /// A person's keep of what their hold kept: the first held file still there lands as it is,
@@ -920,7 +1565,8 @@ impl SoulseekDownloadService {
         base: &BaseDownloadService,
         download: &mut TrackDownload,
     ) -> Option<String> {
-        download.refresh_gates();
+        let routing = self.routing_of(download);
+        download.refresh_settled(routing.as_ref()).await;
         let held = std::mem::take(&mut download.held_files);
         let mut left = held.into_iter().filter(|file| file_exists(file));
         let file = left.next()?;
@@ -982,7 +1628,8 @@ impl SoulseekDownloadService {
         path: &str,
         identity: HeardSource,
     ) -> bool {
-        download.refresh_gates();
+        let routing = self.routing_of(download);
+        download.refresh_settled(routing.as_ref()).await;
         let candidate = HeartCandidate {
             labels: LabelSource::TheFile,
             identity: Some(identity),
@@ -1017,7 +1664,7 @@ impl SoulseekDownloadService {
             let outcome = match &its.verdict {
                 GateVerdict::Accept { .. } => GateOutcome::Accepted,
                 GateVerdict::Hold(waiting) => GateOutcome::Held(*waiting),
-                other => GateOutcome::NotAccepted(not_kept(verdict_words(other).1)),
+                verdict => GateOutcome::NotAccepted(not_kept(verdict_words(verdict, made_by_octo(other)).1)),
             };
             download.ledger.record(&other.user, other.origin, outcome);
             if let GateVerdict::Accept { by, .. } = its.verdict {
@@ -1076,6 +1723,30 @@ pub(crate) async fn remux_audio(
     }
 }
 
+/// A copy of the video a keep of the version Octo plays judges, with the identity it is judged by.
+enum MadeCopy {
+    /// The copy here, remuxed into the incoming folder as it is.
+    Here(String, HeardSource),
+    /// The video's audio fetched fresh, in the server's YouTube download format.
+    Fetched(String, HeardSource),
+    /// YouTube serves the video no more.
+    Gone,
+    /// YouTube did not answer now.
+    NotNow,
+}
+
+/// The media type of a file a YouTube download landed, by its extension.
+fn landed_type(path: &str) -> &'static str {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".opus") || lower.ends_with(".webm") {
+        "audio/webm"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else {
+        "audio/mp4"
+    }
+}
+
 /// Moves a file into the one hold path, `<download>/.octo-incoming/held/<song>/`, which no sweep
 /// touches. A file already there stays. None when it cannot be moved.
 pub(crate) fn move_to_hold(base: &BaseDownloadService, song: &Song, path: &str) -> Option<String> {
@@ -1107,4 +1778,71 @@ pub(crate) fn move_to_hold(base: &BaseDownloadService, song: &Song, path: &str) 
 /// stand-in.
 pub(crate) fn not_proven() -> anyhow::Error {
     PlayOutcome::NotProven.into()
+}
+
+#[cfg(test)]
+mod made_words_tests {
+    use octo_core::fingerprint::heart_gate::{Acceptance, TagClaim};
+
+    use super::*;
+
+    /// Every word a gate whose record Octo made leaves in the downloads log, and every line it
+    /// holds with, is told by the version Octo plays: none says the person heard anything or calls
+    /// the song a preview.
+    #[test]
+    fn server_made_verdicts_never_say_you_heard() {
+        let mut verdicts: Vec<GateVerdict> = [
+            Acceptance::HeardAudio,
+            Acceptance::Sound,
+            Acceptance::HeardMaster,
+            Acceptance::SameTake,
+        ]
+        .into_iter()
+        .map(|by| GateVerdict::Accept {
+            by,
+            tags: TagClaim::AsHeard,
+        })
+        .collect();
+        verdicts.extend(
+            [
+                Refusal::DiffersFromHeard,
+                Refusal::Label,
+                Refusal::AnotherRecording,
+                Refusal::NoEntry,
+                Refusal::Unknown,
+                Refusal::Unreadable,
+            ]
+            .into_iter()
+            .map(GateVerdict::Refuse),
+        );
+        verdicts.push(GateVerdict::Undecided(Undecided::KeepHeardCopy));
+        verdicts.push(GateVerdict::Undecided(Undecided::NotYetProven));
+        verdicts.push(GateVerdict::Hold(WaitingFor::Shim));
+        let mut lines: Vec<&str> = vec![
+            ONLY_THE_VERSION_OCTO_PLAYS,
+            LANDED_IS_OCTO_PLAYS,
+            LANDED_NOT_OCTO_PLAYS,
+            KEEP_WAITS_FOR_YOUTUBE_BY_OCTO,
+            VIDEO_CHANGED,
+        ];
+        for verdict in &verdicts {
+            let (step, why) = verdict_words(verdict, true);
+            lines.push(step);
+            lines.push(why);
+        }
+        for waiting in [
+            WaitingFor::NotYetProven,
+            WaitingFor::AcoustIdOff,
+            WaitingFor::SoundUnread,
+            WaitingFor::Shim,
+        ] {
+            lines.push(waiting_line_for(waiting, true));
+        }
+        for line in lines {
+            let lower = line.to_lowercase();
+            for said in ["you heard", "you hear", "what played", "preview", "\u{2014}"] {
+                assert!(!lower.contains(said), "{line:?} says {said:?}");
+            }
+        }
+    }
 }

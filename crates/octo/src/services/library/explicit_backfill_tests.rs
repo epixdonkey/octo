@@ -236,7 +236,78 @@ async fn apply_writes_explicit_and_clean_in_place_journals_each_and_undo_takes_t
             .is_empty()
     );
     assert!(!worker.can_undo());
-    assert_eq!(worker.current().written, 2);
+    assert_eq!(worker.current().written, 2, "nothing read as changed since");
+}
+
+#[tokio::test]
+async fn apply_writes_a_file_whose_time_the_mount_cut_to_the_second_since_the_preview() {
+    let root = Root::new();
+    let america = root.flac("america.flac", "Logic", "America");
+    let set = |time: std::time::SystemTime| {
+        std::fs::File::options()
+            .write(true)
+            .open(&america)
+            .and_then(|f| f.set_modified(time))
+            .expect("touched");
+    };
+    let whole = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_795_760_551);
+    set(whole + std::time::Duration::from_millis(570));
+    let (worker, _, _) = root.worker(&[(&america, "")]);
+    worker
+        .run_to_end(ExplicitBackfillRequest::of(ExplicitBackfillMode::Preview))
+        .await;
+    // Uploaded since the preview: the same file, its time now the whole second.
+    set(whole);
+
+    worker
+        .run_to_end(ExplicitBackfillRequest::new(
+            ExplicitBackfillMode::Apply,
+            "winters",
+        ))
+        .await;
+
+    assert_eq!(advisory_of(&america), Some(1));
+    assert_eq!(worker.current().left_alone, 0);
+}
+
+#[tokio::test]
+async fn undo_leaves_alone_a_mark_someone_changed_within_the_same_second_at_the_same_size() {
+    let root = Root::new();
+    let america = root.flac("america.flac", "Logic", "America");
+    let (worker, _, _) = root.worker(&[(&america, "")]);
+    worker
+        .run_to_end(ExplicitBackfillRequest::of(ExplicitBackfillMode::Preview))
+        .await;
+    worker
+        .run_to_end(ExplicitBackfillRequest::new(
+            ExplicitBackfillMode::Apply,
+            "winters",
+        ))
+        .await;
+    assert_eq!(advisory_of(&america), Some(1));
+    // Someone marks it clean: the same size, and the time put back to Octo's stamp.
+    let (size, time) = {
+        let metadata = std::fs::metadata(&america).expect("there");
+        (metadata.len(), metadata.modified().expect("a time"))
+    };
+    {
+        let mut file = TagFile::open(&america).expect("opens");
+        octo_media::tags::tag_writer_extras::set_advisory(&mut file, Some(2));
+        file.save().expect("saved");
+    }
+    std::fs::File::options()
+        .write(true)
+        .open(&america)
+        .and_then(|f| f.set_modified(time))
+        .expect("touched");
+    assert_eq!(std::fs::metadata(&america).expect("there").len(), size);
+
+    worker
+        .run_to_end(ExplicitBackfillRequest::of(ExplicitBackfillMode::Undo))
+        .await;
+
+    assert_eq!(advisory_of(&america), Some(2), "their mark stays");
+    assert_eq!(worker.current().left_alone, 1);
 }
 
 /// Port fix: the walk the marking falls back to when Navidrome cannot list the songs leaves the
@@ -287,6 +358,76 @@ async fn the_songs_looked_at_leave_the_trash_out() {
     };
     assert_eq!(names(&walked), ["Song"]);
     assert_eq!(names(&listed), ["Song"]);
+}
+
+/// A song list Navidrome stopped giving part way is not the library: the marking walks the music
+/// folder instead of marking only the songs the first page named.
+/// Fails without: `explicit_backfill.rs`, `navidrome_song_list.rs`.
+#[tokio::test]
+async fn a_song_list_navidrome_stopped_giving_part_way_is_not_used_and_the_folder_is_walked() {
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let root = Root::new();
+    let music = root.dir.path().join("music");
+    std::fs::create_dir_all(&music).expect("made");
+    std::fs::write(music.join("Listed.flac"), flac()).expect("written");
+    std::fs::write(music.join("Unlisted.flac"), flac()).expect("written");
+    let server = MockServer::start().await;
+    let mut page: Vec<serde_json::Value> = (0..999)
+        .map(|at| serde_json::json!({ "id": format!("gone{at}"), "path": format!("Gone/{at}.flac") }))
+        .collect();
+    page.push(serde_json::json!({ "id": "listed", "path": "Listed.flac" }));
+    Mock::given(method("GET"))
+        .and(path("/api/song"))
+        .and(query_param("_start", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(page))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/song"))
+        .and(query_param("_start", "999"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .mount(&server)
+        .await;
+    let settings = AppSettings {
+        subsonic: octo_core::settings::SubsonicSettings {
+            url: Some(server.uri()),
+            auto_detect_download_path: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let store = Arc::new(SettingsStore::for_tests(settings));
+    store.set_raw("Library:DownloadPath", Some(&music.to_string_lossy()));
+    let identity = Arc::new(NavidromeIdentityService::new(
+        store.clone(),
+        reqwest::Client::new(),
+    ));
+    identity.capture_login(
+        br#"{"token":"jwt-1","isAdmin":true,"username":"admin","subsonicToken":"tok","subsonicSalt":"salt"}"#,
+    );
+    let worker = ExplicitBackfill::new(
+        Arc::new(ExplicitBackfillStore::new(None)),
+        Arc::new(TagEditJournal::new(None)),
+        Arc::new(FakeCatalog::default()),
+        store,
+        ExplicitBackfillServices {
+            identity: Some(identity),
+            http: Some(reqwest::Client::new()),
+            library: None,
+        },
+    );
+
+    let songs = worker
+        .songs(&CancellationToken::new())
+        .await
+        .ok()
+        .expect("listed");
+
+    let mut names: Vec<String> = songs.iter().map(|(song, _)| file_stem(&song.path)).collect();
+    names.sort();
+    assert_eq!(names, ["Listed", "Unlisted"]);
 }
 
 fn navidrome_entry(path: &Path) -> NavidromeSongEntry {

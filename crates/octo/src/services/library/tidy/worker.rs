@@ -56,8 +56,9 @@ use crate::services::library::library_action_quarantine::LibraryActionQuarantine
 use crate::services::library::library_tag_edits::TagEditJournal;
 use crate::services::library::library_walk;
 use crate::services::library::library_write_gate::{LibraryJob, LibraryWriteGate};
-use crate::services::library::navidrome_song_list::NavidromeSongEntry;
+use crate::services::library::navidrome_song_list::SongList;
 use crate::services::library::notice_queue::NoticeQueue;
+use crate::services::library::stamp_written::{StampTarget, Stamper, same_second_time, time_of};
 use crate::services::lidarr::LidarrClient;
 use crate::services::lidarr::lidarr_pending_albums::LidarrPendingAlbums;
 use crate::services::local::scan_wait::{self, ScanWaitError, ScanWaitTiming};
@@ -88,7 +89,7 @@ pub struct TidyRequest {
 }
 
 /// Navidrome's song list by full path, for the check after the moves.
-pub type ListSongs = Arc<dyn Fn() -> BoxFuture<'static, HashMap<String, NavidromeSongEntry>> + Send + Sync>;
+pub type ListSongs = Arc<dyn Fn() -> BoxFuture<'static, SongList> + Send + Sync>;
 
 /// What the tidy reaches besides its store and journal. A service left out is one the run copes
 /// without; the library is needed for an apply.
@@ -160,6 +161,8 @@ pub struct TidyWorker {
     /// How long the job lets the gate go before it asks again for family pool files another
     /// change is working on.
     pool_retry: Mutex<Duration>,
+    /// Gives the files the tidy re-tags, and puts back, their time.
+    stamper: Mutex<Stamper>,
 }
 
 impl TidyWorker {
@@ -196,7 +199,17 @@ impl TidyWorker {
             #[cfg(test)]
             playlist_walk_hook: Mutex::new(None),
             pool_retry: Mutex::new(Duration::from_secs(5)),
+            stamper: Mutex::new(Stamper::default()),
         }
+    }
+
+    /// Stamps the files this job writes with `stamper` instead of the system clock (tests).
+    pub fn use_stamper(&self, stamper: Stamper) {
+        *self.stamper.lock() = stamper;
+    }
+
+    fn stamper(&self) -> Stamper {
+        self.stamper.lock().clone()
     }
 
     /// How long the job lets the gate go before it asks again for family pool files another
@@ -236,6 +249,12 @@ impl TidyWorker {
 
     pub fn journal(&self) -> &Arc<TidyJournal> {
         &self.journal
+    }
+
+    /// The trash whose notes a move follows.
+    #[cfg(test)]
+    pub(crate) fn quarantine(&self) -> Option<&Arc<LibraryActionQuarantine>> {
+        self.services.quarantine.as_ref()
     }
 
     pub fn is_running(&self) -> bool {
@@ -710,12 +729,17 @@ impl TidyWorker {
             if let Some(stop) = self.should_stop(stopping) {
                 return Some(stop);
             }
-            let (journal, retag_for_write, run_id) =
-                (self.journal.clone(), retag.clone(), work.run_id.clone());
-            let outcome =
-                tokio::task::spawn_blocking(move || retag_file(&retag_for_write, &run_id, &journal))
-                    .await
-                    .unwrap_or_else(|panic| Outcome::Failed(panic.to_string()));
+            let (journal, retag_for_write, run_id, stamper) = (
+                self.journal.clone(),
+                retag.clone(),
+                work.run_id.clone(),
+                self.stamper(),
+            );
+            let outcome = tokio::task::spawn_blocking(move || {
+                retag_file(&retag_for_write, &run_id, &journal, &stamper)
+            })
+            .await
+            .unwrap_or_else(|panic| Outcome::Failed(panic.to_string()));
             match outcome {
                 Outcome::Done => {
                     in_a_row = 0;
@@ -1019,11 +1043,17 @@ impl TidyWorker {
         &self,
         files: &[String],
         moved: &[(String, String)],
-        before: HashMap<String, NavidromeSongEntry>,
+        before: SongList,
         library: &dyn ILocalLibraryService,
         stopping: &CancellationToken,
     ) {
-        if before.is_empty() {
+        // A list read in part cannot show a song Navidrome lost: say so, and check nothing.
+        if before.asked && !before.whole {
+            self.store
+                .update(|run| run.errors.push(SONG_LIST_AROUND_MOVES.to_string()));
+            return;
+        }
+        if before.songs.is_empty() {
             return;
         }
         self.store
@@ -1042,17 +1072,25 @@ impl TidyWorker {
             return;
         }
         let now = self.list_songs().await;
+        if now.asked && !now.whole {
+            self.store
+                .update(|run| run.errors.push(SONG_LIST_AROUND_MOVES.to_string()));
+            return;
+        }
         let root = self.music_root();
         for file in files {
-            let Some(was) = before.get(file) else {
+            let Some(was) = before.songs.get(file) else {
                 continue;
             };
             let target = final_path(file, moved);
             if target == *file {
                 continue;
             }
-            let lost = now.get(file).is_some_and(|entry| entry.missing);
-            let new_id = match (now.get(&target).and_then(|e| e.id.as_deref()), was.id.as_deref()) {
+            let lost = now.songs.get(file).is_some_and(|entry| entry.missing);
+            let new_id = match (
+                now.songs.get(&target).and_then(|e| e.id.as_deref()),
+                was.id.as_deref(),
+            ) {
                 (Some(now_id), Some(was_id)) => now_id != was_id,
                 _ => false,
             };
@@ -1066,10 +1104,10 @@ impl TidyWorker {
         }
     }
 
-    async fn list_songs(&self) -> HashMap<String, NavidromeSongEntry> {
+    async fn list_songs(&self) -> SongList {
         match &self.services.list_songs {
             Some(list) => list().await,
-            None => HashMap::new(),
+            None => SongList::not_asked(),
         }
     }
 
@@ -1400,7 +1438,7 @@ fn write_tags(file: &mut TagFile, from: &TidyTags, to: &TidyTags) {
     }
 }
 
-fn retag_file(retag: &TidyRetag, run_id: &str, journal: &TidyJournal) -> Outcome {
+fn retag_file(retag: &TidyRetag, run_id: &str, journal: &TidyJournal, stamper: &Stamper) -> Outcome {
     let mut file = match TagFile::open(&retag.path) {
         Ok(file) => file,
         Err(failure) => {
@@ -1428,13 +1466,18 @@ fn retag_file(retag: &TidyRetag, run_id: &str, journal: &TidyJournal) -> Outcome
     if let Err(failure) = journal.append(&entry) {
         return Outcome::JournalFailed(failure.to_string());
     }
+    let time_before = time_of(Path::new(&retag.path));
     write_tags(&mut file, &retag.before, &retag.after);
     if let Err(failure) = file.save() {
         return Outcome::Failed(failure.to_string());
     }
-    let Some((size, modified)) = stamp_of(&retag.path) else {
+    // The tag library has closed the file: its time is set before anything else, and the
+    // journal keeps the file as the stamp left it.
+    let stamped = stamper.stamp(StampTarget::Path, Path::new(&retag.path), time_before);
+    if stamped.file_state() == (0, 0) && stamp_of(&retag.path).is_none() {
         return Outcome::Failed("It could not be read after it was written.".to_string());
-    };
+    }
+    let (size, modified) = stamped.file_time();
     let stamp = TidyJournalEntry::Stamp {
         path: retag.path.clone(),
         size,
@@ -1500,8 +1543,9 @@ fn move_folder(
         let Some((size, modified)) = stamp_of(file) else {
             return Outcome::Held("A song in it could not be read.".to_string());
         };
+        // The size exactly; the time at whole seconds, as the library's mount keeps it.
         if let Some(stamp) = stamps.get(file)
-            && *stamp != (size, modified)
+            && (stamp.0 != size || !same_second_time(Some(stamp.1.into()), Some(modified.into())))
         {
             return Outcome::Held(
                 "A song in it changed after Octo re-tagged it. Resume once Navidrome has scanned it."
@@ -1763,6 +1807,8 @@ const ROW_CHANGED: &str = "Its songs changed since the preview. Preview again.";
 const LIDARR_SILENT: &str =
     "Lidarr did not answer, so Octo cannot tell which songs Lidarr keeps. Preview again once it answers.";
 const LIDARR_SILENT_APPLY: &str = "Lidarr did not answer, so Octo cannot tell which songs Lidarr keeps, and nothing was moved. Apply again once it answers.";
+/// Said beside the scan-not-finished line when a list of Navidrome's songs was asked for and not read whole.
+const SONG_LIST_AROUND_MOVES: &str = "Octo could not read Navidrome's song list around the moves, so it could not check that every song kept its place.";
 const LIDARR_HERE_NOW: &str = "Lidarr keeps a song here now.";
 const FOLDER_HELD: &str = "Its folder could not be moved, so this song stays where it is.";
 const SCANNING: &str = "Navidrome was scanning or did not answer. Resume once it is idle.";
@@ -3646,7 +3692,8 @@ impl TidyWorker {
                 continue;
             };
             let shown = path.clone();
-            let outcome = tokio::task::spawn_blocking(move || restore_tags(&path, &before, &after))
+            let stamper = self.stamper();
+            let outcome = tokio::task::spawn_blocking(move || restore_tags(&path, &before, &after, &stamper))
                 .await
                 .unwrap_or_else(|panic| Outcome::Failed(panic.to_string()));
             match outcome {
@@ -3771,7 +3818,7 @@ fn stem_of(path: &str) -> String {
 
 /// Puts a file's artist tags back, only while they are still the ones the tidy wrote: a
 /// different file now at that path, or tags someone edited since, are never overwritten.
-fn restore_tags(path: &str, before: &TidyTags, after: &TidyTags) -> Outcome {
+fn restore_tags(path: &str, before: &TidyTags, after: &TidyTags, stamper: &Stamper) -> Outcome {
     let mut file = match TagFile::open(path) {
         Ok(file) => file,
         Err(_) if !Path::new(path).exists() => {
@@ -3788,9 +3835,13 @@ fn restore_tags(path: &str, before: &TidyTags, after: &TidyTags) -> Outcome {
             "Its artist tags are not the ones the tidy wrote, so they are left as they are.".to_string(),
         );
     }
+    let time_before = time_of(Path::new(path));
     write_tags(&mut file, after, before);
     match file.save() {
-        Ok(()) => Outcome::Done,
+        Ok(()) => {
+            stamper.stamp(StampTarget::Path, Path::new(path), time_before);
+            Outcome::Done
+        }
         Err(failure) => Outcome::Failed(failure.to_string()),
     }
 }

@@ -15,6 +15,7 @@ pub mod http_client_factory;
 pub mod i_download_service;
 pub mod i_music_metadata_service;
 pub mod imports;
+pub(crate) mod journal_lines;
 pub mod last_fm;
 pub mod library;
 pub mod lidarr;
@@ -40,3 +41,8 @@ pub mod you_tube;
 pub(crate) mod test_audio;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
+pub(crate) mod v2026_11_15;
+
+#[cfg(test)]
+mod source_pin_tests;

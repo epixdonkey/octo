@@ -831,6 +831,23 @@ fn plain_row(id: &str, artist: &str, title: &str, seconds: i32) -> LibrarySongRo
 }
 
 #[test]
+fn the_lookup_of_a_200k_row_library_by_id_and_file_name_holds_under_8_mb() {
+    // Empty titles: the rows go to the lookup and to no title or match index.
+    let rows = (0..200_000).map(|at| LibrarySongRow {
+        id: format!("nd-{at}"),
+        path: format!("Artist {at}/Album/Song {at}.flac"),
+        ..Default::default()
+    });
+    let index = LibraryAlbumIndex::new(rows);
+    assert!(index.row_by_id("nd-199999").is_some());
+    let lookup = index.lookup.get().expect("built by the first question");
+    // The heap bytes of the two boxed slices exactly.
+    let bytes = std::mem::size_of_val(&*lookup.by_id) + std::mem::size_of_val(&*lookup.by_name);
+    assert_eq!(bytes, 200_000 * 16 * 2);
+    assert!(bytes < 8 * 1024 * 1024, "{bytes} bytes");
+}
+
+#[test]
 fn a_catalog_credit_written_last_name_first_finds_the_librarys_song() {
     let index = LibraryAlbumIndex::new([plain_row("1", "Luis Fonsi", "Despacito", 229)]);
     let found = |artist: &str, seconds: i32| {
@@ -849,5 +866,45 @@ fn a_catalog_title_a_typo_away_is_not_the_librarys_song() {
         index
             .find("Beleiver", Some("Imagine Dragons"), Some(204), &[], None)
             .is_none()
+    );
+}
+
+/// An album Apple's catalog listed while Deezer was quiet is left uncounted while Deezer answers
+/// searches (its tracklist would ask Apple again); a Deezer album is always asked for, and an
+/// Apple album is asked for while Apple answers the searches.
+#[tokio::test]
+async fn quiet_deezer_an_apple_coded_album_is_left_uncounted_unless_apple_answers_searches() {
+    use crate::services::metadata::race_rig::{HANS_ZIMMER, Rig, apple_coded};
+    use crate::services::soulseek::ExternalIdRegistry;
+    use octo_core::soulseek::{RoutingKind, SoulseekRouting};
+
+    let rig = Rig::quick().await;
+    let ids = ExternalIdRegistry::in_memory();
+    let album = |catalog_id: String| {
+        let id = ids.register(SoulseekRouting {
+            kind: RoutingKind::Album,
+            artist: Some("Hans Zimmer".into()),
+            album: Some(catalog_id.clone()),
+            external_album_id: Some(catalog_id),
+            ..Default::default()
+        });
+        Album {
+            id,
+            ..Default::default()
+        }
+    };
+    let apple = album(apple_coded(HANS_ZIMMER));
+    let deezer = album("185320622".to_string());
+
+    assert_eq!(catalog_album_id(&ids, &rig.service, &apple), None);
+    assert_eq!(
+        catalog_album_id(&ids, &rig.service, &deezer).as_deref(),
+        Some("185320622")
+    );
+
+    rig.unreachable().await;
+    assert_eq!(
+        catalog_album_id(&ids, &rig.service, &apple),
+        Some(apple_coded(HANS_ZIMMER))
     );
 }

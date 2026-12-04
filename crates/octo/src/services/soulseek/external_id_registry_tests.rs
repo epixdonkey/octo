@@ -22,6 +22,101 @@ fn album(artist: &str, album: &str, deezer: Option<&str>) -> SoulseekRouting {
     }
 }
 
+fn proven(video: &str) -> ProvenIds {
+    ProvenIds {
+        video: video.into(),
+        recording: Some("4416d38e-0f68-4c75-93b9-c1a793fccb49".into()),
+        artist_ids: vec!["b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d".into()],
+        isrcs: vec!["GBAYE0601465".into()],
+    }
+}
+
+fn heard_of(video: &str) -> HeardRecord {
+    HeardRecord {
+        heard_at: chrono::Utc::now(),
+        source: octo_core::fingerprint::heart_gate::HeardSource::Video {
+            id: video.into(),
+            size: Some(10),
+            content_type: "audio/mp4".into(),
+            itag: None,
+        },
+        sample_id: None,
+        seconds: None,
+        server_made: false,
+    }
+}
+
+/// The proven ids a row of the song `id` carries, read the way the response builder reads them.
+fn row_proven(registry: &ExternalIdRegistry, id: &str) -> Option<ProvenIds> {
+    octo_subsonic::subsonic_response_builder::IdRegistry::row_facts(registry, id).proven
+}
+
+/// The proven ids are written only for the video the song plays, and reach rows only while it
+/// still plays it: a new pin lets them go.
+#[test]
+fn proven_ids_on_outside_rows() {
+    let registry = ExternalIdRegistry::in_memory();
+    let id = registry.register(song("The Beatles", "Help!"));
+    registry.set_you_tube_id(&id, "AAAAAAAAAA1");
+    assert!(
+        !registry.set_proven(&id, proven("BBBBBBBBBB2")),
+        "only for the video the song plays"
+    );
+    assert!(registry.set_proven(&id, proven("AAAAAAAAAA1")));
+    assert_eq!(registry.proven_now(&id), Some(proven("AAAAAAAAAA1")));
+    assert_eq!(
+        registry.proven_for_stream(&id, "AAAAAAAAAA1"),
+        Some(proven("AAAAAAAAAA1"))
+    );
+    assert_eq!(registry.proven_for_stream(&id, "BBBBBBBBBB2"), None);
+    assert_eq!(
+        row_proven(&registry, &id),
+        Some(proven("AAAAAAAAAA1")),
+        "its rows carry them"
+    );
+
+    registry.set_you_tube_id(&id, "BBBBBBBBBB2");
+    assert_eq!(
+        registry.proven_now(&id),
+        None,
+        "nothing is sent once it plays another video"
+    );
+    assert_eq!(row_proven(&registry, &id), None, "nor on its rows");
+    registry.set_you_tube_id(&id, "AAAAAAAAAA1");
+    assert_eq!(registry.proven_now(&id), None, "the proof went with the pin");
+}
+
+/// A song minted again keeps its proof while it plays the proven video; a listen carries the ids
+/// only when what the listener heard is that video.
+#[test]
+fn proven_survives_remint_and_reaches_rows() {
+    let registry = ExternalIdRegistry::in_memory();
+    let id = registry.register(song("The Beatles", "Help!"));
+    registry.set_you_tube_id(&id, "AAAAAAAAAA1");
+    assert!(registry.set_proven(&id, proven("AAAAAAAAAA1")));
+
+    let again = registry.register(song("The Beatles", "Help!"));
+
+    assert_eq!(registry.proven_now(&again), Some(proven("AAAAAAAAAA1")));
+    assert_eq!(row_proven(&registry, &again), Some(proven("AAAAAAAAAA1")));
+    assert!(registry.remember_heard(&again, "anna", heard_of("AAAAAAAAAA1"), None));
+    assert_eq!(
+        registry.proven_for_listen(&again, "anna"),
+        Some(proven("AAAAAAAAAA1"))
+    );
+    assert!(registry.remember_heard(&again, "ede", heard_of("CCCCCCCCCC3"), None));
+    assert_eq!(
+        registry.proven_for_listen(&again, "ede"),
+        None,
+        "ede heard another video"
+    );
+    assert_eq!(
+        registry.proven_for_listen(&again, "bob"),
+        None,
+        "bob heard nothing"
+    );
+}
+
 fn temp_path(name: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().expect("a temp dir");
     let path = dir.path().join(name);
@@ -767,6 +862,8 @@ fn heard_video(video: &str, minute: u32) -> HeardRecord {
             itag: None,
         },
         sample_id: None,
+        seconds: None,
+        server_made: false,
     }
 }
 
@@ -883,7 +980,7 @@ fn a_heard_video_swapped_away_and_refused_for_the_song_is_still_what_was_heard()
     });
     registry.remember_heard(&id, "brandon", heard_video("heard", 1), None);
     // The re-check swaps the video away at the next play's first byte...
-    assert!(registry.set_pending_video(&id, "heard", "better"));
+    assert!(registry.set_pending_video(&id, "heard", "better", None));
     let routing = registry.lookup(&id).expect("known");
     registry.apply_pending_video(&routing);
     // ...and a YouTube download then refuses it for the song as another take.
@@ -959,6 +1056,32 @@ fn a_heard_record_is_told_to_every_listener_once_stored() {
     assert_eq!(*told.lock(), [(short, "brandon".to_string())]);
 }
 
+/// A record Octo made itself is never kept by id, never told to a listener, and never marks the
+/// person's context played.
+#[test]
+fn the_registry_refuses_an_imitation() {
+    let registry = ExternalIdRegistry::in_memory();
+    let told: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = told.clone();
+    registry.on_heard(Arc::new(move |_, user, _| seen.lock().push(user.to_string())));
+    let id = registry.register(song("The Beatles", "Yesterday"));
+    registry.remember_context(&id, context("brandon", "OctoPlayer", "302127"));
+    let mut made = heard_video("vid-y", 4);
+    made.server_made = true;
+    assert!(!registry.remember_heard(
+        &id,
+        "brandon",
+        made,
+        Some(PlayedMark {
+            client: Some("OctoPlayer".into()),
+            catalog_album_id: None,
+        })
+    ));
+    assert!(registry.heard_by(&id, "brandon").is_none());
+    assert!(registry.contexts(&id)[0].played_at.is_none());
+    assert!(told.lock().is_empty());
+}
+
 #[test]
 fn a_play_marks_the_users_context_from_the_same_client_played() {
     let registry = ExternalIdRegistry::in_memory();
@@ -992,4 +1115,29 @@ fn a_song_routing_never_takes_the_catalogs_album_id_from_an_older_copy() {
         registry.lookup(&id).expect("known").lock().external_album_id,
         None
     );
+}
+
+#[test]
+fn the_pin_hook_hears_each_new_pin_outside_the_registrys_locks() {
+    let registry = Arc::new(ExternalIdRegistry::in_memory());
+    let told: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (into, weak) = (Arc::clone(&told), Arc::downgrade(&registry));
+    registry.on_pinned(Arc::new(move |id: &str| {
+        if let Some(registry) = weak.upgrade() {
+            assert!(
+                registry.lru.try_lock().is_some(),
+                "told outside the registry's lock"
+            );
+            let routing = registry.peek(id).expect("registered");
+            assert!(routing.0.try_lock().is_some(), "told outside the routing's lock");
+        }
+        into.lock().push(id.to_string());
+    }));
+    let one = registry.register(song("A", "One"));
+    let two = registry.register(song("A", "Two"));
+    assert!(registry.set_you_tube_id(&one, "v1"));
+    assert!(registry.remember_hit(&two, "v2", &StreamFacts::default()));
+    // The same video again is no new pin.
+    assert!(registry.remember_hit(&two, "v2", &StreamFacts::default()));
+    assert_eq!(*told.lock(), [one, two]);
 }

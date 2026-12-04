@@ -10,7 +10,8 @@ use octo_core::fingerprint::acoust_id_client::AcoustIdAnswer;
 use octo_core::fingerprint::heart_gate::{
     Acceptance, AcquisitionOrigin, HeardRecording, HeartGate, WaitingFor,
 };
-use octo_core::fingerprint::verification::{SongName, is_same_song, read_answer};
+use octo_core::fingerprint::name_check::SongSays;
+use octo_core::fingerprint::verification::{SongName, read_answer, song_says};
 use octo_core::settings::DownloadSource;
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, watch};
@@ -169,9 +170,30 @@ impl std::fmt::Debug for GateLedger {
 pub struct SharedGates(Option<Arc<Mutex<Vec<HeartGate>>>>);
 
 impl SharedGates {
+    /// A request's gates, for tests that build a download without the queue.
+    #[cfg(test)]
+    pub fn of(gates: Vec<HeartGate>) -> SharedGates {
+        SharedGates(Some(Arc::new(Mutex::new(gates))))
+    }
+
     /// Every gate of the request now, or None for a place built without a request.
     pub fn current(&self) -> Option<Vec<HeartGate>> {
         self.0.as_ref().map(|gates| gates.lock().clone())
+    }
+
+    /// Puts `gate` in the place of the request's gate of the same person and origin, when the
+    /// request has one.
+    pub fn put(&self, gate: &HeartGate) {
+        let Some(gates) = &self.0 else {
+            return;
+        };
+        if let Some(known) = gates
+            .lock()
+            .iter_mut()
+            .find(|known| known.origin == gate.origin && eq_ignore_case(known.user.trim(), gate.user.trim()))
+        {
+            *known = gate.clone();
+        }
     }
 }
 
@@ -189,6 +211,36 @@ impl std::fmt::Debug for SharedGates {
     }
 }
 
+/// Whether someone who wants a request's file in the shared library has asked for it, as it stands
+/// now, shared with the download that runs the request: one who joins after the download started
+/// makes it a download for the shared library all the same. A handle is where this is read from,
+/// never part of what a place asks for, so any two compare equal.
+#[derive(Clone, Default)]
+pub struct SharedWanted(Option<Arc<AtomicBool>>);
+
+impl SharedWanted {
+    /// Whether the shared library wants the file now; never for a place built without a request.
+    pub fn now(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|wanted| wanted.load(Ordering::SeqCst))
+    }
+}
+
+impl PartialEq for SharedWanted {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for SharedWanted {}
+
+impl std::fmt::Debug for SharedWanted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SharedWanted").field(&self.now()).finish()
+    }
+}
+
 /// What a Wrong song or Wrong version replacement refuses by sound, from its original's own
 /// AcoustID answer, read once before the download.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,9 +248,17 @@ pub enum SoundDeny {
     /// The original reads clearly as one recording: a file whose dominant recording is it, or one
     /// of its same-note duplicates, is the original again.
     Recordings(HeardRecording),
-    /// A Wrong song whose original reads ambiguous: a file whose dominant recording is that song
-    /// at all is the wrong song again.
-    Song(SongName),
+    /// A Wrong song whose original reads ambiguous: a file whose dominant recording is the
+    /// original's own (its dominant recording, or one MusicBrainz files under that recording's
+    /// codes with its note) is the original again, whatever its names; one whose names say it is
+    /// the original's song ([`SongSays::Same`]) is the wrong song again. A file whose names cannot
+    /// tell stands.
+    Song {
+        /// The original's dominant recording first, then its same-note duplicates.
+        recordings: Vec<String>,
+        /// The song that recording is.
+        song: SongName,
+    },
 }
 
 /// Why a replacement is refused for being its original's recording again, as the rest of a
@@ -219,7 +279,13 @@ impl SoundDeny {
                     .iter()
                     .any(|id| id.eq_ignore_ascii_case(&dominant.id)))
             .then_some(SAME_RECORDING_AGAIN),
-            SoundDeny::Song(song) => is_same_song(&dominant.song(), song).then_some(SAME_SONG_AGAIN),
+            SoundDeny::Song { recordings, song } => {
+                if recordings.iter().any(|id| id.eq_ignore_ascii_case(&dominant.id)) {
+                    Some(SAME_RECORDING_AGAIN)
+                } else {
+                    (song_says(&dominant.song(), song) == SongSays::Same).then_some(SAME_SONG_AGAIN)
+                }
+            }
         }
     }
 }
@@ -331,6 +397,8 @@ pub struct AcquisitionPlace {
     pub gates: Vec<HeartGate>,
     /// The request's gates as they stand when a file is judged, joiners' included.
     pub live_gates: SharedGates,
+    /// Whether someone who wants the file in the shared library has joined the request since.
+    pub live_shared: SharedWanted,
     /// The files a resumed hold held in the one hold path, which the download checks first.
     pub held_files: Vec<String>,
     /// Those of `held_files` Lidarr brought, each with where its labels are read from.
@@ -339,6 +407,11 @@ pub struct AcquisitionPlace {
     pub ledger: GateLedger,
     /// What a replacement refuses by its original's sound.
     pub deny: Option<SoundDeny>,
+    /// The import rule holds a replacement's file to its own gate's R.
+    pub import_rule: bool,
+    /// The length the download is checked against as its queuer stated it (a replacement's
+    /// own), ahead of any gate's or the catalog's.
+    pub expected_seconds: Option<u32>,
     /// The person keeps it anyway: the download lands a file its hold kept, as it is, or the very
     /// audio they heard, marked "kept by you, version not proven", and searches for nothing.
     pub keep_anyway: bool,
@@ -402,8 +475,8 @@ pub struct AcquisitionRequest {
     /// Case-insensitive, first spelling kept (`ConcurrentDictionary` with `OrdinalIgnoreCase`).
     requested_by: Mutex<Vec<String>>,
 
-    /// Someone wants this file in the shared library.
-    shared_wanted: AtomicBool,
+    /// Someone wants this file in the shared library; shared with the download that runs it.
+    shared_wanted: Arc<AtomicBool>,
     /// Members who want this file in their own library, first spelling kept.
     pool_members: Mutex<Vec<String>>,
     /// Only a real FLAC file will do.
@@ -424,6 +497,10 @@ pub struct AcquisitionRequest {
     joiners: Mutex<Vec<GatedJoiner>>,
     /// What a replacement refuses by its original's sound.
     pub deny: Option<SoundDeny>,
+    /// The import rule holds a replacement's file to its own gate's R.
+    pub import_rule: bool,
+    /// The length its queuer stated for the download (a replacement's own).
+    pub expected_seconds: Option<u32>,
     /// A person's keep. Only another keep of the same person shares its download.
     keep_anyway: bool,
     /// Whose keep it is: the people of its gates, a file it lands counted as kept for them alone.
@@ -470,7 +547,7 @@ impl AcquisitionRequest {
             heart_joined: AtomicBool::new(false),
             upgrade_search: AtomicBool::new(false),
             requested_by: Mutex::new(Vec::new()),
-            shared_wanted: AtomicBool::new(false),
+            shared_wanted: Arc::new(AtomicBool::new(false)),
             pool_members: Mutex::new(Vec::new()),
             flac_only: false,
             origin: None,
@@ -479,6 +556,8 @@ impl AcquisitionRequest {
             held_lidarr: Mutex::new(Vec::new()),
             joiners: Mutex::new(Vec::new()),
             deny: None,
+            import_rule: false,
+            expected_seconds: None,
             keep_anyway: false,
             keep_for: Mutex::new(Vec::new()),
             landed: Mutex::new(Vec::new()),
@@ -671,10 +750,13 @@ impl AcquisitionRequest {
             origin: self.origin,
             gates: self.gates(),
             live_gates: SharedGates(Some(Arc::clone(&self.gates))),
+            live_shared: SharedWanted(Some(Arc::clone(&self.shared_wanted))),
             held_files: self.held_files.lock().clone(),
             held_lidarr: self.held_lidarr.lock().clone(),
             ledger: self.completion.ledger().clone(),
             deny: self.deny.clone(),
+            import_rule: self.import_rule,
+            expected_seconds: self.expected_seconds,
             keep_anyway: self.keep_anyway,
             keep_for: self.keep_for.lock().clone(),
             landed: self.landed(),
@@ -718,6 +800,18 @@ impl AcquisitionRequest {
     pub fn requested_by(&self) -> Vec<String> {
         let mut names = self.requested_by.lock().clone();
         names.sort_by(|a, b| compare_ordinal_ignore_case(a, b));
+        names
+    }
+
+    /// Everyone this request names: its askers, its gates' people, its joiners and whose keep it is.
+    fn names(&self) -> Vec<String> {
+        let mut names = self.requested_by.lock().clone();
+        names.extend(self.gates.lock().iter().map(|gate| gate.user.clone()));
+        for joiner in self.joiners.lock().iter() {
+            names.extend(joiner.users.iter().cloned());
+            names.extend(joiner.requested_by.clone());
+        }
+        names.extend(self.keep_for.lock().iter().cloned());
         names
     }
 
@@ -951,6 +1045,53 @@ impl TrackAcquisitionQueue {
         self.in_flight.lock().is_empty()
     }
 
+    /// The requests of the song (running and behind, plain or FLAC-only) that name `who`.
+    fn naming(&self, provider: &str, external_id: &str, who: &str) -> Vec<Arc<AcquisitionRequest>> {
+        let requests: Vec<Arc<AcquisitionRequest>> = {
+            let in_flight = self.in_flight.lock();
+            [false, true]
+                .into_iter()
+                .filter_map(|flac_only| in_flight.get(&acquisition_key(provider, external_id, flac_only)))
+                .flat_map(|song| std::iter::once(&song.running).chain(song.behind.iter()).cloned())
+                .collect()
+        };
+        requests
+            .into_iter()
+            .filter(|request| {
+                request
+                    .names()
+                    .iter()
+                    .any(|name| eq_ignore_case(name.trim(), who.trim()))
+            })
+            .collect()
+    }
+
+    /// Whether every request of the song that names `who` is their own heart's alone: nobody else
+    /// named, a heart's origin and gates only, and no replacement, upgrade search or keep.
+    pub(crate) fn only_hearts_of(&self, provider: &str, external_id: &str, who: &str) -> bool {
+        self.naming(provider, external_id, who).iter().all(|request| {
+            request
+                .names()
+                .iter()
+                .all(|name| eq_ignore_case(name.trim(), who.trim()))
+                && request.origin == Some(AcquisitionOrigin::Heart)
+                && request
+                    .gates
+                    .lock()
+                    .iter()
+                    .all(|gate| gate.origin == AcquisitionOrigin::Heart)
+                && request.replacement.is_none()
+                && request.deny.is_none()
+                && !request.upgrade_search.load(Ordering::SeqCst)
+                && !request.keep_anyway
+        })
+    }
+
+    /// Whether any request of the song names `who`.
+    pub(crate) fn lists_person(&self, provider: &str, external_id: &str, who: &str) -> bool {
+        !self.naming(provider, external_id, who).is_empty()
+    }
+
     /// Whether this song is queued or downloading right now, for anyone.
     pub fn is_in_flight(&self, provider: &str, external_id: &str) -> bool {
         self.in_flight
@@ -1160,6 +1301,7 @@ impl TrackAcquisitionQueue {
     ) -> Completion {
         self.enqueue_denying(
             None,
+            false,
             origin,
             gates,
             held,
@@ -1175,15 +1317,19 @@ impl TrackAcquisitionQueue {
             requested_by,
             upgrade_search,
             replacement,
+            None,
         )
     }
 
-    /// [`Self::enqueue_holding`] for a replacement that refuses files by its original's sound. A
-    /// request already in flight is joined as it is, without `deny`, as a replacement always was.
+    /// [`Self::enqueue_holding`] for a replacement that refuses files by its original's sound, and
+    /// whose file the import rule holds to its own gate's R when `import_rule`. A request already
+    /// in flight is joined as it is, without `deny`, as a replacement always was. The download is
+    /// checked against `expected_seconds` when the action states a length.
     #[allow(clippy::too_many_arguments)] // enqueue_holding's arguments and what is refused
     pub fn enqueue_denying(
         &self,
         deny: Option<SoundDeny>,
+        import_rule: bool,
         origin: Option<AcquisitionOrigin>,
         gates: Vec<HeartGate>,
         held: HeldFiles,
@@ -1199,6 +1345,7 @@ impl TrackAcquisitionQueue {
         requested_by: Option<&str>,
         upgrade_search: bool,
         replacement: Option<Arc<ReplacementHandoff>>,
+        expected_seconds: Option<u32>,
     ) -> Completion {
         let mut request = AcquisitionRequest::new(
             provider,
@@ -1215,6 +1362,8 @@ impl TrackAcquisitionQueue {
             request = request.with_origin(origin);
         }
         request.deny = deny;
+        request.import_rule = import_rule;
+        request.expected_seconds = expected_seconds;
         self.queue_request(request, gates, held, target, requested_by, upgrade_search, false)
             .0
     }

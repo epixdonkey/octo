@@ -127,6 +127,9 @@ pub struct PreviewRequest<'a> {
     pub video_id: Option<&'a str>,
     /// Work nobody waits on: its YouTube Music lookup goes in the shim's background lane.
     pub background: bool,
+    /// The videos the song's takes mark (none for a song a choice guards): never the reference, so
+    /// a song with only marked videos is not compared.
+    pub marked: &'a [String],
 }
 
 /// What the check came to.
@@ -209,8 +212,12 @@ pub trait PreviewSource: Send + Sync {
 #[async_trait]
 impl PreviewSource for YouTubeResolver {
     async fn find(&self, request: &PreviewRequest<'_>) -> Result<Option<PreviewFacts>, Failure> {
-        let pinned = request.video_id.filter(|id| !id.trim().is_empty());
-        let is_pinned = |hit: &YouTubeHit| pinned.is_none_or(|id| id == hit.video_id);
+        // A video the song's takes mark is never the reference: a marked pin is passed over for the
+        // first candidate no take marks, and with none the song is not compared.
+        let marked = |video: &str| request.marked.iter().any(|known| known == video);
+        let pinned = request.video_id.filter(|id| !id.trim().is_empty() && !marked(id));
+        let is_pinned =
+            |hit: &YouTubeHit| !marked(&hit.video_id) && pinned.is_none_or(|id| id == hit.video_id);
         // The order a play picks in: YouTube Music's row for the song, then yt-dlp's search.
         // A row is the song by its title and artists, so it credits the artist asked for.
         let music = self
@@ -228,7 +235,10 @@ impl PreviewSource for YouTubeResolver {
             _ => {}
         }
         let query = format!("{} {}", request.artist, request.title);
-        match self.search_lookup(&query, request.seconds, true, &[]).await {
+        match self
+            .search_lookup(&query, request.seconds, true, request.marked)
+            .await
+        {
             Lookup::Found(hit) if !hit.video_id.is_empty() && is_pinned(&hit) => {
                 let channel = hit.channel.clone();
                 return Ok(Some(PreviewFacts::from_hit(hit, channel)));
@@ -264,11 +274,8 @@ impl PreviewSource for YouTubeResolver {
         dest: &Path,
         background: bool,
     ) -> Result<(), PreviewFailure> {
-        let opened = if background {
-            self.try_open_stream_in_background(video_id).await
-        } else {
-            self.try_open_stream(video_id).await
-        };
+        // A check of the song's audio, never a play the shim measures.
+        let opened = self.try_open_check_stream(video_id, None, background).await;
         save_preview(opened, video_id, dest).await
     }
 }
@@ -332,6 +339,11 @@ pub fn wanted(verdict: &VerificationResult, length_known: bool) -> bool {
     verdict.verdict == VerificationVerdict::Inconclusive
         && match verdict.reason {
             InconclusiveReason::NoEntry | InconclusiveReason::LoneLink => true,
+            // Named in another script: a believed stream that sounds nothing like it refuses it,
+            // and one proven by its sound to be the song confirms it.
+            InconclusiveReason::OtherScript => true,
+            // Checked by names alone: the stream was found by names too.
+            InconclusiveReason::NamesOnly => false,
             InconclusiveReason::SourceDisagreed | InconclusiveReason::LengthOff => false,
             _ => !length_known,
         }

@@ -12,7 +12,7 @@ use octo_core::common::dotnet::{self, is_blank};
 use octo_core::settings::LibraryAction;
 use octo_subsonic::subsonic_response_builder::{
     CHECK_VERSION_ACTION, COVER_ACTION, COVER_SWAP_ACTION, EDIT_ACTIONS, JOIN_ALBUM_ACTION, LOOKUP_ACTION,
-    LYRICS_ACTION, REMOVE_ACTION, RETAG_ACTION, UNDO_ACTION, UPGRADE_ACTION,
+    LYRICS_ACTION, LibraryActionsFacts, REMOVE_ACTION, RETAG_ACTION, UNDO_ACTION, UPGRADE_ACTION,
 };
 use serde_json::Value;
 use tracing::info;
@@ -25,6 +25,7 @@ use crate::http::error::{AppError, AppResult};
 use crate::http::routes::RouteSet;
 use crate::services::common::song_finder::UpgradeGate;
 use crate::services::family::{audio_gate, family_caller};
+use crate::services::library::album_rule::album_rule_wire;
 use crate::services::library::library_tag_edits::song_tag_fields;
 use crate::services::library::{
     LibraryActionOutcome, LibraryActionRequest, LibraryActionState, LibraryEditOutcome, SongLookup,
@@ -89,8 +90,14 @@ pub async fn get_acquisitions(State(state): State<AppState>, req: Request) -> Ap
         // Keep anyway is offered only to someone who may keep the row, read from the holds.
         let marks = state.heart_acquisition_coordinator.keep_marks(&username);
         let mut rows = state.acquisition_tracker.for_user(&username);
+        // The holds are read once for the whole list.
+        let read = state.heart_acquisition_coordinator.remove_read();
         for row in &mut rows {
             marks.mark(row);
+            row.removable = state
+                .heart_acquisition_coordinator
+                .removable_in(&read, &row.key, &username)
+                .is_some();
         }
         rows
     };
@@ -182,7 +189,18 @@ pub async fn get_library_actions(State(state): State<AppState>, req: Request) ->
         return refused;
     }
     let name = listener_name(&state, &call).await;
-    let admin = is_caller_admin(&call, &name).await;
+    let who = caller_admin(&call, &name).await;
+    let sources = upgrade_source_name(&state);
+    // How the server groups albums, left out when it is not known (or the libraries differ).
+    // Never waited for: a read that is due starts on its own, for the next answer.
+    let (rule, rule_source) = state.album_rule.rules(None);
+    // The albums that cannot be joined, from the last finished check: only to someone who could
+    // join, and never by starting a check.
+    let split_notes = if state.library_edits.refusal(named(&name), who.admin).is_none() {
+        state.library_health.split_notes()
+    } else {
+        None
+    };
     state
         .subsonic_response_builder
         .create_library_actions_response(
@@ -190,11 +208,18 @@ pub async fn get_library_actions(State(state): State<AppState>, req: Request) ->
             named(&name),
             state.download_concurrency.current(),
             upgrade_ready(&state),
-            &upgrade_source_name(&state),
-            admin,
+            &sources,
+            who.admin,
             // Library edits are always available.
             true,
             state.library_edits.has_cover_finder(),
+            &LibraryActionsFacts {
+                admin_known: who.known,
+                unnamed: named(&name).is_none(),
+                upgrade_sources: &sources,
+                album_rule: album_rule_wire(&rule, rule_source),
+                split_notes: split_notes.as_deref(),
+            },
         )
         .into_response()
 }
@@ -254,7 +279,15 @@ pub async fn get_upgrades(State(state): State<AppState>, req: Request) -> Respon
     }
     let rows: Vec<_> = jobs
         .into_iter()
-        .map(|job| {
+        .map(|mut job| {
+            // The dashboard's words for a hidden asker's allowlist skip; the apps show each
+            // person only their own jobs, so they say it to them.
+            if job.detail.as_deref()
+                == Some(crate::services::library::LibraryActionExecutor::ASKER_NOT_ALLOWED)
+            {
+                job.detail =
+                    Some(crate::services::library::LibraryActionExecutor::YOU_NOT_ALLOWED.to_string());
+            }
             let live = match &job.acquisition_key {
                 Some(key) if job.state == UPGRADE_WORKING => progress.get(key).copied().flatten(),
                 _ => None,
@@ -537,7 +570,9 @@ async fn apply_library_edit(state: &AppState, call: &SubsonicCall, id: &str, act
                     .create_error("json", 10, "Required parameter is missing: like")
                     .into_response();
             }
-            tokio::spawn(async move { edits.join_album(&task_id, &like, &task_user).await }).await
+            // New apps send merges=1: they read "still shows apart" in the answer.
+            let marker = matches!(call.param("merges"), "1" | "true");
+            tokio::spawn(async move { edits.join_album(&task_id, &like, &task_user, marker).await }).await
         }
         COVER_ACTION => {
             let preview = matches!(call.param("preview"), "true" | "1");
@@ -566,23 +601,47 @@ fn named(name: &str) -> Option<&str> {
 /// Navidrome cannot say, so a change to the library's files is never allowed by an outage. Asked
 /// every time: a role taken away counts at once, and it is one call to Navidrome.
 pub(super) async fn is_caller_admin(call: &SubsonicCall, username: &str) -> bool {
+    caller_admin(call, username).await.admin
+}
+
+/// Whether the caller is an admin, and whether Navidrome could say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CallerAdmin {
+    pub admin: bool,
+    /// False when there is no name to ask for, or Navidrome did not answer with a role.
+    pub known: bool,
+}
+
+impl CallerAdmin {
+    /// Read from Navidrome's getUser answer: known only when it carries the role.
+    pub(super) fn of(document: Option<&Value>) -> CallerAdmin {
+        match document.and_then(|document| document.pointer("/subsonic-response/user/adminRole")) {
+            Some(Value::Bool(admin)) => CallerAdmin {
+                admin: *admin,
+                known: true,
+            },
+            _ => CallerAdmin {
+                admin: false,
+                known: false,
+            },
+        }
+    }
+}
+
+/// [`is_caller_admin`], with whether Navidrome could tell: a name Navidrome was not asked about,
+/// or an answer without a role, is not "not an admin".
+pub(super) async fn caller_admin(call: &SubsonicCall, username: &str) -> CallerAdmin {
     if is_blank(username) {
-        return false;
+        return CallerAdmin::of(None);
     }
     let mut auth = call.parameters.clone();
     auth.insert("f".into(), "json".into());
     auth.insert("username".into(), username.to_string());
     let Some(relay) = call.proxy.relay_safe("rest/getUser", &auth).await else {
-        return false;
+        return CallerAdmin::of(None);
     };
-    let Ok(document) = serde_json::from_slice::<Value>(&relay.body) else {
-        return false;
-    };
-    document
-        .get("subsonic-response")
-        .and_then(|root| root.get("user"))
-        .and_then(|user| user.get("adminRole"))
-        == Some(&Value::Bool(true))
+    let document = serde_json::from_slice::<Value>(&relay.body).ok();
+    CallerAdmin::of(document.as_ref())
 }
 
 /// octoLibraryActions v2: queue a higher quality copy of one song, and answer at once. The same

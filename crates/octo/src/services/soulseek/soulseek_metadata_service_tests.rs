@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use octo_core::settings::AppSettings;
+use octo_core::soulseek::catalog_length::CatalogSource;
 use parking_lot::Mutex;
 use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -143,13 +144,14 @@ async fn a_chosen_version_keeps_its_video_and_length_from_a_lookup() {
         album: None,
         stream: Default::default(),
         pick: octo_core::soulseek::SoulseekRouting::VIDEO_PICK,
+        song_row: false,
     };
     assert_eq!(h.service.inner.keep_video(&id, &hit, false), None);
     let r = h.lookup(&id);
     assert_eq!(r.you_tube_id.as_deref(), Some("old"));
     assert_eq!((r.duration, r.shown_duration), (None, None));
 
-    // Octo's own pick holds nothing: the lookup pins as before.
+    // Octo's own pick holds nothing: a lookup adopts, so the live pin stays and tells no length.
     h.registry
         .undo_stream_choice(
             &id,
@@ -160,8 +162,15 @@ async fn a_chosen_version_keeps_its_video_and_length_from_a_lookup() {
             },
         )
         .expect("stored");
+    assert_eq!(h.service.inner.keep_video(&id, &hit, false), None);
+    assert_eq!(h.lookup(&id).you_tube_id.as_deref(), Some("old"));
+
+    // A refused pin counts as none: the lookup pins its hit with the hit's listed length.
+    h.registry.refuse_video(&id, "old");
     assert_eq!(h.service.inner.keep_video(&id, &hit, false), Some(200));
-    assert_eq!(h.lookup(&id).you_tube_id.as_deref(), Some("found"));
+    let r = h.lookup(&id);
+    assert_eq!(r.you_tube_id.as_deref(), Some("found"));
+    assert_eq!(r.duration, None, "the mint length is never rewritten");
 }
 
 const PROVIDER: &str = SoulseekMetadataService::PROVIDER_NAME;
@@ -1115,7 +1124,23 @@ impl LengthFixture {
     async fn search_with(&self, artist: &str, title: &str, duration: Option<i32>) -> Song {
         let mut songs = self
             .service
-            .search_songs_by_artist_title(artist, title, 1, duration)
+            .search_songs_by_artist_title(
+                artist,
+                title,
+                1,
+                duration,
+                duration.map(|d| (d, CatalogSource::LastFm)),
+            )
+            .await;
+        assert_eq!(songs.len(), 1);
+        songs.remove(0)
+    }
+
+    /// A search row minted with `duration` and no catalog row of the track.
+    async fn search_minted(&self, artist: &str, title: &str, duration: Option<i32>) -> Song {
+        let mut songs = self
+            .service
+            .search_songs_by_artist_title(artist, title, 1, duration, None)
             .await;
         assert_eq!(songs.len(), 1);
         songs.remove(0)
@@ -1167,31 +1192,59 @@ async fn get_song_with_no_length_of_its_own_takes_the_remembered_one() {
     let row = fixture.station_row("Justice", "Genesis").await;
     assert_eq!(fixture.shown(&row), (Some(234), LengthSource::Deezer));
 
-    // The routing's own length is the download's expectation and was never set, so the
-    // song read back by its id has none until the remembered one is applied.
+    // The routing's own length is the mint length and was never set, so the song read back by
+    // its id carries none there; the remembered one is its catalog length, which rows read.
     let song = fixture
         .service
         .get_song("SOULSEEK", &row.id)
         .await
         .expect("registered");
     assert_eq!(song.duration, None);
+    assert_eq!(song.catalog_seconds, Some(234));
+    // Completing lengths writes no length onto the row: the row writer reads it.
     let mut one = [song];
     fixture.service.complete_song_lengths(&mut one);
-    assert_eq!(one[0].duration, Some(234));
+    assert_eq!((one[0].duration, one[0].catalog_seconds), (None, Some(234)));
 }
 
 #[tokio::test]
 async fn placeholder_handed_in_length_loses_to_a_remembered_deezer_length() {
     let fixture = LengthFixture::new().await;
-    let first = fixture.search_with("Mr. Oizo", "Positif", Some(200)).await;
+    // A mint length handed in with no catalog row is the id's input only, never a shown length.
+    let first = fixture.search_minted("Mr. Oizo", "Positif", Some(200)).await;
+    assert_eq!(first.duration, None);
+
+    fixture
+        .registry
+        .remember_length(&first.id, Some(207), LengthSource::Deezer);
+
+    let next = fixture.search_minted("Mr. Oizo", "Positif", Some(200)).await;
+    assert_eq!(next.id, first.id);
+    assert_eq!(next.duration, Some(207));
+    assert_eq!(
+        fixture
+            .registry
+            .lookup(&first.id)
+            .expect("registered")
+            .snapshot()
+            .duration,
+        Some(200)
+    );
+}
+
+#[tokio::test]
+async fn a_catalog_rows_own_length_outranks_a_remembered_deezer_length() {
+    let fixture = LengthFixture::new().await;
+    // The caller's row is the catalog's row of this track: its length is the catalog's own.
+    let first = fixture.search_with("Mr. Oizo", "Flat Beat", Some(200)).await;
     assert_eq!(first.duration, Some(200));
 
     fixture
         .registry
         .remember_length(&first.id, Some(207), LengthSource::Deezer);
 
-    let next = fixture.search_with("Mr. Oizo", "Positif", Some(200)).await;
-    assert_eq!(next.duration, Some(207));
+    let next = fixture.search_with("Mr. Oizo", "Flat Beat", Some(200)).await;
+    assert_eq!(next.duration, Some(200));
 }
 
 #[tokio::test]
@@ -1219,17 +1272,15 @@ async fn complete_song_lengths_last_fm_when_deezer_has_no_match() {
 }
 
 #[tokio::test]
-async fn complete_song_lengths_video_only_when_no_metadata_length_exists() {
+async fn complete_song_lengths_leaves_a_song_no_catalog_knows_to_the_learner() {
     let fixture = LengthFixture::new().await;
     fixture.video("Daft Punk Emotion", 417);
     let song = fixture.station_row("Daft Punk", "Emotion").await;
 
-    assert_eq!(fixture.shown(&song), (Some(417), LengthSource::Video));
-    // Length only: the video is not pinned for playback and the download expectation
-    // is untouched.
+    assert_eq!(fixture.shown(&song), (None, LengthSource::None));
     let routing = fixture.registry.lookup(&song.id).expect("registered").snapshot();
-    assert_eq!(routing.you_tube_id, None);
-    assert_eq!(routing.duration, None);
+    assert_eq!((routing.you_tube_id, routing.duration), (None, None));
+    assert!(!fixture.requests().iter().any(|url| url.contains("/meta")));
 }
 
 #[tokio::test]
@@ -1264,7 +1315,7 @@ async fn complete_song_lengths_answers_from_deezers_cache_inline() {
 
     fixture.service.complete_song_lengths(&mut songs);
 
-    assert_eq!(songs[0].duration, Some(234));
+    assert_eq!(fixture.shown(&songs[0]), (Some(234), LengthSource::Deezer));
 }
 
 #[tokio::test]
@@ -1290,7 +1341,7 @@ async fn complete_song_lengths_looks_up_at_most_twenty_rows_per_response() {
 }
 
 #[tokio::test]
-async fn resolve_top_durations_implausible_video_keeps_the_shown_length() {
+async fn resolve_top_durations_shows_the_length_of_the_video_that_plays() {
     // The video is still pinned for playback as before; only what the row shows is held
     // to the sane range.
     let fixture = LengthFixture::new().await;
@@ -1299,7 +1350,7 @@ async fn resolve_top_durations_implausible_video_keeps_the_shown_length() {
 
     fixture.service.resolve_top_durations(&mut songs, false).await;
 
-    assert_eq!(songs[0].duration, None);
+    assert_eq!(songs[0].duration, Some(3600));
     assert_eq!(
         fixture
             .registry
@@ -1326,7 +1377,7 @@ async fn resolve_top_durations_in_the_background_leaves_the_song_and_writes_the_
         .lookup(&songs[0].id)
         .expect("registered")
         .snapshot();
-    assert_eq!(routing.duration, Some(417));
+    assert_eq!((routing.duration, routing.stream_seconds), (None, Some(417)));
     assert_eq!(routing.you_tube_id.as_deref(), Some("vid-Daft Punk Emotion"));
     assert!(
         fixture
@@ -1418,8 +1469,8 @@ async fn a_search_page_is_enriched_from_the_catalog_and_its_misses_warmed() {
     assert_eq!(songs[1].duration, None);
     assert_eq!(songs[2].duration, Some(1));
     assert_eq!(fixture.shown(&songs[0]), (Some(234), LengthSource::Deezer));
-    // The miss went to the background lookup, which found the video's length.
-    assert_eq!(fixture.shown(&songs[1]), (Some(120), LengthSource::Video));
+    // The miss went to the background lookup, which no catalog answered.
+    assert_eq!(fixture.shown(&songs[1]), (None, LengthSource::None));
 }
 
 #[tokio::test]
@@ -1427,6 +1478,9 @@ async fn the_prewarm_pins_a_video_once_and_skips_warm_songs() {
     let fixture = LengthFixture::new().await;
     // The shim's /search answers the same table as /meta in this fixture only for /meta, so
     // a /search finds nothing and pins nothing; the request still shows the prewarm ran once.
+    // YouTube Music answers that no row is the song, so the prewarm goes on to the search (one
+    // it could not ask leaves the song unpinned).
+    fixture.ytm("Daft Punk Emotion", &[], None);
     let songs = vec![fixture.search("Daft Punk", "Emotion").await];
     fixture.service.prewarm_you_tube_ids(&songs, 12).await;
     let searches = |f: &LengthFixture| {
@@ -1476,14 +1530,14 @@ mod outside_explicit {
         let h = build_service(vec![("/search?q=", DRACULA_SEARCH)]).await;
         let mut rows = h
             .service
-            .search_songs_by_artist_title("Tame Impala", "Dracula", 1, None)
+            .search_songs_by_artist_title("Tame Impala", "Dracula", 1, None, None)
             .await;
         let id_before = rows[0].id.clone();
 
         h.service.enrich_external_songs(&mut rows).await;
         let again = h
             .service
-            .search_songs_by_artist_title("Tame Impala", "Dracula", 1, None)
+            .search_songs_by_artist_title("Tame Impala", "Dracula", 1, None, None)
             .await;
         let song = h.service.get_song(PROVIDER, &id_before).await.expect("a song");
 
@@ -1502,7 +1556,10 @@ mod outside_explicit {
              "artist":{"name":"A"},"album":{"id":5,"title":"Song"}}]}"#,
         )])
         .await;
-        let mut rows = h.service.search_songs_by_artist_title("A", "Song", 1, None).await;
+        let mut rows = h
+            .service
+            .search_songs_by_artist_title("A", "Song", 1, None, None)
+            .await;
 
         h.service.enrich_external_songs(&mut rows).await;
 
@@ -1595,59 +1652,20 @@ mod outside_explicit {
 }
 
 #[tokio::test]
-async fn get_song_an_unknown_length_is_looked_up_at_once_even_with_the_prewarm_lane_full() {
-    let fixture = LengthFixture::new().await;
-    fixture.video("Nobody Nothing", 211);
-    let row = fixture.search("Nobody", "Nothing").await;
-    let mut song = fixture
-        .service
-        .get_song("SOULSEEK", &row.id)
-        .await
-        .expect("registered");
-    assert_eq!(song.duration, None);
-    // Every prewarm permit is busy; someone reading this song must not wait on them.
-    let _busy = fixture
-        .service
-        .inner
-        .prewarm_gate
-        .acquire_many(3)
-        .await
-        .expect("the gate is open");
-
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        fixture.service.resolve_song_length(&mut song),
-    )
-    .await
-    .expect("answered without the prewarm lane");
-
-    assert_eq!(song.duration, Some(211));
-    assert_eq!(fixture.shown(&row), (Some(211), LengthSource::Video));
-    let pinned = fixture.registry.lookup(&row.id).expect("registered").snapshot();
-    assert_eq!(pinned.you_tube_id.as_deref(), Some("vid-Nobody Nothing"));
-    assert!(
-        fixture
-            .requests()
-            .iter()
-            .any(|r| r.starts_with("shim/meta?") && !r.contains("bg=1")),
-        "{:?}",
-        fixture.requests()
-    );
-}
-
-#[tokio::test]
 async fn a_lookup_never_takes_a_refused_video() {
     let fixture = LengthFixture::new().await;
     fixture.video("Nobody Nothing", 211);
     let row = fixture.search("Nobody", "Nothing").await;
     assert!(fixture.registry.refuse_video(&row.id, "vid-Nobody Nothing"));
-    let mut song = fixture
+    let song = fixture
         .service
         .get_song("SOULSEEK", &row.id)
         .await
         .expect("registered");
 
-    fixture.service.resolve_song_length(&mut song).await;
+    let mut one = [song];
+    fixture.service.resolve_top_durations(&mut one, false).await;
+    let [song] = one;
 
     assert_eq!(song.duration, None);
     let routing = fixture.routing(&row);
@@ -1663,6 +1681,8 @@ async fn a_lookup_never_takes_a_refused_video() {
 #[tokio::test]
 async fn prewarm_skips_a_refused_video() {
     let fixture = LengthFixture::new().await;
+    // YouTube Music answers that no row is the song, so the prewarm goes on to the search.
+    fixture.ytm("Daft Punk Emotion", &[], None);
     let songs = vec![fixture.search("Daft Punk", "Emotion").await];
     assert!(fixture.registry.refuse_video(&songs[0].id, "bad-video"));
 
@@ -1695,35 +1715,10 @@ async fn a_length_lookup_ignores_a_refused_video() {
     assert_eq!(songs[0].duration, None);
     assert_ne!(fixture.shown(&songs[0]).1, LengthSource::Video);
     assert!(
-        fixture.requests().iter().any(|r| r.starts_with("shim/meta?")),
+        !fixture.requests().iter().any(|r| r.starts_with("shim/meta?")),
         "{:?}",
         fixture.requests()
     );
-}
-
-#[tokio::test]
-async fn get_song_an_unknown_length_keeps_the_video_a_play_pinned() {
-    let fixture = LengthFixture::new().await;
-    fixture.video("Nobody Nothing", 211);
-    let row = fixture.search("Nobody", "Nothing").await;
-    fixture
-        .registry
-        .lookup(&row.id)
-        .expect("registered")
-        .lock()
-        .you_tube_id = Some("vid-played".into());
-    let mut song = fixture
-        .service
-        .get_song("SOULSEEK", &row.id)
-        .await
-        .expect("registered");
-
-    fixture.service.resolve_song_length(&mut song).await;
-
-    assert_eq!(song.duration, None);
-    assert!(!fixture.requests().iter().any(|r| r.starts_with("shim/meta?")));
-    let pinned = fixture.registry.lookup(&row.id).expect("registered").snapshot();
-    assert_eq!(pinned.you_tube_id.as_deref(), Some("vid-played"));
 }
 
 #[tokio::test]
@@ -1807,7 +1802,7 @@ async fn the_durations_pass_takes_youtube_musics_release_track_and_plays_that_vi
     assert_eq!(songs[0].duration, Some(295));
     let routing = fixture.routing(&songs[0]);
     assert_eq!(routing.you_tube_id.as_deref(), Some("atv"));
-    assert_eq!(routing.duration, Some(295));
+    assert_eq!((routing.duration, routing.stream_seconds), (None, Some(295)));
     assert_eq!(asked(&fixture, "shim/meta"), 0);
     assert!(
         fixture
@@ -1891,7 +1886,7 @@ async fn a_bounded_wait_answers_in_time_with_deezers_length_and_fills_the_rest_l
     assert_eq!(songs[1].duration, Some(240));
     let late = fixture.routing(&songs[1]);
     assert_eq!(late.you_tube_id.as_deref(), Some("late"));
-    assert_eq!(late.duration, Some(241));
+    assert_eq!(late.stream_seconds, Some(241));
 }
 
 /// A row resolved after the answer went out keeps the video a play pinned meanwhile.
@@ -1947,7 +1942,7 @@ async fn a_wait_every_row_beats_leaves_nothing_running() {
 /// A kept answer takes the pinned video's length once the background found it; a row with no
 /// video keeps its own, and a row with none takes the remembered one.
 #[tokio::test]
-async fn refreshed_rows_carry_the_pinned_videos_length() {
+async fn refreshed_rows_leave_their_lengths_to_the_row_writer() {
     let fixture = LengthFixture::new().await;
     let pinned = enriched_row(&fixture, "Fast Band", "Quick", 200).await;
     let unpinned = enriched_row(&fixture, "Other Band", "Still", 180).await;
@@ -1975,10 +1970,11 @@ async fn refreshed_rows_carry_the_pinned_videos_length() {
 
     fixture.service.refresh_outside_songs(&mut songs);
 
-    assert_eq!(songs[0].duration, Some(203));
+    assert_eq!(songs[0].duration, Some(200));
     assert_eq!(songs[1].duration, Some(180));
-    assert_eq!(songs[2].duration, Some(150));
+    assert_eq!(songs[2].duration, None);
     assert_eq!(songs[3].duration, None);
+    assert_eq!(songs[2].catalog_seconds, Some(150));
 }
 
 #[tokio::test]
@@ -2071,7 +2067,7 @@ const ALBUM_77: &str = r#"{"id":77,"title":"25","release_date":"2015-11-20","art
 
 async fn hello_row(h: &Harness) -> Song {
     h.service
-        .search_songs_by_artist_title("Adele", "Hello", 1, None)
+        .search_songs_by_artist_title("Adele", "Hello", 1, None, None)
         .await
         .remove(0)
 }
@@ -2125,7 +2121,9 @@ async fn a_search_row_the_first_search_misses_is_finished_after_the_answer() {
     let mut again = songs.clone();
     h.service.refresh_outside_songs(&mut again);
     assert_eq!(again[0].album, "25");
-    assert_eq!(again[0].duration, Some(295));
+    // The length found is the catalog's, which the row writer reads; the row's own is untouched.
+    assert_eq!(again[0].catalog_seconds, Some(295));
+    assert_eq!(again[0].duration, None);
     assert_eq!(again[0].year, Some(2015));
 }
 
@@ -2212,7 +2210,10 @@ async fn the_catalog_track_search_answers_its_rows_lookups() {
         .await
         .expect("answered");
 
-    assert_eq!(rows, [("Adele".to_string(), "Hello".to_string())]);
+    assert_eq!(rows.len(), 1);
+    let hit = &rows[0];
+    assert_eq!((hit.artist.as_str(), hit.title.as_str()), ("Adele", "Hello"));
+    assert_eq!(hit.seconds, Some(295));
     let mut songs = vec![hello_row(&h).await];
     h.service.enrich_search_rows(&mut songs).await;
     assert_eq!(songs[0].album, "25");

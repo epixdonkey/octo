@@ -23,8 +23,9 @@ pub(crate) const CAPACITY: usize = 512;
 /// those, Navidrome is asked through `tokenInfo` (the apiKeyAuthentication extension) with the
 /// same key, and the answer is kept for a few minutes.
 ///
-/// Callers ask only once the request's credentials have already been accepted upstream, so an
-/// unknown key never costs more than the one call that refuses it. When tokenInfo fails or
+/// The serve context asks before the request's handler runs, so the rows of its answer are
+/// decided for the key's owner; an unknown key's refusal is kept like any answer, so the
+/// handler's own sign-in check asks nothing more. When tokenInfo fails or
 /// will not say, that too is kept, briefly, so a Navidrome without it is not asked on every
 /// request; and requests with one key arriving together make one call between them. The key
 /// itself is never stored or logged: the kept answer is filed under a SHA-256 of it.
@@ -114,6 +115,13 @@ impl RequestIdentity {
                 .cloned()
                 .unwrap_or_else(|| RelayError::InvalidOperation(error.to_string()))
         })
+    }
+
+    /// The owner Navidrome named for the request's API key, when it is remembered now: no call.
+    /// None for no key, a key not asked about lately, and a key Navidrome would not name.
+    pub fn cached_owner(&self, parameters: &IndexMap<String, String>) -> Option<String> {
+        let api_key = parameters.get("apiKey").filter(|key| !key.is_empty())?;
+        self.inner.names.get(&fingerprint(api_key)).flatten()
     }
 
     /// `tokenInfo.username` from an ok answer, or `None`.

@@ -6,7 +6,7 @@ use octo_core::fingerprint::heart_gate::WaitingFor;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-use super::heart_acquisition_coordinator::waits_for_a_person;
+use super::heart_acquisition_coordinator::{StartPhase, waits_for_a_person};
 use super::{HeartAcquisitionCoordinator, HeldKind, SoulseekHoldStore};
 use crate::services::prefetch::HeardSamples;
 
@@ -66,7 +66,11 @@ impl SoulseekHoldResumer {
             heard.rehold_copies();
             heard.rejoin_holds();
         }
-        let held = self.store.snapshot();
+        // The album hearts a restart interrupted start before any hold runs: a hold wakes the
+        // heart of its album instead (nothing here runs a heart twice), and the members' hearts
+        // wait for Family's places.
+        self.hearts.start_album_hearts(StartPhase::Owners);
+        let (held, mut runs) = self.hearts.resume_snapshot(&self.store);
         if !held.is_empty() {
             info!("Resuming {} held downloads after the restart", held.len());
         }
@@ -77,7 +81,10 @@ impl SoulseekHoldResumer {
             let keeping = !entry.keep_requested.is_empty();
             match (entry.waiting_for, entry.kind) {
                 (None, HeldKind::Album) => self.hearts.resume_album(entry),
-                (None, HeldKind::Track) => self.hearts.resume_track(entry),
+                (None, HeldKind::Track) => {
+                    let runs = runs.remove(&entry.key()).unwrap_or_default();
+                    self.hearts.resume_track(entry, runs)
+                }
                 (Some(WaitingFor::Shim), _) if self.heard.is_some() => {
                     self.hearts.hold_row_for(&entry);
                     if keeping {
@@ -100,9 +107,10 @@ impl SoulseekHoldResumer {
         }
         if !keeps.is_empty() || !waiting_on_people.is_empty() {
             let hearts = self.hearts.clone();
-            tokio::spawn(async move {
-                hearts.finish_keeps(keeps).await;
-                hearts.recheck_at_start(waiting_on_people).await;
+            let chain = hearts.clone();
+            hearts.spawn_chain(Vec::new(), Vec::new(), async move {
+                chain.finish_keeps(keeps).await;
+                chain.recheck_at_start(waiting_on_people).await;
             });
         }
         // Octo's start is one of the shim's round events.

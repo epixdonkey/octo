@@ -21,18 +21,22 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-use super::library_action_executor::{LibraryActionCodes, LibraryActionExecutor, LibraryActionRequest};
+use super::library_action_executor::{
+    JournalName, LibraryActionCodes, LibraryActionExecutor, LibraryActionRequest,
+};
 use super::quality_upgrade_worker::{QualityUpgradeAttempt, QualityUpgradeStore};
 use super::{
     LibraryActionOutcome, LibraryActionState, NavidromeSongPathResolver, ResolvedSongFile, UpgradeSources,
 };
-use crate::services::common::acquisition_tracker::{acquisition_event_kinds, acquisition_kinds};
+use crate::services::common::acquisition_tracker::{Attempt, acquisition_event_kinds, acquisition_kinds};
 use crate::services::common::download_picks::{DownloadPicks, PickedCopy};
+use crate::services::common::shown_names::shown_one;
 use crate::services::common::{AcquisitionTracker, DownloadConcurrency};
 use crate::services::fingerprint::acoust_id_rate_limiter::LookupClass;
 use crate::services::fingerprint::download_verification_service::{
     ANOTHER_SONG_PLAYED, became_with_duplicates,
 };
+use crate::services::fingerprint::heard_length::recorded_seconds;
 use crate::services::fingerprint::music_brainz_client::{CatalogQuestions, HeartQuestions, Lane};
 use crate::services::fingerprint::{AcoustIdClient, MusicBrainzClient};
 use crate::services::framework::DotnetDictionary;
@@ -40,15 +44,16 @@ use crate::services::library::navidrome_song_path_resolver::get_full_path;
 use crate::services::local::{ILocalLibraryService, KeptHeart, LocalSongMapping};
 use crate::services::prefetch::HeardSamples;
 use crate::services::prefetch::heard_samples::{FpcalcClass, HeardPrints, sample_id_of};
-use crate::services::soulseek::{ExternalIdRegistry, ISoulseekLink, SoulseekMetadataService};
+use crate::services::soulseek::{ExternalIdRegistry, ISoulseekLink, PickState, SoulseekMetadataService};
 use crate::services::state_file;
 use octo_core::fingerprint::acoust_id_client::AcoustIdOutcome;
 use octo_core::fingerprint::compressed_print;
 use octo_core::fingerprint::heart_gate::{
-    AcquisitionOrigin, HeardAnswerReading, HeardReading, HeardRecord, HeardRecording, HeardSource, HeartGate,
-    heard_codes, read_heard_answer,
+    AcquisitionOrigin, ExpectedSeconds, HeardAnswerReading, HeardReading, HeardRecord, HeardRecording,
+    HeardSource, HeartGate, heard_codes, read_heard_answer,
 };
 use octo_core::fingerprint::verification::{Reading, SongName, read_answer};
+use octo_media::tags::TagFile;
 
 /// The words a job's state goes by on the wire. A contract with the Octo apps.
 pub struct UpgradeStates;
@@ -759,6 +764,8 @@ pub struct UpgradeWorkerSeams {
     /// or the Mornye that paused switched off or moved).
     pub mornye_hold_over: HoldOverFn,
     pub source_name: Arc<dyn Fn() -> String + Send + Sync>,
+    /// Whether AcoustID is usable now, so a report claims its check only when it ran.
+    pub acoust_id_on: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// Whether a Mornye hold may end before its pause does.
@@ -790,6 +797,7 @@ pub struct UpgradeWorkerParts {
     pub settings: Option<Arc<SettingsStore>>,
     pub sources: Option<Arc<UpgradeSources>>,
     pub picks: Option<Arc<DownloadPicks>>,
+    pub acoust_id: Option<Arc<AcoustIdClient>>,
 }
 
 /// Runs the upgrade queue: Better quality on each song, up to as many at once as downloads may
@@ -815,6 +823,7 @@ impl UpgradeWorker {
         let resolver = parts.resolver;
         let concurrency = parts.concurrency;
         let name_sources = parts.sources.clone();
+        let acoust_id = parts.acoust_id;
         let seams = UpgradeWorkerSeams {
             apply: apply_with(parts.executor),
             describe: Arc::new(move |id| {
@@ -829,6 +838,7 @@ impl UpgradeWorker {
                     .as_ref()
                     .map_or_else(|| "Soulseek".to_string(), |s| s.name())
             }),
+            acoust_id_on: Arc::new(move || acoust_id.as_ref().is_some_and(|client| client.is_on())),
         };
         Self::with_seams(queue, seams, parts.tracker, parts.attempts, parts.settings).with_picks(parts.picks)
     }
@@ -982,6 +992,8 @@ impl UpgradeWorker {
         // One pick for the whole job, so the one pinned is the one let go below.
         let pick = job.pick.clone().map(Arc::new);
         let acquired: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        // The job's own turn at its replacement's row: its verdict, not the chain's, ends it.
+        let turn: Arc<Mutex<Option<Attempt>>> = Arc::new(Mutex::new(None));
         // A copy picked for a song the person said is the wrong version replaces it as Wrong
         // version does; every other job is Better quality.
         let wrong_version = pick.as_ref().is_some_and(|pick| pick.wrong_version);
@@ -995,7 +1007,18 @@ impl UpgradeWorker {
             &job.requested_by,
         );
         request.picked = wrong_version;
-        let (pinned, heard) = (pick.clone(), acquired.clone());
+        // A replacement Octo started after someone's download (a heart's, a recheck's, a family
+        // request's) names them on its record only as Show who asked shows them. A job the person
+        // queued, and a copy they picked themselves, is their own act and keeps their name, as
+        // does every job of a runner with no settings.
+        if job.pick.is_none()
+            && matches!(job.origin.as_str(), "heart" | "recheck" | "request")
+            && let Some(settings) = &self.settings
+        {
+            request.journal_name =
+                JournalName::Shown(shown_one(&settings.current(), Some(job.requested_by.as_str())));
+        }
+        let (pinned, heard, held_turn) = (pick.clone(), acquired.clone(), turn.clone());
         request.on_replacement_queued = Some(Arc::new(move |provider: &str, external_id: &str| {
             *heard.lock() = Some(external_id.to_string());
             queue.update(&followed.navidrome_id, |j| {
@@ -1017,6 +1040,13 @@ impl UpgradeWorker {
                     followed.title.as_deref(),
                     followed.album.as_deref(),
                     acquisition_kinds::UPGRADE,
+                );
+                // The upgrade speaks for its own person alone: someone else's want of the same
+                // song is theirs to end.
+                *held_turn.lock() = tracker.attempt_for(
+                    provider,
+                    external_id,
+                    std::slice::from_ref(&followed.requested_by),
                 );
                 let note = match &pinned {
                     Some(chosen) => format!("Getting {}", chosen.describe()),
@@ -1089,6 +1119,16 @@ impl UpgradeWorker {
             )),
             _ => outcome.detail.clone(),
         };
+        // The replacement's row ends as the verdict says: a wait for Soulseek or Mornye leaves it
+        // open with that line, a landing is the pipeline's to end, and any other verdict fails it
+        // with the verdict's words.
+        if let Some(turn) = turn.lock().take() {
+            match state {
+                UpgradeStates::UPGRADED => turn.withdraw(),
+                UpgradeStates::WAITING => turn.later(detail.as_deref().unwrap_or("Waiting for Soulseek")),
+                _ => turn.failed(detail.as_deref().unwrap_or("Your copy is unchanged")),
+            }
+        }
         // The verdict comes after the download's own row has ended, so it is a line of its own.
         if let (Some(acquired), Some(tracker)) = (&acquired, &self.tracker) {
             let text = match state {
@@ -1199,7 +1239,7 @@ impl UpgradeWorker {
             }
             .to_string(),
         );
-        if settings.verify_downloads && settings.acoust_id_key_for_heart().is_some() {
+        if settings.verify_downloads && (self.seams.acoust_id_on)() {
             result.checks.push("AcoustID: the same recording".to_string());
         }
         if anyway {
@@ -1399,6 +1439,9 @@ pub enum Reread {
     AnotherSong,
     /// Nothing to read it by: no print was kept with it, or AcoustID is off.
     Unread,
+    /// The kept file is the version Octo plays, and its reading proves nothing of it: nobody heard
+    /// it, so a copy is accepted only by its own clear reading against R.
+    ByRAlone,
 }
 
 impl Reread {
@@ -1406,7 +1449,10 @@ impl Reread {
     /// accepted by more than the kept file's own master, which the heart's chain already looked
     /// for when it kept it.
     pub fn can_succeed(&self) -> bool {
-        matches!(self, Reread::Stays { .. } | Reread::Became { .. })
+        matches!(
+            self,
+            Reread::Stays { .. } | Reread::Became { .. } | Reread::ByRAlone
+        )
     }
 }
 
@@ -1556,11 +1602,16 @@ impl KeptRechecks {
     /// kept as heard, a heart held "not yet proven", a hearted album's held track), is checked
     /// next, so checks follow real proofs and never loop on their own answers.
     pub async fn after_a_proof(&self) {
-        let checked = self.checked.lock().clone();
-        let mut items: Vec<(u64, DateTime<Utc>, Recheckable)> = self
-            .library
-            .get_mappings()
-            .await
+        let (checked, turn_at) = {
+            let checked = self.checked.lock();
+            (
+                checked.clone(),
+                self.turn.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        };
+        let mappings = self.library.get_mappings().await;
+        let listed = !mappings.is_empty();
+        let mut items: Vec<(u64, DateTime<Utc>, Recheckable)> = mappings
             .into_iter()
             .filter(|mapping| rechecked(mapping) && Path::new(&mapping.local_path).is_file())
             .map(|mapping| {
@@ -1580,6 +1631,10 @@ impl KeptRechecks {
                 )
             }));
         }
+        // A list read empty may be one that could not be read: it forgets nothing.
+        if listed {
+            self.forget_gone_items(&items, turn_at);
+        }
         // A stable sort: items of one turn and one time keep their order.
         items.sort_by_key(|(turn, since, _)| (*turn, *since));
         match items.into_iter().next().map(|(_, _, item)| item) {
@@ -1597,6 +1652,29 @@ impl KeptRechecks {
         }
     }
 
+    /// Forgets the place in the order and the last reading of every item no longer kept or held:
+    /// only `items` (the kept files and the holds a proof looks at now) and items checked since
+    /// `turn_at` keep theirs.
+    fn forget_gone_items(&self, items: &[(u64, DateTime<Utc>, Recheckable)], turn_at: u64) {
+        let mut live = std::collections::HashSet::new();
+        let mut kept = std::collections::HashSet::new();
+        for (_, _, item) in items {
+            match item {
+                Recheckable::Kept(mapping) => {
+                    live.insert(kept_item(mapping));
+                    kept.insert(mapping.key());
+                }
+                Recheckable::Held(key) => {
+                    live.insert(held_item(key));
+                }
+            }
+        }
+        self.checked
+            .lock()
+            .retain(|item, turn| *turn >= turn_at || live.contains(item));
+        self.read.lock().retain(|key, _| kept.contains(key));
+    }
+
     /// Checks one kept file again: one lookup, read as what was heard is read, and the search for
     /// a better copy only when one could then be proven.
     pub async fn recheck(&self, mapping: LocalSongMapping) -> Reread {
@@ -1604,7 +1682,7 @@ impl KeptRechecks {
             return Reread::Unread;
         };
         self.mark(&kept_item(&mapping));
-        let read = self.reread(&heart).await;
+        let read = self.reread(&heart, &mapping.external_id).await;
         info!("Checked the kept-as-heard {} again: {read:?}", mapping.local_path);
         if read == Reread::AnotherSong {
             self.another_song(&mapping, &heart);
@@ -1661,7 +1739,7 @@ impl KeptRechecks {
                 &mapping.external_provider,
                 &mapping.external_id,
                 &heart.users,
-                ANOTHER_SONG_PLAYED,
+                another_song_line(heart),
             );
         }
     }
@@ -1669,8 +1747,11 @@ impl KeptRechecks {
     /// The kept file's AcoustID answer read again, from the print kept with it, as the heart's
     /// gate reads what was heard against R. When the recording that played becomes R, R is it and
     /// its same-note duplicates, asked of MusicBrainz as the gate asks them; MusicBrainz not
-    /// answering changes nothing until the next event.
-    pub async fn reread(&self, heart: &KeptHeart) -> Reread {
+    /// answering changes nothing until the next event. A kept file that is the version Octo plays
+    /// (`server_made`) is read as the gate reads Octo's own record: another recording than the
+    /// catalog's, unless a person chose its video, and a reading that proves nothing, leave it to
+    /// R alone.
+    pub async fn reread(&self, heart: &KeptHeart, external_id: &str) -> Reread {
         let (Some(print), Some(seconds)) = (heart.print.as_deref(), heart.seconds) else {
             return Reread::Unread;
         };
@@ -1680,7 +1761,14 @@ impl KeptRechecks {
             .acoust_id
             .lookup_answer(LookupClass::Bulk, print, seconds)
             .await;
+        let made = heart.server_made;
         match read_heard_answer(&outcome, &r, min) {
+            HeardAnswerReading::Becomes(_)
+                if made && !r.ids.is_empty() && !self.chosen(heart, external_id) =>
+            {
+                Reread::ByRAlone
+            }
+            HeardAnswerReading::OnlyHeardOrMaster if made => Reread::ByRAlone,
             HeardAnswerReading::Busy => Reread::Busy,
             HeardAnswerReading::NeedsClip => Reread::Unread,
             HeardAnswerReading::AnotherSong => Reread::AnotherSong,
@@ -1703,6 +1791,22 @@ impl KeptRechecks {
             },
             HeardAnswerReading::OnlyHeardOrMaster => Reread::OnlyHeardOrMaster,
         }
+    }
+
+    /// Whether a person chose, for the song under `external_id`, the video the kept file was
+    /// streamed from.
+    fn chosen(&self, heart: &KeptHeart, external_id: &str) -> bool {
+        let Some(video) = heart.heard.as_ref().and_then(|heard| heard.source.video_id()) else {
+            return false;
+        };
+        self.registry
+            .resolve_song(external_id, false)
+            .is_some_and(|routing| {
+                matches!(
+                    self.registry.pick_for(&routing.snapshot()),
+                    PickState::Person(chosen) if chosen.video == video
+                )
+            })
     }
 
     /// The kept file's own print stored as its sample, so proof 2 compares each replacement with
@@ -1751,21 +1855,50 @@ impl KeptRechecks {
             .first()
             .cloned()
             .unwrap_or_else(|| requester.to_string());
+        // Heard: the kept file's print covered `heart.seconds`; expected: a heart's kept file's own
+        // length, which the better copy must match. A file kept by its person with nothing proven
+        // vouches for no length: the download works its expectation out from the catalog.
+        let kept_by_you = !heart.as_heard
+            && mapping
+                .proof_mark
+                .as_deref()
+                .is_some_and(|mark| mark.starts_with("kept by you"));
+        let expected = if mapping.heart.is_some() && !kept_by_you {
+            ExpectedSeconds::of(
+                TagFile::open(&mapping.local_path)
+                    .ok()
+                    .map(|file| file.duration_seconds())
+                    .filter(|seconds| *seconds > 0)
+                    .and_then(|seconds| u32::try_from(seconds).ok()),
+            )
+        } else {
+            ExpectedSeconds::NotComputed
+        };
         let mut gate = HeartGate {
             user: user.clone(),
             origin: AcquisitionOrigin::Heart,
             r: heart.recording.clone(),
             heard: None,
             heard_seconds: heart.seconds,
+            expected_seconds: expected,
+            legacy_heard_seconds: None,
             reading: HeardReading::RStays { tag: None },
-            stand_in: None,
         };
         if heart.as_heard {
             let known = self.read.lock().remove(&mapping.key());
             let read = match known {
                 Some(read) => read,
-                None => self.reread(&heart).await,
+                None => self.reread(&heart, &mapping.external_id).await,
             };
+            // The version Octo plays, unproven: nobody heard it, so a replacement is judged by R
+            // alone.
+            if matches!(read, Reread::ByRAlone)
+                || (heart.server_made && matches!(read, Reread::Unread | Reread::OnlyHeardOrMaster))
+            {
+                gate.heard = None;
+                gate.reading = HeardReading::NotHeard;
+                return KeptFor::Gate(Box::new(gate));
+            }
             gate.reading = match read {
                 Reread::Stays { tag, codes } => {
                     if let Some(r) = gate.r.as_mut() {
@@ -1778,9 +1911,10 @@ impl KeptRechecks {
                     HeardReading::RBecame { tag }
                 }
                 Reread::OnlyHeardOrMaster | Reread::Unread => HeardReading::OnlyHeardOrMaster,
+                Reread::ByRAlone => HeardReading::NotHeard,
                 Reread::AnotherSong => {
                     self.another_song(&mapping, &heart);
-                    return KeptFor::Nothing(ANOTHER_SONG_PLAYED);
+                    return KeptFor::Nothing(another_song_line(&heart));
                 }
                 Reread::Busy => return KeptFor::Nothing(KEPT_BUSY),
             };
@@ -1793,9 +1927,19 @@ impl KeptRechecks {
                 heard_at: mapping.downloaded_at,
                 source,
                 sample_id: Some(sample_id),
+                // The file's own length is read from it where it is judged (`heard_seconds`).
+                seconds: None,
+                server_made: heart.server_made,
             });
         } else {
             gate.heard = self.registry.heard_by(&mapping.external_id, &user);
+            // The heard play's own length: its record's, else the length the song knows for the
+            // heard video; never the catalog's.
+            gate.heard_seconds = recorded_seconds(
+                Some(self.registry.as_ref()),
+                &mapping.external_id,
+                gate.heard.as_ref(),
+            );
         }
         KeptFor::Gate(Box::new(gate))
     }
@@ -1817,15 +1961,18 @@ pub enum OriginalSound {
     /// One recording, clearly: it and the recordings MusicBrainz files under its codes with its
     /// note.
     Clear(HeardRecording),
-    /// The same song, but AcoustID cannot tell which version: the song its dominant recording is.
-    Ambiguous(SongName),
+    /// The same song, but AcoustID cannot tell which version: the song its dominant recording is,
+    /// with that recording first and then the recordings MusicBrainz files under its codes with
+    /// its note.
+    Ambiguous { song: SongName, recordings: Vec<String> },
 }
 
 impl KeptRechecks {
     /// What `path`'s own sound says it is: one lookup of its print (of the length downloads are
     /// printed at, in the `fpcalc` queue's ordinary place) on `class`'s lane, sent with the file's
     /// length. Its dominant recording read clear (with that recording's same-note duplicates, as R
-    /// becomes what played) is Clear; any other dominant recording is that recording's song.
+    /// becomes what played) is Clear; any other dominant recording is Ambiguous: that recording's
+    /// song, with the recording and its same-note duplicates.
     pub async fn original_sound(
         &self,
         path: &str,
@@ -1874,7 +2021,10 @@ impl KeptRechecks {
         let questions = self.questions();
         match became_with_duplicates(questions.as_ref(), &answer, &dominant, &named, min).await {
             Ok((r, Some(_))) => OriginalSound::Clear(r),
-            Ok((_, None)) => OriginalSound::Ambiguous(dominant.song()),
+            Ok((r, None)) => OriginalSound::Ambiguous {
+                song: dominant.song(),
+                recordings: r.duplicates,
+            },
             Err(_) => OriginalSound::Busy,
         }
     }
@@ -1898,6 +2048,18 @@ fn held_item(key: &str) -> String {
 
 /// Why nothing is tried for a kept file while AcoustID does not answer.
 pub const KEPT_BUSY: &str = "AcoustID is busy, try again";
+
+/// The line a heart holds with when the kept version Octo plays turns out to be another song.
+pub const KEPT_VIDEO_ANOTHER_SONG: &str = "The song's YouTube video turned out to be another song";
+
+/// The line a kept file's heart holds with when the kept file is another song.
+fn another_song_line(heart: &KeptHeart) -> &'static str {
+    if heart.server_made {
+        KEPT_VIDEO_ANOTHER_SONG
+    } else {
+        ANOTHER_SONG_PLAYED
+    }
+}
 
 /// What a replacement of a library file is judged by.
 #[derive(Debug, Clone, PartialEq, Eq)]

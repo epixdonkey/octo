@@ -8,6 +8,7 @@ use chrono::TimeZone;
 use octo_core::settings::{AppSettings, RadioSourceSettings};
 
 use super::*;
+use crate::services::library::navidrome_song_walk::collect_pages;
 use crate::services::sonic::sonic_client::{SonicDropped, SonicFeatures, SonicHealth};
 use crate::services::sonic::transition_store::TransitionLookup;
 
@@ -219,15 +220,18 @@ impl Library {
     }
 }
 
-#[async_trait]
-impl ISonicLibrary for Library {
-    /// As Navidrome's native API answers: the count is the page's rows before missing songs were
-    /// left out, not the library's.
-    async fn list(&self, start: i32, count: i32) -> Option<(Vec<LibrarySongRow>, usize)> {
+impl Library {
+    /// One page as Navidrome's native API answers: the count is the page's rows before missing
+    /// songs were left out, not the library's. A page fails when it covers the failing offset (the
+    /// walk asks each page from one row early).
+    fn page(&self, start: i32, count: i32) -> Option<(Vec<LibrarySongRow>, usize)> {
         if start == 0 {
             self.lists.fetch_add(1, Ordering::SeqCst);
         }
-        if !self.listable.load(Ordering::SeqCst) || *self.failing_page.lock() == Some(start) {
+        let failing = *self.failing_page.lock();
+        if !self.listable.load(Ordering::SeqCst)
+            || failing.is_some_and(|at| (start..start + count).contains(&at))
+        {
             return None;
         }
         let rows = self.rows.lock();
@@ -245,6 +249,13 @@ impl ISonicLibrary for Library {
                 .collect(),
             len,
         ))
+    }
+}
+
+#[async_trait]
+impl ISonicLibrary for Library {
+    async fn list_all(&self) -> Result<Vec<LibrarySongRow>, (WalkFailure, bool)> {
+        collect_pages(|start, count| async move { self.page(start, count) }).await
     }
 
     async fn arrived(&self, id: &str) -> Option<LibrarySongRow> {
@@ -436,7 +447,7 @@ async fn without_a_navidrome_sign_in_it_says_so() {
         t.state()
             .1
             .unwrap()
-            .contains("Octo needs its own Navidrome sign-in")
+            .contains("Octo could not read your library from Navidrome.")
     );
 }
 
@@ -580,6 +591,43 @@ async fn a_page_that_fails_forgets_nothing() {
     assert_eq!(t.worker.status().state, "Waiting");
     assert_eq!(t.store.read(|s| s.songs.len()), 1);
     assert_eq!(t.store.read(|s| s.pass), 0);
+}
+
+/// A list that read pages and then failed is not asked for again for an hour; the hold line says
+/// so. A list that read nothing keeps the minute's retry (the unlistable test above).
+/// Fails without: `sonic_analysis_worker.rs`.
+#[tokio::test]
+async fn a_list_that_read_pages_and_failed_is_not_asked_for_again_for_an_hour() {
+    let t = make(None);
+    for i in 0..PAGE_SIZE + 5 {
+        t.library.add_listed(&format!("s{i}"));
+    }
+    *t.library.failing_page.lock() = Some(PAGE_SIZE);
+    let lists = || t.library.lists.load(Ordering::SeqCst);
+
+    t.tick().await;
+    assert_eq!(
+        t.state(),
+        (
+            "Waiting".to_string(),
+            Some("Octo could not read your library from Navidrome. Trying again in an hour.".to_string())
+        )
+    );
+    assert_eq!(lists(), 1);
+
+    t.advance(TimeDelta::minutes(1));
+    t.tick().await;
+    assert_eq!(lists(), 1, "a minute later the list is not asked for");
+    assert_eq!(t.state().0, "Waiting");
+
+    *t.library.failing_page.lock() = None;
+    t.advance(TimeDelta::minutes(59));
+    t.tick().await;
+    assert_eq!(lists(), 2, "an hour on it is asked again");
+    assert_ne!(
+        t.state().1.as_deref(),
+        Some("Octo could not read your library from Navidrome. Trying again in an hour.")
+    );
 }
 
 #[tokio::test]
@@ -1723,4 +1771,142 @@ fn navidromes_bpm_of_0_is_no_bpm_tag() {
         .expect("rows");
     let bpms: Vec<Option<i32>> = rows.iter().map(|row| row.bpm).collect();
     assert_eq!(bpms, [Some(124), None, None]);
+}
+
+#[tokio::test]
+async fn profiles_are_read_unless_paused_or_octo_sonic_is_off_and_a_resume_is_signaled() {
+    let t = make(None);
+    let resumed = t.worker.resumed();
+    assert!(t.worker.reads_profiles());
+    assert!(resumed.notified().now_or_never().is_none());
+    t.worker.set_paused(true);
+    assert!(!t.worker.reads_profiles());
+    assert!(resumed.notified().now_or_never().is_none());
+    t.worker.set_paused(false);
+    assert!(t.worker.reads_profiles());
+    assert!(resumed.notified().now_or_never().is_some(), "unpaused");
+    // Unpausing a worker that was not paused signals nothing.
+    t.worker.set_paused(false);
+    assert!(resumed.notified().now_or_never().is_none());
+
+    t.sidecar.off.store(true, Ordering::SeqCst);
+    t.tick().await;
+    assert_eq!(t.worker.status().state, "Off");
+    assert!(!t.worker.reads_profiles());
+    assert!(resumed.notified().now_or_never().is_none());
+    t.tick().await;
+    assert!(resumed.notified().now_or_never().is_none(), "still off");
+    t.sidecar.off.store(false, Ordering::SeqCst);
+    t.tick().await;
+    assert!(t.worker.reads_profiles());
+    assert!(resumed.notified().now_or_never().is_some(), "back from off");
+}
+
+#[tokio::test]
+async fn a_song_first_in_line_waits_there_once() {
+    let t = make(None);
+    for _ in 0..3 {
+        t.worker.arrived_first("a");
+    }
+    t.worker.pass.lock().rows = Some(Vec::new());
+    t.worker.relisted(
+        Ok(vec![LibrarySongRow {
+            id: "a".into(),
+            ..Default::default()
+        }]),
+        Utc::now(),
+    );
+
+    assert_eq!(t.worker.first.lock().len(), 1);
+}
+
+#[tokio::test]
+async fn an_outside_song_that_lands_again_takes_its_newest_file() {
+    let t = make(None);
+    t.worker.arrived_outside("youtube:abc", "/old/abc.m4a");
+    t.worker.arrived_outside("youtube:abc", "/new/abc.m4a");
+
+    assert_eq!(
+        t.worker.outside_waiting(),
+        [("youtube:abc".to_string(), "/new/abc.m4a".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn outside_songs_whose_file_is_gone_leave_the_line_at_512() {
+    let t = make(None);
+    let looked = t.worker.outside_looked();
+    let gone = t._dir.path().join("gone");
+    let arrive = |i: usize| {
+        let path = gone.join(format!("{i}.m4a"));
+        t.worker
+            .arrived_outside(&format!("youtube:{i}"), &path.to_string_lossy());
+    };
+    for i in 0..512 {
+        arrive(i);
+    }
+    tokio::time::timeout(Duration::from_secs(10), looked.notified())
+        .await
+        .expect("the look ended");
+    for i in 512..600 {
+        arrive(i);
+    }
+
+    assert_eq!(
+        t.worker.outside_waiting().len(),
+        88,
+        "the 512 whose file is gone left the line"
+    );
+}
+
+#[tokio::test]
+async fn a_look_that_keeps_n_files_waits_for_twice_n_before_the_next() {
+    let t = make(None);
+    let looked = t.worker.outside_looked();
+    for i in 0..700 {
+        let path = t._dir.path().join(format!("o{i}.m4a"));
+        std::fs::write(&path, b"some sound").expect("writes");
+        t.worker
+            .arrived_outside(&format!("youtube:{i}"), &path.to_string_lossy());
+        if t.worker.outside_looking() {
+            tokio::time::timeout(Duration::from_secs(10), looked.notified())
+                .await
+                .expect("the look ended");
+        }
+    }
+
+    assert_eq!(
+        t.worker.outside_looks(),
+        1,
+        "one look at 512 left 512, so the next waits for 1,024"
+    );
+    assert_eq!(t.worker.outside_waiting().len(), 700);
+}
+
+#[tokio::test]
+async fn a_look_at_outside_files_never_keeps_the_worker_alive() {
+    let t = make(None);
+    let hold = Arc::new(Notify::new());
+    t.worker.hold_outside_looks(hold.clone());
+    let looked = t.worker.outside_looked();
+    let gone = t._dir.path().join("gone");
+    for i in 0..512 {
+        let path = gone.join(format!("{i}.m4a"));
+        t.worker
+            .arrived_outside(&format!("youtube:{i}"), &path.to_string_lossy());
+    }
+    assert!(t.worker.outside_looking(), "a look is waiting on the hold");
+
+    let T { worker, .. } = t;
+    let weak = Arc::downgrade(&worker);
+    drop(worker);
+    assert!(
+        weak.upgrade().is_none(),
+        "nothing holds the worker, the waiting look included"
+    );
+    hold.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(10), looked.notified())
+        .await
+        .expect("the look ended without its worker");
 }

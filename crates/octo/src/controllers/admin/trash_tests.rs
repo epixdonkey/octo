@@ -101,6 +101,7 @@ fn trashed(root: &Path, id: &str, with_lyrics: bool) -> (LibraryActionEntry, Pat
         at_utc: Utc::now(),
         sidecars: Some(sidecars),
         mappings: None,
+        ..Default::default()
     };
     let mut manifest_path = trashed.clone().into_os_string();
     manifest_path.push(".octo-action.json");
@@ -260,6 +261,7 @@ fn replaced_by(
         at_utc: Utc::now(),
         sidecars: None,
         mappings: None,
+        ..Default::default()
     };
     let mut manifest_path = old.clone().into_os_string();
     manifest_path.push(".octo-action.json");
@@ -477,6 +479,7 @@ async fn put_back_lifts_exactly_the_denial_the_wrong_song_made() {
     entry.denied_source = Some(DeniedSource {
         username: "peer".into(),
         filename: "Music\\teardrop.mp3".into(),
+        scope: None,
     });
     dash.state.library_action_journal.record(entry);
 

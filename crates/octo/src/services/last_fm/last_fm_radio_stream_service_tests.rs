@@ -30,6 +30,8 @@ struct Downloads {
     broken: Mutex<HashSet<String>>,
     asked: Mutex<Vec<(String, String)>>,
     padding: Mutex<usize>,
+    /// The YouTube video every stream says it came from.
+    video: Mutex<Option<String>>,
 }
 
 #[async_trait]
@@ -109,8 +111,9 @@ impl IDownloadService for Downloads {
             quality: None,
             status_code: 200,
             content_range: None,
-            video_id: None,
+            video_id: self.video.lock().clone(),
             itag: None,
+            seconds: None,
         }))
     }
 }
@@ -489,6 +492,129 @@ async fn the_ready_pool_rotates_from_the_tune_in_start_and_the_warm_uses_externa
     assert_eq!(published.len(), 3);
 }
 
+/// The bodies of the listens `server` took.
+async fn listen_bodies(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| request.url.path() == "/1/submit-listens")
+        .map(|request| String::from_utf8_lossy(&request.body).to_string())
+        .collect()
+}
+
+/// A radio track's ListenBrainz listen carries the proof's recording, artists and one ISRC only
+/// when the video its stream came from is the proven one; a stream of another video carries none.
+#[tokio::test]
+async fn the_radio_listen_carries_proven_ids_only_for_the_proven_video() {
+    for (streamed, carries) in [("AAAAAAAAAA1", true), ("BBBBBBBBBB2", false)] {
+        let fixture = fixture(-16).await;
+        let listen_brainz = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"status":"ok"}"#))
+            .mount(&listen_brainz)
+            .await;
+        let settings = fixture.service.shared.settings.clone();
+        let mut tokened = settings.current().as_ref().clone();
+        tokened.listen_brainz.token = "lb-token".into();
+        settings.set(tokened);
+        let registry = fixture.service.shared.registry.clone();
+        let one = registry.register(octo_core::soulseek::SoulseekRouting {
+            kind: octo_core::soulseek::RoutingKind::Song,
+            artist: Some("Artist 0".into()),
+            title: Some("One".into()),
+            ..Default::default()
+        });
+        registry.set_you_tube_id(&one, "AAAAAAAAAA1");
+        assert!(registry.set_proven(
+            &one,
+            octo_core::soulseek::ProvenIds {
+                video: "AAAAAAAAAA1".into(),
+                recording: Some("rec-1".into()),
+                artist_ids: vec!["artist-1".into()],
+                isrcs: vec!["GBAAA0000001".into()],
+            }
+        ));
+        let metadata = Arc::new(FakeMetadata::default());
+        for (index, title) in TITLES.iter().enumerate() {
+            metadata.hits.lock().insert(
+                (format!("Artist {index}"), title.to_string()),
+                Song {
+                    id: format!("ext-soulseek-song-{title}"),
+                    external_id: (index == 0).then(|| one.clone()),
+                    artist: format!("Artist {index}"),
+                    title: title.to_string(),
+                    ..Default::default()
+                },
+            );
+        }
+        *fixture.downloads.video.lock() = Some(streamed.to_string());
+        let shared = Shared_ {
+            metadata: metadata.clone(),
+            listen_brainz: Some(Arc::new(
+                crate::services::listen_brainz::ListenBrainzService::with_parts(
+                    reqwest::Client::new(),
+                    &listen_brainz.uri(),
+                    settings.clone(),
+                ),
+            )),
+            ..clone_shared(&fixture.service.shared)
+        };
+        let service = LastFmRadioStreamService {
+            resolver: LastFmRadioTrackResolver::new(
+                fixture.service.proxy.clone(),
+                metadata,
+                shared.registry.clone(),
+            ),
+            shared: Arc::new(shared),
+            ..fixture.service.clone()
+        };
+        let session = session(&fixture);
+        let hang_up = CancellationToken::new();
+        let mut client = Client {
+            received: Arc::default(),
+            limit: usize::MAX,
+            hang_up: hang_up.clone(),
+        };
+        // The stream runs until the first track's listen arrives.
+        let listened = async {
+            loop {
+                let found = listen_bodies(&listen_brainz)
+                    .await
+                    .into_iter()
+                    .find(|body| body.contains(r#""track_name":"One""#));
+                if let Some(body) = found {
+                    hang_up.cancel();
+                    return body;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        let (_, body) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(service.stream(&session, &mut client, &hang_up, false), listened)
+        })
+        .await
+        .expect("the first track's listen arrives");
+
+        assert_eq!(
+            body.contains(r#""recording_mbid":"rec-1""#),
+            carries,
+            "{streamed}: {body}"
+        );
+        assert_eq!(
+            body.contains(r#""artist_mbids":["artist-1"]"#),
+            carries,
+            "{streamed}: {body}"
+        );
+        assert_eq!(
+            body.contains(r#""isrc":"GBAAA0000001""#),
+            carries,
+            "{streamed}: {body}"
+        );
+    }
+}
+
 fn clone_shared(shared: &Shared_) -> Shared_ {
     Shared_ {
         state: shared.state.clone(),
@@ -509,6 +635,7 @@ fn clone_shared(shared: &Shared_) -> Shared_ {
         recommendations: shared.recommendations.clone(),
         family: shared.family.clone(),
         listening: shared.listening.clone(),
+        streamed: Default::default(),
     }
 }
 
@@ -754,4 +881,80 @@ async fn a_song_cut_off_is_not_remembered_as_served() {
         .map(|track| track.title)
         .collect();
     assert_eq!(served, ["One"]);
+}
+
+/// Radio's resolve of a song pinned to a video its takes mark offers the video a source named as
+/// no song row: the marked pin stays and is queued for the recheck. Fails if radio's video is
+/// offered as the song's row: the one writer over a marked pin replaces the pin with it.
+#[tokio::test]
+async fn a_radio_resolve_keeps_a_marked_pin_and_queues_the_recheck() {
+    let fixture = fixture(-16).await;
+    let registry = fixture.service.shared.registry.clone();
+    let id = registry.register(octo_core::soulseek::SoulseekRouting {
+        kind: octo_core::soulseek::RoutingKind::Song,
+        artist: Some("Massive Attack".into()),
+        title: Some("Teardrop".into()),
+        isrc: Some("GBAAA9800001".into()),
+        ..Default::default()
+    });
+    assert!(registry.set_you_tube_id(&id, "markedtake1"));
+    assert!(registry.mark_take(&id, "markedtake1", &["rec-teardrop".to_string()]));
+    registry.take_rechecks();
+    let metadata = Arc::new(FakeMetadata::default());
+    metadata.hits.lock().insert(
+        ("Massive Attack".to_string(), "Teardrop".to_string()),
+        Song {
+            id: id.clone(),
+            artist: "Massive Attack".into(),
+            title: "Teardrop".into(),
+            ..Default::default()
+        },
+    );
+    let resolver = LastFmRadioTrackResolver::new(fixture.service.proxy.clone(), metadata, registry.clone());
+
+    let song = resolver
+        .resolve(
+            "Massive Attack",
+            "Teardrop",
+            None,
+            None,
+            &IndexMap::new(),
+            Some(("songrow0001", Some(330))),
+        )
+        .await;
+
+    assert_eq!(song.map(|song| song.id), Some(id.clone()));
+    assert_eq!(
+        registry
+            .peek(&id)
+            .expect("registered")
+            .snapshot()
+            .you_tube_id
+            .as_deref(),
+        Some("markedtake1"),
+        "radio never replaces a marked pin"
+    );
+    assert_eq!(registry.take_rechecks(), vec![id]);
+}
+
+/// A warm that panics lets go of its station's key, so the next warm of that station runs.
+#[tokio::test]
+async fn a_warm_that_panics_lets_the_station_warm_again() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    use crate::services::common::test_fakes::until;
+
+    let fixture = fixture(0).await;
+    let session = session(&fixture);
+    let hook = Arc::clone(&fixture.service.warm_hook);
+    hook.panic.store(true, SeqCst);
+
+    fixture.service.warm_ready_pool(&session);
+    until(|| hook.runs.load(SeqCst) == 1).await;
+    until(|| fixture.service.pool_warmers.lock().is_empty()).await;
+
+    fixture.service.warm_ready_pool(&session);
+    until(|| hook.runs.load(SeqCst) == 2).await;
+    until(|| fixture.service.pool_warmers.lock().is_empty()).await;
+    assert_eq!(fixture.service.get_ready_pool(&session).len(), READY_POOL_SIZE);
 }

@@ -12,11 +12,12 @@ use octo_core::common::dotnet;
 use octo_core::common::song_versions::strip_versions;
 use octo_core::common::version_gap::{self, Against};
 use octo_core::fingerprint::heart_gate::{GateVerdict, HeardSource, HeartGate, WaitingFor};
+use octo_core::fingerprint::name_check::{self, ArtistTest, AskedIdentity, NameDecision};
 use octo_core::fingerprint::recording_identity::{self, RecordingFacts, RecordingKind, Takes};
 use octo_core::fingerprint::verification::{AnswerReading, MIN_SOURCES_TO_CONFIRM};
 use octo_core::fingerprint::{
-    AcoustIdLookup, AcoustIdRecording, AcoustIdResult, InconclusiveReason, TrackMatchComparer,
-    VerificationResult, VerificationVerdict,
+    AcoustIdLookup, AcoustIdRecording, AcoustIdResult, InconclusiveReason, VerificationResult,
+    VerificationVerdict,
 };
 use octo_core::settings::SettingsStore;
 use octo_core::tagging::FingerprintVerifier;
@@ -28,13 +29,17 @@ use super::acoust_id_client::AcoustIdClient;
 use super::acoust_id_rate_limiter::{AcoustIdRateLimiter, LookupClass};
 use super::catalog_clip::{CatalogClip, ClipPrints};
 use super::heard_master_check::HeardMasterCheck;
-use super::music_brainz_client::{CatalogQuestions, MusicBrainzClient, MusicBrainzError};
+use super::imitation_play::ImitationLane;
+use super::music_brainz_client::{
+    CatalogQuestions, HeartQuestions, Lane, MusicBrainzClient, MusicBrainzError,
+};
 use super::preview_check::{self, PreviewOutcome, PreviewRequest, PreviewSource};
 use crate::services::common::SoulseekHoldStore;
-use crate::services::prefetch::HeardSamples;
 use crate::services::prefetch::heard_samples::ResumeHold;
+use crate::services::prefetch::{HeardSamples, PreviewCopies};
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::soulseek::rejected_peer_registry::RejectedPeerRegistry;
+use crate::services::soulseek::song_video_pick::VideoPicker;
 
 /// The ISRCs MusicBrainz listed per recording id, with ids compared ignoring case.
 pub type RecordingIsrcs = HashMap<String, Vec<String>>;
@@ -64,6 +69,18 @@ pub struct HeartCandidate {
     pub acquisition_key: String,
 }
 
+/// What MusicBrainz is known to have said of an asked song (see
+/// [`DownloadVerificationService::known_names`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KnownNames {
+    /// The artist ids a search by the routing artist's name found: one a credit carries agrees.
+    pub searched_ids: Vec<String>,
+    /// Those artists' names and aliases.
+    pub searched_names: Vec<String>,
+    /// The names and aliases of R's decisive artists.
+    pub artist_names: Vec<String>,
+}
+
 /// One file judged for one gate.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeartCheck {
@@ -81,18 +98,15 @@ pub enum GateBuild {
     /// Judge every file with this gate.
     Ready(HeartGate),
     /// The heart holds before any source runs (a busy answer, AcoustID off and the clip check
-    /// unsettled, a believed different song with nothing to try), with its downloads line.
-    /// `question` is the MusicBrainz question that did not answer, when that is what it waits for.
+    /// unsettled, a believed different song with nothing to try, nothing that could prove a copy
+    /// until a play), with its downloads line. `question` is the MusicBrainz question that did
+    /// not answer, when that is what it waits for.
     Hold {
         gate: HeartGate,
         waiting_for: WaitingFor,
         line: String,
         question: Option<String>,
     },
-    /// The heart ends before any source runs, with its downloads line: it was never played, no
-    /// video can stand in for it, and the catalog names no recording, so nothing could ever prove
-    /// a copy.
-    End { gate: HeartGate, line: String },
 }
 
 /// What the heart gate reads besides AcoustID: the songs and what each person heard, the heard
@@ -108,6 +122,14 @@ pub struct HeartParts {
     pub catalog: Arc<dyn CatalogQuestions>,
     pub holds: Arc<SoulseekHoldStore>,
     pub rejected: Arc<RejectedPeerRegistry>,
+    /// The pick of each song's video, and what follows a dead one.
+    pub picker: Arc<VideoPicker>,
+    /// The whole copies of songs' videos, which an imitation of a play is printed from.
+    pub copies: Arc<PreviewCopies>,
+    /// One imitation at a time.
+    pub lane: Arc<ImitationLane>,
+    /// The notes of each song heart's final clip check, which the coordinator reads too.
+    pub checked: Arc<super::checked_videos::CheckedVideos>,
 }
 
 /// Asks what a finished download actually contains, rather than what its name and advertised
@@ -125,6 +147,10 @@ pub struct DownloadVerificationService {
     spectrum: Option<Arc<SpectrumAnalyzer>>,
     /// What the heart gate reads, once the app has built it.
     heart: OnceLock<HeartParts>,
+    /// The catalog the download expectation asks, once the app gave it.
+    lengths: OnceLock<Arc<dyn crate::services::common::expected_length::LengthCatalog>>,
+    /// The shim's client, for the heard video's own length.
+    resolver: OnceLock<Arc<crate::services::you_tube::YouTubeResolver>>,
     /// Resumes a hold by its key when what it waited for answers.
     resume: parking_lot::Mutex<Option<ResumeHold>>,
     /// Clip prints a gate took for a person, by song and person, until their hold keeps them.
@@ -158,10 +184,47 @@ impl DownloadVerificationService {
             music_brainz,
             spectrum,
             heart: OnceLock::new(),
+            lengths: OnceLock::new(),
+            resolver: OnceLock::new(),
             resume: parking_lot::Mutex::new(None),
             clip_prints: parking_lot::Mutex::new(HashMap::new()),
             file_questions: parking_lot::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Gives the heart gate the catalog its expectation asks. Once only.
+    pub fn use_length_catalog(
+        &self,
+        catalog: Arc<dyn crate::services::common::expected_length::LengthCatalog>,
+    ) {
+        let _ = self.lengths.set(catalog);
+    }
+
+    /// Gives the heart gate the shim's client, for heard lengths. Once only.
+    pub fn use_resolver(&self, resolver: Arc<crate::services::you_tube::YouTubeResolver>) {
+        let _ = self.resolver.set(resolver);
+    }
+
+    /// Whether the expectation's catalog was given.
+    #[cfg(test)]
+    pub(crate) fn has_length_catalog(&self) -> bool {
+        self.lengths.get().is_some()
+    }
+
+    /// Whether the shim's client was given.
+    #[cfg(test)]
+    pub(crate) fn has_resolver(&self) -> bool {
+        self.resolver.get().is_some()
+    }
+
+    pub(crate) fn length_catalog(
+        &self,
+    ) -> Option<Arc<dyn crate::services::common::expected_length::LengthCatalog>> {
+        self.lengths.get().cloned()
+    }
+
+    pub(crate) fn resolver(&self) -> Option<&crate::services::you_tube::YouTubeResolver> {
+        self.resolver.get().map(|resolver| resolver.as_ref())
     }
 
     /// Whether a file that claims to be lossless really is, by its spectrum. Unknown, and no
@@ -302,6 +365,31 @@ impl DownloadVerificationService {
         requested_isrc: Option<&str>,
         takes: &Takes,
     ) -> VerificationResult {
+        self.verify_labeled_with(
+            path,
+            labels,
+            requested_artist,
+            requested_title,
+            requested_isrc,
+            takes,
+            &AskedIdentity::default(),
+        )
+        .await
+    }
+
+    /// [`Self::verify_labeled`] held to the song the download asked for by its own gates' R: a
+    /// recording among R's agrees whatever its names, R's MusicBrainz names and recording titles
+    /// count beside the routing's, and R's artist ids decide before names do.
+    pub async fn verify_labeled_with(
+        &self,
+        path: &str,
+        labels: &LabelSource,
+        requested_artist: Option<&str>,
+        requested_title: Option<&str>,
+        requested_isrc: Option<&str>,
+        takes: &Takes,
+        identity: &AskedIdentity,
+    ) -> VerificationResult {
         self.verify_on(
             path,
             labels,
@@ -310,6 +398,7 @@ impl DownloadVerificationService {
             requested_isrc,
             takes,
             false,
+            identity,
         )
         .await
     }
@@ -331,6 +420,7 @@ impl DownloadVerificationService {
             None,
             &Takes::Any,
             true,
+            &AskedIdentity::default(),
         )
         .await
     }
@@ -345,6 +435,7 @@ impl DownloadVerificationService {
         requested_isrc: Option<&str>,
         takes: &Takes,
         background: bool,
+        identity: &AskedIdentity,
     ) -> VerificationResult {
         if !self.remembers_rejections() {
             return VerificationResult::inconclusive();
@@ -374,6 +465,7 @@ impl DownloadVerificationService {
                 tagged_match,
                 takes,
                 background,
+                identity,
             )
             .await
         } else {
@@ -386,7 +478,7 @@ impl DownloadVerificationService {
                 if verdict.verdict == VerificationVerdict::Inconclusive
                     && matches!(takes, Takes::Only(_)) =>
             {
-                self.with_tagged_recording(verdict, tags, requested_title, background)
+                self.with_tagged_recording(verdict, tags, requested_title, background, identity)
                     .await
             }
             _ => verdict,
@@ -416,7 +508,8 @@ impl DownloadVerificationService {
     /// copied and audio is not, and neither is a fingerprint that named a recording whose ISRCs
     /// were not found, or the right recording at a length far from the file's (those go to a
     /// person). Neither is a link only one person's submissions stand behind: a tag is copied with
-    /// the file, so it is no second word on what the sound is.
+    /// the file, so it is no second word on what the sound is. Nor is a recording named in another
+    /// script: the tag says nothing of whether its names are the song's.
     pub fn with_tagged_isrc(
         verdict: VerificationResult,
         isrc: Option<&str>,
@@ -427,6 +520,7 @@ impl DownloadVerificationService {
             || verdict.reason == InconclusiveReason::SourceDisagreed
             || verdict.reason == InconclusiveReason::LengthOff
             || verdict.reason == InconclusiveReason::LoneLink
+            || verdict.reason == InconclusiveReason::OtherScript
         {
             return verdict;
         }
@@ -437,6 +531,7 @@ impl DownloadVerificationService {
                 "the file's own tags carry the requested ISRC {}",
                 isrc.unwrap_or("")
             )),
+            by_code: true,
             ..verdict
         }
     }
@@ -452,6 +547,7 @@ impl DownloadVerificationService {
         path: &str,
         requested_title: Option<&str>,
         background: bool,
+        identity: &AskedIdentity,
     ) -> VerificationResult {
         let (Some(music_brainz), Some(requested_title)) = (&self.music_brainz, requested_title) else {
             return verdict;
@@ -472,7 +568,7 @@ impl DownloadVerificationService {
                 Ok(Ok(Some(facts))) => facts,
                 _ => return verdict,
             };
-        Self::settle_by_tagged_recording(verdict, requested_title, &facts)
+        Self::settle_by_tagged_recording_for(verdict, identity, requested_title, &facts)
     }
 
     /// [`Self::with_tagged_recording`]'s decision, apart from the I/O. A link one person's
@@ -483,7 +579,22 @@ impl DownloadVerificationService {
         requested_title: &str,
         tagged: &RecordingFacts,
     ) -> VerificationResult {
-        if !same_song_any_version(requested_title, &tagged.title) {
+        Self::settle_by_tagged_recording_for(verdict, &AskedIdentity::default(), requested_title, tagged)
+    }
+
+    /// [`Self::settle_by_tagged_recording`] with the asked identity: the tags' recording is the
+    /// same song when its title is, in any version, the routing title or one of R's recording
+    /// titles (the name rule's asked titles); its version is read against the routing title only.
+    pub fn settle_by_tagged_recording_for(
+        verdict: VerificationResult,
+        identity: &AskedIdentity,
+        requested_title: &str,
+        tagged: &RecordingFacts,
+    ) -> VerificationResult {
+        if !name_check::asked_titles(identity, requested_title)
+            .iter()
+            .any(|title| same_song_any_version(title, &tagged.title))
+        {
             return verdict;
         }
         let Some(gap) = version_gap::version_gap(requested_title, &tagged.title, Against::Recording) else {
@@ -603,6 +714,7 @@ impl DownloadVerificationService {
         tagged_match: bool,
         takes: &Takes,
         background: bool,
+        identity: &AskedIdentity,
     ) -> VerificationResult {
         let settings = self.settings.current().soulseek.clone();
         let fingerprint = self
@@ -695,12 +807,13 @@ impl DownloadVerificationService {
                 (seconds, file_ms),
                 takes,
                 (settings.effective_acoust_id_timeout_seconds(), background),
+                identity,
             )
             .await;
         let mut verdict = VerificationResult {
             fingerprint: Some(print),
             duration_seconds: seconds,
-            ..Self::decide_with(
+            ..Self::decide_asked(
                 &lookup,
                 requested_artist,
                 requested_title,
@@ -709,13 +822,13 @@ impl DownloadVerificationService {
                 (seconds, file_ms),
                 takes,
                 &facts,
+                identity,
             )
         };
 
         // A recording whose name reads differently from the request may still be it: a title in
         // its own script, or translated. Its ISRCs settle that when the request carried one.
-        let named_otherwise =
-            verdict.verdict == VerificationVerdict::Mismatch || is_lone_link_elsewhere(&verdict);
+        let named_otherwise = asks_recording_isrcs(&verdict, identity);
         if let (true, Some(isrc), Some(music_brainz)) = (named_otherwise, isrc, &self.music_brainz) {
             let recording_isrcs = Self::recording_isrcs(
                 music_brainz,
@@ -760,6 +873,13 @@ impl DownloadVerificationService {
                 verdict.matched_title.as_deref().unwrap_or("")
             );
         } else if verdict.verdict == VerificationVerdict::Inconclusive
+            && verdict.reason == InconclusiveReason::OtherScript
+        {
+            info!(
+                "acoustid names {} for '{artist} - {title}' in another script; its names can neither confirm nor refuse it",
+                verdict.describe()
+            );
+        } else if verdict.verdict == VerificationVerdict::Inconclusive
             && verdict.reason == InconclusiveReason::SourceDisagreed
         {
             info!(
@@ -800,6 +920,7 @@ impl DownloadVerificationService {
         (seconds, file_ms): (i32, Option<i64>),
         takes: &Takes,
         (timeout_seconds, background): (i32, bool),
+        identity: &AskedIdentity,
     ) -> FactsById {
         let mut found = FactsById::new();
         let Some(music_brainz) = &self.music_brainz else {
@@ -810,8 +931,8 @@ impl DownloadVerificationService {
         };
         let agreeing = agreeing_in(
             best,
-            requested_artist.unwrap_or(""),
-            requested_title.unwrap_or(""),
+            identity,
+            (requested_artist.unwrap_or(""), requested_title.unwrap_or("")),
             seconds,
         );
         let mut ids: Vec<String> = Vec::new();
@@ -934,7 +1055,8 @@ impl DownloadVerificationService {
     /// A recording that lists the ISRC names the song, but the sound is tied to it only as firmly
     /// as its submissions: fewer than `MIN_SOURCES_TO_CONFIRM` over every recording listing the
     /// code leave a lone link carrying that recording, for the song's YouTube preview to settle.
-    /// A lone link to another song is settled the same way as a mismatch.
+    /// A lone link to another song is settled the same way as a mismatch. So is a recording named
+    /// in another script, which no recording listing the code leaves as it was.
     pub fn settle_by_isrc(
         verdict: VerificationResult,
         lookup: &AcoustIdLookup,
@@ -944,7 +1066,10 @@ impl DownloadVerificationService {
         recording_isrcs: &RecordingIsrcs,
         tagged_match: bool,
     ) -> VerificationResult {
-        if verdict.verdict != VerificationVerdict::Mismatch && !is_lone_link_elsewhere(&verdict) {
+        if verdict.verdict != VerificationVerdict::Mismatch
+            && !is_lone_link_elsewhere(&verdict)
+            && verdict.reason != InconclusiveReason::OtherScript
+        {
             return verdict;
         }
         let Some(best) = best_qualifying(lookup, threshold) else {
@@ -982,10 +1107,15 @@ impl DownloadVerificationService {
                     agreed.artist_credit(),
                     agreed.title
                 )),
+                by_code: true,
                 ..confirm(best, agreed, tags_authoritative)
             };
         }
 
+        // A match named in another script stays one: a copied tag is no word on its names.
+        if verdict.reason == InconclusiveReason::OtherScript {
+            return verdict;
+        }
         if tagged_match && !recording_isrcs.is_empty() && recording_isrcs.values().all(Vec::is_empty) {
             return VerificationResult {
                 verdict: VerificationVerdict::Inconclusive,
@@ -1037,6 +1167,34 @@ impl DownloadVerificationService {
         takes: &Takes,
         facts: &FactsById,
     ) -> VerificationResult {
+        Self::decide_asked(
+            lookup,
+            requested_artist,
+            requested_title,
+            threshold,
+            tags_authoritative,
+            (duration_seconds, file_ms),
+            takes,
+            facts,
+            &AskedIdentity::default(),
+        )
+    }
+
+    /// [`Self::decide_with`] held to the song the download asked for by its own gates' R
+    /// (`identity`): a recording among R's agrees whatever its names; otherwise names decide by
+    /// the one name rule, R's artist ids, names and recording titles among them, and names that
+    /// cannot be compared with the request's neither confirm nor refuse.
+    pub fn decide_asked(
+        lookup: &AcoustIdLookup,
+        requested_artist: Option<&str>,
+        requested_title: Option<&str>,
+        threshold: f64,
+        tags_authoritative: bool,
+        (duration_seconds, file_ms): (i32, Option<i64>),
+        takes: &Takes,
+        facts: &FactsById,
+        identity: &AskedIdentity,
+    ) -> VerificationResult {
         VerificationResult {
             lookup: Some(lookup.clone()),
             threshold,
@@ -1048,6 +1206,7 @@ impl DownloadVerificationService {
                 (duration_seconds, file_ms),
                 takes,
                 facts,
+                identity,
             )
         }
     }
@@ -1100,17 +1259,34 @@ impl DownloadVerificationService {
         requested_title: Option<&str>,
         duration_seconds: i32,
     ) -> Option<String> {
-        let (artist, title) = (requested_artist.unwrap_or(""), requested_title.unwrap_or(""));
+        Self::agreeing_candidate_for(
+            lookup,
+            &AskedIdentity::default(),
+            requested_artist,
+            requested_title,
+            duration_seconds,
+        )
+    }
+
+    /// [`Self::agreeing_candidate`] held to the asked identity: a recording among R's agrees
+    /// whatever its names.
+    pub fn agreeing_candidate_for(
+        lookup: &AcoustIdLookup,
+        identity: &AskedIdentity,
+        requested_artist: Option<&str>,
+        requested_title: Option<&str>,
+        duration_seconds: i32,
+    ) -> Option<String> {
+        let request = (requested_artist.unwrap_or(""), requested_title.unwrap_or(""));
         let mut ids: Vec<&str> = Vec::new();
         for recording in lookup.results.iter().flat_map(|r| &r.recordings) {
-            let agrees = !recording.recording_id.is_empty()
-                && TrackMatchComparer::title_matches(title, &recording.title)
-                && TrackMatchComparer::artist_matches(artist, &recording.artist_credit(), &recording.artists)
+            let fits = !recording.recording_id.is_empty()
+                && agrees(recording, identity, request)
                 && (duration_seconds <= 0
                     || recording
                         .duration_seconds
                         .is_none_or(|d| (d - duration_seconds).abs() <= 7));
-            if agrees
+            if fits
                 && !ids
                     .iter()
                     .any(|id| dotnet::eq_ignore_case(id, &recording.recording_id))
@@ -1119,6 +1295,28 @@ impl DownloadVerificationService {
             }
         }
         (ids.len() == 1).then(|| ids[0].to_string())
+    }
+
+    /// What MusicBrainz is known to have said of the asked song, never asked now: the artist ids
+    /// and names a search by the routing artist's name found, as it is kept, and the names
+    /// and aliases of the decisive artists among `artist_ids`. Empty without MusicBrainz.
+    pub fn known_names(&self, routing_artist: &str, artist_ids: &[String]) -> KnownNames {
+        let Some(music_brainz) = self.music_brainz.clone() else {
+            return KnownNames::default();
+        };
+        let searched = music_brainz
+            .known_asked_artists_of(routing_artist)
+            .unwrap_or_default();
+        let artist_names = match self.heart.get() {
+            Some(parts) => HeartQuestions::new(music_brainz, Arc::clone(&parts.catalog), Lane::Background)
+                .known_artist_names(artist_ids),
+            None => Vec::new(),
+        };
+        KnownNames {
+            searched_ids: searched.ids(),
+            searched_names: searched.names(),
+            artist_names,
+        }
     }
 
     /// A lone link to the recording asked for, backed by a believed YouTube preview: two words
@@ -1203,13 +1401,21 @@ pub(crate) fn trustworthy(agreed: &AcoustIdRecording, result: &AcoustIdResult, f
     !is_stray(agreed, result) && !length_off(agreed, file_seconds)
 }
 
-/// Whether a recording is dwarfed by a recording of another song in the same result.
+/// Whether a recording is dwarfed by a recording of another song in the same result. A recording
+/// whose title cannot be compared with the agreed one's (another script) is not another song.
 fn is_stray(agreed: &AcoustIdRecording, result: &AcoustIdResult) -> bool {
-    let song = SongIdentity::key(&strip_versions(&agreed.title));
+    let agreed_title = strip_versions(&agreed.title);
+    let song = SongIdentity::key(&agreed_title);
+    let none = AskedIdentity::default();
     let strongest_other = result
         .recordings
         .iter()
-        .filter(|r| SongIdentity::key(&strip_versions(&r.title)) != song)
+        .filter(|r| {
+            let title = strip_versions(&r.title);
+            SongIdentity::key(&title) != song
+                && name_check::title_decision(&none, &agreed_title, &title, Against::Title)
+                    != NameDecision::CantTell
+        })
         .map(|r| r.sources)
         .max()
         .unwrap_or(0);
@@ -1228,24 +1434,52 @@ fn length_off(agreed: &AcoustIdRecording, file_seconds: i32) -> bool {
     (length - file_seconds).abs() > slack
 }
 
-/// The recordings of a result that agree with the request on title, artist and version and can
-/// be believed (see [`trustworthy`]). A recording of the same song in another version (a remix by
-/// someone else, the plain song for a remix, a sped-up copy) never agrees.
+/// What a recording's title and artists say against the request (`(artist, title)`), by the one
+/// name rule with the asked identity.
+fn names_of(
+    recording: &AcoustIdRecording,
+    identity: &AskedIdentity,
+    (requested_artist, requested_title): (&str, &str),
+) -> (NameDecision, NameDecision) {
+    let credit_ids: Vec<String> = recording
+        .credits
+        .iter()
+        .filter_map(|credit| credit.artist_id.clone())
+        .collect();
+    (
+        name_check::title_decision(identity, requested_title, &recording.title, Against::Recording),
+        name_check::artist_decision(
+            identity,
+            requested_artist,
+            requested_title,
+            &recording.artist_credit(),
+            &recording.artists,
+            &credit_ids,
+            ArtistTest::Shipped,
+        ),
+    )
+}
+
+/// Whether a recording is the song asked for by ids or names: one of R's recordings, whatever its
+/// names, or one whose title (in the version asked for) and artists agree.
+fn agrees(recording: &AcoustIdRecording, identity: &AskedIdentity, request: (&str, &str)) -> bool {
+    identity.holds_recording(&recording.recording_id)
+        || names_of(recording, identity, request) == (NameDecision::Agree, NameDecision::Agree)
+}
+
+/// The recordings of a result that agree with the request (see [`agrees`]) and can be believed
+/// (see [`trustworthy`]). A recording of the same song in another version (a remix by someone
+/// else, the plain song for a remix, a sped-up copy) never agrees by its names.
 fn agreeing_in<'a>(
     result: &'a AcoustIdResult,
-    requested_artist: &str,
-    requested_title: &str,
+    identity: &AskedIdentity,
+    request: (&str, &str),
     duration_seconds: i32,
 ) -> Vec<&'a AcoustIdRecording> {
     result
         .recordings
         .iter()
-        .filter(|r| {
-            TrackMatchComparer::title_matches(requested_title, &r.title)
-                && !version_gap::other_version(requested_title, &r.title, Against::Recording)
-                && TrackMatchComparer::artist_matches(requested_artist, &r.artist_credit(), &r.artists)
-                && trustworthy(r, result, duration_seconds)
-        })
+        .filter(|r| agrees(r, identity, request) && trustworthy(r, result, duration_seconds))
         .collect()
 }
 
@@ -1254,10 +1488,11 @@ fn agreeing_in<'a>(
 /// version agreed. The one most submissions tie the audio to, the first listed on a tie.
 fn other_version_in<'a>(
     result: &'a AcoustIdResult,
-    requested_artist: &str,
-    requested_title: &str,
+    identity: &AskedIdentity,
+    request: (&str, &str),
     duration_seconds: i32,
 ) -> Option<&'a AcoustIdRecording> {
+    let (_, requested_title) = request;
     result
         .recordings
         .iter()
@@ -1265,7 +1500,7 @@ fn other_version_in<'a>(
         .filter(|r| {
             same_song_any_version(requested_title, &r.title)
                 && version_gap::other_version(requested_title, &r.title, Against::Recording)
-                && TrackMatchComparer::artist_matches(requested_artist, &r.artist_credit(), &r.artists)
+                && names_of(r, identity, request).1 == NameDecision::Agree
                 && trustworthy(r, result, duration_seconds)
         })
         .max_by_key(|r| r.sources)
@@ -1307,13 +1542,15 @@ fn kind_with(recording: &AcoustIdRecording, facts: &FactsById) -> RecordingKind 
 
 fn decide_core(
     lookup: &AcoustIdLookup,
-    (requested_artist, requested_title): (&str, &str),
+    request: (&str, &str),
     threshold: f64,
     tags_authoritative: bool,
     (duration_seconds, file_ms): (i32, Option<i64>),
     takes: &Takes,
     facts: &FactsById,
+    identity: &AskedIdentity,
 ) -> VerificationResult {
+    let (requested_artist, requested_title) = request;
     let qualifying = qualifying(lookup, threshold);
 
     // Below the threshold an answer is ignored, never acted on. That is why raising
@@ -1328,8 +1565,9 @@ fn decide_core(
             } else {
                 InconclusiveReason::BelowThreshold
             },
-            candidate_recording_id: DownloadVerificationService::agreeing_candidate(
+            candidate_recording_id: DownloadVerificationService::agreeing_candidate_for(
                 lookup,
+                identity,
                 Some(requested_artist),
                 Some(requested_title),
                 duration_seconds,
@@ -1340,7 +1578,9 @@ fn decide_core(
 
     // Any, not first: one AcoustID id maps to several MusicBrainz recordings when the same audio
     // ships on an album and a compilation, and demanding the first would reject correct files.
-    let agreeing = agreeing_in(best, requested_artist, requested_title, duration_seconds);
+    // A recording among R's agrees whatever its names, still held to the take guards and the
+    // submission floor below.
+    let agreeing = agreeing_in(best, identity, request, duration_seconds);
     // One fingerprint is often tied to the studio take, a live take and an instrumental alike.
     // The file's exact length decides between them when it can; otherwise a take the title asks
     // for goes first, then the studio take.
@@ -1435,12 +1675,11 @@ fn decide_core(
 
     // The right song and artist, believed but for its length: a person can tell whether it is a
     // different cut, and the requested song is never named as another one.
-    if let Some(doubted) = best.recordings.iter().find(|r| {
-        TrackMatchComparer::title_matches(requested_title, &r.title)
-            && !version_gap::other_version(requested_title, &r.title, Against::Recording)
-            && TrackMatchComparer::artist_matches(requested_artist, &r.artist_credit(), &r.artists)
-            && !is_stray(r, best)
-    }) {
+    if let Some(doubted) = best
+        .recordings
+        .iter()
+        .find(|r| agrees(r, identity, request) && !is_stray(r, best))
+    {
         return VerificationResult {
             verdict: VerificationVerdict::Inconclusive,
             reason: InconclusiveReason::LengthOff,
@@ -1456,7 +1695,7 @@ fn decide_core(
     }
 
     // The same song in another version: never the file asked for, however alike the rest reads.
-    if let Some(other) = other_version_in(best, requested_artist, requested_title, duration_seconds) {
+    if let Some(other) = other_version_in(best, identity, request, duration_seconds) {
         if song_submissions(best, other) < MIN_SOURCES_TO_CONFIRM {
             return lone_link_elsewhere(best, other);
         }
@@ -1489,7 +1728,18 @@ fn decide_core(
         .rev()
         .max_by_key(|r| r.sources)
         .unwrap_or(&best.recordings[0]);
-    if song_submissions(best, actual) < MIN_SOURCES_TO_CONFIRM {
+    let lone = song_submissions(best, actual) < MIN_SOURCES_TO_CONFIRM;
+    // Names that cannot be compared with the request's (written in another script, differing
+    // only at characters written two ways, or missing) neither confirm nor refuse: a person
+    // settles it, unless proven ids do. A lone link too, so a stream never confirms it.
+    let (title_says, artist_says) = names_of(actual, identity, request);
+    if title_says != NameDecision::Differ
+        && artist_says != NameDecision::Differ
+        && (title_says == NameDecision::CantTell || artist_says == NameDecision::CantTell)
+    {
+        return other_script(best, actual, lone);
+    }
+    if lone {
         return lone_link_elsewhere(best, actual);
     }
     VerificationResult {
@@ -1533,11 +1783,30 @@ fn submissions<'a>(recordings: impl IntoIterator<Item = &'a AcoustIdRecording>) 
 }
 
 /// How many submissions tie the fingerprint to the song `named` is, over every recording of the
-/// result with its title and artist.
+/// result with its title and artist, or named in another script with nothing that differs.
 fn song_submissions(result: &AcoustIdResult, named: &AcoustIdRecording) -> i32 {
     let key = |r: &AcoustIdRecording| (SongIdentity::key(&r.title), SongIdentity::key(&r.artist_credit()));
     let song = key(named);
-    submissions(result.recordings.iter().filter(|r| key(r) == song))
+    let none = AskedIdentity::default();
+    let same_song = |r: &AcoustIdRecording| {
+        if key(r) == song {
+            return true;
+        }
+        let title = name_check::title_decision(&none, &named.title, &r.title, Against::Title);
+        let artist = name_check::artist_decision(
+            &none,
+            &named.artist_credit(),
+            "",
+            &r.artist_credit(),
+            &r.artists,
+            &[],
+            ArtistTest::Shipped,
+        );
+        title != NameDecision::Differ
+            && artist != NameDecision::Differ
+            && (title == NameDecision::CantTell || artist == NameDecision::CantTell)
+    };
+    submissions(result.recordings.iter().filter(|r| same_song(r)))
 }
 
 /// The recording asked for, tied to the sound by one person's submissions only: everything a
@@ -1564,6 +1833,49 @@ fn lone_link_elsewhere(result: &AcoustIdResult, named: &AcoustIdRecording) -> Ve
         score: result.score,
         matched_title: Some(named.title.clone()),
         matched_artist: Some(named.artist_credit()),
+        ..Default::default()
+    }
+}
+
+/// Whether a verdict is settled by the ISRC, so the recordings MusicBrainz lists under it are
+/// asked for: a mismatch, a lone link that names no recording, and a match named in another
+/// script, except when R shows MusicBrainz lists no recording for the ISRC (then none can list it).
+pub(crate) fn asks_recording_isrcs(verdict: &VerificationResult, identity: &AskedIdentity) -> bool {
+    verdict.verdict == VerificationVerdict::Mismatch
+        || is_lone_link_elsewhere(verdict)
+        || (verdict.reason == InconclusiveReason::OtherScript && !identity.no_isrc_recording)
+}
+
+/// What a match whose recording carries no title or no artist says.
+const NO_NAMES: &str = "AcoustID's match carries no names";
+
+/// A sound tied to a recording whose names cannot be compared with the request's: written in
+/// another script, differing only at characters written two ways, or missing. Neither confirmed
+/// nor refused by its names and never tagged from; it carries the recording, which only proven
+/// ids confirm and a person's Keep sends AcoustID a second link to. `lone` when one person's
+/// submissions alone tie it.
+fn other_script(result: &AcoustIdResult, named: &AcoustIdRecording, lone: bool) -> VerificationResult {
+    let artist = named.artist_credit();
+    let said = if SongIdentity::key(&named.title).is_empty() || SongIdentity::key(&artist).is_empty() {
+        NO_NAMES.to_string()
+    } else {
+        "its names are written in another script".to_string()
+    };
+    let evidence = if lone {
+        format!("{said}, and only one person's submissions tie the sound to it")
+    } else {
+        said
+    };
+    let recording = Some(named.recording_id.clone()).filter(|id| !id.is_empty());
+    VerificationResult {
+        verdict: VerificationVerdict::Inconclusive,
+        reason: InconclusiveReason::OtherScript,
+        score: result.score,
+        matched_title: Some(named.title.clone()),
+        matched_artist: Some(artist),
+        recording_id: recording.clone(),
+        candidate_recording_id: recording,
+        evidence: Some(evidence),
         ..Default::default()
     }
 }
@@ -1638,8 +1950,10 @@ fn get_extension(path: &str) -> &str {
 mod heart;
 
 pub use heart::{
-    ANOTHER_SONG_OR_TAKE, ANOTHER_SONG_PLAYED, HEARD_LOOKUP_BUSY, NEVER_PLAYED, SOUND_NOT_READ, YOUTUBE_PEER,
-    became_with_duplicates,
+    ANOTHER_SONG_OR_TAKE, ANOTHER_SONG_OR_TAKE_BY_OCTO, ANOTHER_SONG_OR_TAKE_FINAL, ANOTHER_SONG_PLAYED,
+    COULD_NOT_TELL, COULD_NOT_TELL_BY_OCTO, COULD_NOT_TELL_FINAL, GateClipRead, HEARD_LOOKUP_BUSY,
+    HEARD_LOOKUP_BUSY_BY_OCTO, NEVER_PLAYED, NEVER_PLAYED_OCTO_FINAL, SOUND_NOT_READ, SOUND_NOT_READ_BY_OCTO,
+    YOUTUBE_PEER, became_with_duplicates,
 };
 pub(crate) use heart::{pick_contexts, song_in};
 

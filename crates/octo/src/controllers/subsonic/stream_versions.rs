@@ -27,7 +27,7 @@ use crate::services::subsonic::SubsonicResponseBuilderExt;
 use crate::services::you_tube::stream_versions::{
     ListedSong, Picked, PlayingVersion, PlaysFrom, VersionRow, VersionsAnswer, octo_pick_kind, view,
 };
-use crate::services::you_tube::you_tube_resolver::{Failure, Lookup};
+use crate::services::you_tube::you_tube_resolver::{Failure, Lookup, YouTubeHit};
 
 const FORMAT: &str = "json";
 
@@ -164,7 +164,7 @@ async fn plays_from(
     external_id: &str,
 ) -> PlaysFrom {
     let settings = state.settings.current();
-    if downloads_every_play(&settings.subsonic) {
+    if downloads_every_play(&settings.subsonic, state.serve_lossless()) {
         return PlaysFrom::Download;
     }
     match kept_file(
@@ -181,9 +181,10 @@ async fn plays_from(
     }
 }
 
-/// Download on play and Wait for lossless on play add every played song to the library.
-fn downloads_every_play(subsonic: &octo_core::settings::SubsonicSettings) -> bool {
-    subsonic.download_on_play || subsonic.wait_for_lossless_on_play
+/// Download on play and Wait for lossless on play (as frozen at startup) add every played song
+/// to the library.
+fn downloads_every_play(subsonic: &octo_core::settings::SubsonicSettings, lossless: bool) -> bool {
+    subsonic.download_on_play || lossless
 }
 
 /// The pool an answer is built from: listed (kept or new), or the one last offered.
@@ -227,7 +228,7 @@ async fn answer_for(
     let playing_video = registry.song_video(&routing);
     let playing = playing_video
         .as_deref()
-        .map(|video| playing_version(registry, &routing, video, &rows, user));
+        .map(|video| playing_version(registry, &song.external_id, &routing, video, &rows, user));
     let heard_video_id = latest_heard_video(registry, &song.external_id, &ids, user)
         .filter(|heard| Some(heard) != playing_video.as_ref());
     let versions = if plays_from == PlaysFrom::Stream {
@@ -253,10 +254,11 @@ async fn answer_for(
     }
 }
 
-/// The video playing, with its facts from the pool, else from the record that named it, else the
-/// song's shown length, and who picked it.
+/// The video playing, with its own length (the stream's, else the pool row's, else the record's;
+/// never another length), its facts from the pool or the record, and who picked it.
 fn playing_version(
     registry: &ExternalIdRegistry,
+    id: &str,
     routing: &SoulseekRouting,
     video: &str,
     rows: &[VersionRow],
@@ -286,10 +288,10 @@ fn playing_version(
         channel: row
             .and_then(|row| row.channel.clone())
             .or_else(|| record.and_then(|choice| choice.channel.clone())),
-        seconds: row
-            .and_then(|row| row.seconds)
-            .or_else(|| record.and_then(|choice| choice.seconds))
-            .or(routing.shown_duration),
+        seconds: registry
+            .video_seconds_of(id, video)
+            .or_else(|| row.and_then(|row| row.seconds))
+            .or_else(|| record.and_then(|choice| choice.seconds)),
         kind: row
             .map(|row| row.kind)
             .or_else(|| record.map(|choice| choice.kind)),
@@ -339,10 +341,22 @@ fn error(state: &AppState, code: i32, message: &str) -> Response {
         .into_response()
 }
 
-fn choose_refused(state: &AppState, refusal: ChooseError) -> Response {
+/// Why a listing or a choice was refused: the Subsonic error code and the words every app and the
+/// dashboard show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refused {
+    pub code: i32,
+    pub message: &'static str,
+}
+
+const fn refused(code: i32, message: &'static str) -> Refused {
+    Refused { code, message }
+}
+
+fn choose_refused(refusal: ChooseError) -> Refused {
     match refusal {
-        ChooseError::Refused => error(state, 70, VIDEO_REFUSED),
-        ChooseError::NotASong | ChooseError::NoKey => error(state, 70, CANT_CHOOSE),
+        ChooseError::Refused => refused(70, VIDEO_REFUSED),
+        ChooseError::NotASong | ChooseError::NoKey => refused(70, CANT_CHOOSE),
     }
 }
 
@@ -351,6 +365,96 @@ fn answer(state: &AppState, answer: &VersionsAnswer) -> Response {
         .subsonic_response_builder
         .create_stream_versions_response(answer)
         .into_response()
+}
+
+fn answer_or_refusal(state: &AppState, result: Result<VersionsAnswer, Refused>) -> Response {
+    match result {
+        Ok(built) => answer(state, &built),
+        Err(refusal) => error(state, refusal.code, refusal.message),
+    }
+}
+
+/// The video the outside song `id` plays from for `user`, and the other videos it can play from,
+/// as getStreamVersions and the dashboard list them.
+pub async fn list_versions(
+    state: &AppState,
+    caller: Option<&FamilyCaller>,
+    user: &str,
+    id: &str,
+) -> Result<VersionsAnswer, Refused> {
+    let song = outside_song(state, id).ok_or(refused(70, CANT_CHOOSE))?;
+    Ok(answer_for(state, caller, user, &song, PoolFrom::Listing).await)
+}
+
+/// Makes `video` (one of the videos offered for the outside song `id`, checked playable now) the
+/// one it plays from for everyone, from each play's next start, chosen by `user`; [`AUTO`] goes
+/// back to Octo's own pick. The caller has checked that `caller` may pick.
+pub async fn choose_version(
+    state: &AppState,
+    caller: Option<&FamilyCaller>,
+    user: &str,
+    id: &str,
+    video: &str,
+) -> Result<VersionsAnswer, Refused> {
+    let song = outside_song(state, id).ok_or(refused(70, CANT_CHOOSE))?;
+    if downloads_every_play(&state.settings.current().subsonic, state.serve_lossless()) {
+        return Err(refused(0, PLAYS_FROM_DOWNLOAD));
+    }
+    if video.eq_ignore_ascii_case(AUTO) {
+        return undo(state, caller, user, &song).await;
+    }
+    if song.routing.refuses_video(video) {
+        return Err(refused(70, VIDEO_REFUSED));
+    }
+    let registry = &state.external_id_registry;
+    if registry.song_video(&song.routing).as_deref() == Some(video) {
+        return Ok(answer_for(state, caller, user, &song, PoolFrom::Offered).await);
+    }
+
+    // The network steps: the video is one offered (listed once more when it is not), and it plays.
+    let row = match state.stream_versions.offered_row(&song.key, video) {
+        Some(row) => row,
+        None => {
+            let pool = state
+                .stream_versions
+                .pool(&song.key, &ListedSong::of(&song.routing), true)
+                .await;
+            pool.rows
+                .into_iter()
+                .find(|row| row.video_id == video)
+                .ok_or(refused(70, NOT_OFFERED))?
+        }
+    };
+    if matches!(
+        state.stream_versions.resolver().facts_fresh(video).await,
+        Lookup::Failed(Failure::Gone | Failure::Refused)
+    ) {
+        return Err(refused(0, VIDEO_REFUSED));
+    }
+
+    // No await from here until the pick and the clears stand: the busy check, the store and the
+    // clears see one state.
+    let ids = registry.song_ids(&song.external_id);
+    if !user.trim().is_empty() && state.heart_acquisition_coordinator.running_own(&ids, user) {
+        return Err(refused(0, BEING_ADDED));
+    }
+    let choice = StreamChoice {
+        video: row.video_id.clone(),
+        title: Some(row.title.clone()),
+        channel: row.channel.clone(),
+        seconds: row.seconds,
+        kind: row.kind,
+        song_seconds: StreamChoices::catalog_seconds(&song.routing),
+        by: user.trim().to_string(),
+        at: Utc::now(),
+        auto: false,
+        seq: 0,
+    };
+    let ids = registry
+        .choose_stream_video(&song.external_id, choice)
+        .map_err(choose_refused)?;
+    forget_heard(state, &ids, user);
+    Ok(answer_for(state, caller, user, &song, PoolFrom::Offered).await)
 }
 
 /// octoStreamVersions v1: the video the outside song `id` plays from and the other videos it
@@ -369,12 +473,9 @@ pub async fn get_stream_versions(State(state): State<AppState>, req: Request) ->
     if is_blank(&id) {
         return error(&state, 10, "Required parameter is missing: id");
     }
-    let Some(song) = outside_song(&state, &id) else {
-        return error(&state, 70, CANT_CHOOSE);
-    };
     let user = listener_name(&state, &call).await;
-    let built = answer_for(&state, caller.as_ref(), &user, &song, PoolFrom::Listing).await;
-    answer(&state, &built)
+    let listed = list_versions(&state, caller.as_ref(), &user, &id).await;
+    answer_or_refusal(&state, listed)
 }
 
 /// octoStreamVersions v1: makes `video` (one of the videos offered for the song, checked
@@ -398,99 +499,32 @@ pub async fn set_stream_version(State(state): State<AppState>, req: Request) -> 
     if is_blank(&id) || video.is_empty() {
         return error(&state, 10, "Required parameter is missing: id and video");
     }
-    let Some(song) = outside_song(&state, &id) else {
-        return error(&state, 70, CANT_CHOOSE);
-    };
-    if downloads_every_play(&state.settings.current().subsonic) {
-        return error(&state, 0, PLAYS_FROM_DOWNLOAD);
-    }
     let user = listener_name(&state, &call).await;
-    if video.eq_ignore_ascii_case(AUTO) {
-        return undo(&state, caller.as_ref(), &user, &song).await;
-    }
-    if song.routing.refuses_video(&video) {
-        return error(&state, 70, VIDEO_REFUSED);
-    }
-    let registry = &state.external_id_registry;
-    if registry.song_video(&song.routing).as_deref() == Some(video.as_str()) {
-        let built = answer_for(&state, caller.as_ref(), &user, &song, PoolFrom::Offered).await;
-        return answer(&state, &built);
-    }
-
-    // The network steps: the video is one offered (listed once more when it is not), and it plays.
-    let row = match state.stream_versions.offered_row(&song.key, &video) {
-        Some(row) => row,
-        None => {
-            let pool = state
-                .stream_versions
-                .pool(&song.key, &ListedSong::of(&song.routing), true)
-                .await;
-            match pool.rows.into_iter().find(|row| row.video_id == video) {
-                Some(row) => row,
-                None => return error(&state, 70, NOT_OFFERED),
-            }
-        }
-    };
-    if matches!(
-        state.stream_versions.resolver().facts_fresh(&video).await,
-        Lookup::Failed(Failure::Gone | Failure::Refused)
-    ) {
-        return error(&state, 0, VIDEO_REFUSED);
-    }
-
-    // No await from here until the pick and the clears stand: the busy check, the store and the
-    // clears see one state.
-    let ids = registry.song_ids(&song.external_id);
-    if !user.trim().is_empty() && state.heart_acquisition_coordinator.running_own(&ids, &user) {
-        return error(&state, 0, BEING_ADDED);
-    }
-    let choice = StreamChoice {
-        video: row.video_id.clone(),
-        title: Some(row.title.clone()),
-        channel: row.channel.clone(),
-        seconds: row.seconds,
-        kind: row.kind,
-        song_seconds: StreamChoices::catalog_seconds(&song.routing),
-        by: user.trim().to_string(),
-        at: Utc::now(),
-        auto: false,
-        seq: 0,
-    };
-    match registry.choose_stream_video(&song.external_id, choice) {
-        Ok(ids) => forget_heard(&state, &ids, &user),
-        Err(refusal) => return choose_refused(&state, refusal),
-    }
-    let built = answer_for(&state, caller.as_ref(), &user, &song, PoolFrom::Offered).await;
-    answer(&state, &built)
+    let chosen = choose_version(&state, caller.as_ref(), &user, &id, &video).await;
+    answer_or_refusal(&state, chosen)
 }
 
 /// `video=auto`: Octo's own pick is found now (YouTube Music's row, else the shim's search, the
 /// refused videos left out, the catalog length as hint) and stored as Octo's, so the song never
 /// goes without a video. With no person's pick standing, nothing changes. When YouTube cannot be
 /// reached, the pick stays.
-async fn undo(state: &AppState, caller: Option<&FamilyCaller>, user: &str, song: &OutsideSong) -> Response {
+async fn undo(
+    state: &AppState,
+    caller: Option<&FamilyCaller>,
+    user: &str,
+    song: &OutsideSong,
+) -> Result<VersionsAnswer, Refused> {
     let registry = &state.external_id_registry;
     if !matches!(
         registry.pick_for(&song.routing),
         PickState::Person(_) | PickState::Earlier
     ) {
-        let built = answer_for(state, caller, user, song, PoolFrom::Offered).await;
-        return answer(state, &built);
+        return Ok(answer_for(state, caller, user, song, PoolFrom::Offered).await);
     }
     let routing = &song.routing;
     let length = StreamChoices::catalog_seconds(routing);
-    let found = state
-        .stream_versions
-        .resolver()
-        .auto_pick(
-            routing.artist.as_deref().unwrap_or_default(),
-            routing.title.as_deref().unwrap_or_default(),
-            length,
-            &routing.refused_videos,
-        )
-        .await;
-    let Lookup::Found(hit) = found else {
-        return error(state, 0, NO_OCTO_PICK);
+    let Lookup::Found(hit) = octo_pick(state, song, length).await else {
+        return Err(refused(0, NO_OCTO_PICK));
     };
     let octo = StreamChoice {
         video: hit.video_id.clone(),
@@ -504,12 +538,70 @@ async fn undo(state: &AppState, caller: Option<&FamilyCaller>, user: &str, song:
         auto: true,
         seq: 0,
     };
-    match registry.undo_stream_choice(&song.external_id, octo) {
-        Ok(ids) => forget_heard(state, &ids, user),
-        Err(refusal) => return choose_refused(state, refusal),
+    let ids = registry
+        .undo_stream_choice(&song.external_id, octo)
+        .map_err(choose_refused)?;
+    forget_heard(state, &ids, user);
+    Ok(answer_for(state, caller, user, song, PoolFrom::Offered).await)
+}
+
+/// Octo's own pick for Go back (the apps' and the dashboard's), by the rule every automatic pick
+/// keeps for a song whose takes mark videos: the take's proven video while YouTube has not
+/// confirmed it gone; else YouTube Music's row of the song (a marked row stands in, so the song
+/// never goes without a video); else the shim's search leaving out the refused and the marked
+/// videos; with nothing found that way, the search once more leaving out only the videos the song
+/// refuses. A song whose takes mark nothing picks as before. A refused video is never the pick.
+async fn octo_pick(state: &AppState, song: &OutsideSong, length: Option<i32>) -> Lookup<YouTubeHit> {
+    let registry = &state.external_id_registry;
+    let routing = &song.routing;
+    let resolver = state.stream_versions.resolver();
+    let artist = routing.artist.as_deref().unwrap_or_default();
+    let title = routing.title.as_deref().unwrap_or_default();
+    let mut refused: Vec<String> = routing.refused_videos.clone();
+    for video in registry.refusals_for(routing) {
+        if !refused.contains(&video) {
+            refused.push(video);
+        }
     }
-    let built = answer_for(state, caller, user, song, PoolFrom::Offered).await;
-    answer(state, &built)
+    // The song's takes, read from the copy with no routing locked.
+    let takes = registry.takes_for(routing);
+    if takes.is_empty() {
+        return resolver.auto_pick(artist, title, length, &refused).await;
+    }
+    let is_refused = |video: &str| refused.iter().any(|known| known == video);
+    if let Some(video) = takes
+        .proven
+        .clone()
+        .filter(|video| !takes.marks(video) && !is_refused(video) && !registry.is_gone(video))
+    {
+        return Lookup::Found(YouTubeHit {
+            duration: registry.video_seconds_of(&song.external_id, &video),
+            video_id: video,
+            pick: SoulseekRouting::VIDEO_PICK,
+            ..Default::default()
+        });
+    }
+    let mut music_failure = None;
+    match resolver.music_song_lookup(artist, title, length, false).await {
+        Lookup::Found(row) if !is_refused(&row.video_id) => return Lookup::Found(row),
+        Lookup::Failed(failure) => music_failure = Some(failure),
+        _ => {}
+    }
+    let avoided = registry.octo_avoided(routing);
+    match resolver
+        .search_lookup(&format!("{artist} {title}"), length, false, &avoided)
+        .await
+    {
+        Lookup::Found(hit) if !hit.video_id.is_empty() && !avoided.contains(&hit.video_id) => {
+            return Lookup::Found(hit);
+        }
+        Lookup::Failed(failure) => return Lookup::Failed(failure),
+        _ => {}
+    }
+    match resolver.auto_pick(artist, title, length, &refused).await {
+        Lookup::None => music_failure.map_or(Lookup::None, Lookup::Failed),
+        found => found,
+    }
 }
 
 /// octoStreamVersionChanges v1: the songs whose chosen version changed after `since` (every
@@ -539,4 +631,42 @@ pub async fn get_stream_version_changes(State(state): State<AppState>, req: Requ
         .subsonic_response_builder
         .create_stream_version_changes_response(&feed.epoch, feed.seq, feed.complete, &feed.changes)
         .into_response()
+}
+
+#[cfg(test)]
+mod playing_length_tests {
+    use octo_core::soulseek::stream_facts::SecondsFrom;
+    use octo_core::soulseek::{RoutingKind, SoulseekRouting, StreamFacts};
+
+    use super::*;
+
+    #[test]
+    fn the_playing_row_shows_the_videos_own_length_never_the_songs() {
+        let registry = ExternalIdRegistry::in_memory();
+        let id = registry.register(SoulseekRouting {
+            kind: RoutingKind::Song,
+            artist: Some("Massive Attack".into()),
+            title: Some("Teardrop".into()),
+            shown_duration: Some(526),
+            ..Default::default()
+        });
+        let routing = registry.lookup(&id).expect("registered").snapshot();
+        // Nothing says the video's length: none is shown, not the song's 526.
+        let unknown = playing_version(&registry, &id, &routing, "WM8bTdBs-cw", &[], "");
+        assert_eq!(unknown.seconds, None);
+
+        assert!(registry.remember_hit(
+            &id,
+            "WM8bTdBs-cw",
+            &StreamFacts {
+                seconds: Some(465),
+                seconds_from: Some(SecondsFrom::Stream),
+                itag: Some("140".into()),
+                ..Default::default()
+            },
+        ));
+        let routing = registry.lookup(&id).expect("registered").snapshot();
+        let known = playing_version(&registry, &id, &routing, "WM8bTdBs-cw", &[], "");
+        assert_eq!(known.seconds, Some(465));
+    }
 }

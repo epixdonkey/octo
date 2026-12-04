@@ -16,13 +16,14 @@ use crate::services::family::family_pool_store::PoolFile;
 use crate::services::family::test_support::World;
 use crate::services::i_download_service::IDownloadService;
 
-struct Family {
-    world: World,
-    service: Arc<BaseDownloadService>,
-    backend: Arc<TestBackend>,
+pub(super) struct Family {
+    pub(super) world: World,
+    pub(super) service: Arc<BaseDownloadService>,
+    pub(super) backend: Arc<TestBackend>,
+    pub(super) metadata: Arc<FakeMetadata>,
 }
 
-fn song(id: &str) -> Song {
+pub(super) fn song(id: &str) -> Song {
     Song {
         title: format!("Song {id}"),
         artist: "Artist".into(),
@@ -39,7 +40,7 @@ fn family(world: World) -> Family {
 }
 
 /// The download service over `world`'s pool, with a catalog of `songs` and these services.
-fn family_with(world: World, songs: &[(&str, Song)], mut services: DownloadServices) -> Family {
+pub(super) fn family_with(world: World, songs: &[(&str, Song)], mut services: DownloadServices) -> Family {
     let metadata = FakeMetadata::default();
     for (id, song) in songs {
         metadata
@@ -47,10 +48,11 @@ fn family_with(world: World, songs: &[(&str, Song)], mut services: DownloadServi
             .lock()
             .insert(("test".to_string(), id.to_string()), song.clone());
     }
+    let metadata = Arc::new(metadata);
     let core = DownloadCore {
         settings: world.settings.clone(),
         local_library: world.library.clone(),
-        metadata: Arc::new(metadata),
+        metadata: metadata.clone(),
         navidrome_identity: NavidromeIdentityService::new(world.settings.clone(), reqwest::Client::new()),
         history: Arc::new(DownloadHistoryService::new(world.dir.path().join("history.json"))),
         notifications: Arc::new(NotificationService::new(Vec::new(), world.settings.clone(), None)),
@@ -62,13 +64,41 @@ fn family_with(world: World, songs: &[(&str, Song)], mut services: DownloadServi
         world,
         service,
         backend,
+        metadata,
     }
+}
+
+/// [`family_with`] song 1 alone, downloading two at a time when `parallel`, and the album
+/// "album-1" listing it.
+pub(super) fn family_of_one_album(parallel: bool) -> Family {
+    let world = World::new(None);
+    let concurrency = Arc::new(DownloadConcurrency::new(world.settings.clone()));
+    if parallel {
+        let mut settings = world.settings.current().as_ref().clone();
+        settings.soulseek.parallel_downloads = 2;
+        world.settings.set(settings);
+        concurrency.prove();
+    }
+    let family = family_with(
+        world,
+        &[("1", song("1"))],
+        DownloadServices {
+            concurrency: parallel.then_some(concurrency),
+            ..Default::default()
+        },
+    );
+    family
+        .metadata
+        .albums
+        .lock()
+        .insert(("test".to_string(), "album-1".to_string()), one_song_album());
+    family
 }
 
 impl Family {
     /// The transfer lands `bytes` as a file with this extension, marked as made from lossy
     /// audio when `transcoded`.
-    fn lands(&self, extension: &'static str, transcoded: bool) {
+    pub(super) fn lands(&self, extension: &'static str, transcoded: bool) {
         let incoming = self.world.dir.path().join("incoming");
         self.backend.land(move |song, track_id| {
             std::fs::create_dir_all(&incoming).expect("made");
@@ -112,7 +142,17 @@ impl Family {
         });
     }
 
-    async fn get(&self, id: &str, place: AcquisitionPlace) -> anyhow::Result<String> {
+    pub(super) async fn get(&self, id: &str, place: AcquisitionPlace) -> anyhow::Result<String> {
+        self.get_until(id, place, &CancellationToken::new()).await
+    }
+
+    /// [`Self::get`] until `token` is canceled.
+    pub(super) async fn get_until(
+        &self,
+        id: &str,
+        place: AcquisitionPlace,
+        token: &CancellationToken,
+    ) -> anyhow::Result<String> {
         self.service
             .execute_acquisition_to(
                 "test",
@@ -120,7 +160,7 @@ impl Family {
                 false,
                 true,
                 None,
-                &CancellationToken::new(),
+                token,
                 Some(vec!["alex".into()]),
                 false,
                 None,
@@ -128,9 +168,64 @@ impl Family {
             )
             .await
     }
+
+    /// The status of song 1's download record, if it has one.
+    pub(super) fn record_of_1(&self) -> Option<DownloadStatus> {
+        self.service.active_download("ext-test-1").map(|info| info.status)
+    }
 }
 
-fn for_members(members: &[&str]) -> AcquisitionPlace {
+/// Song 1 as the album "album-1" lists it, and the album.
+pub(super) fn one_song_album() -> Album {
+    Album {
+        id: "album-1".into(),
+        title: "Album".into(),
+        artist: "Artist".into(),
+        songs: vec![song("1")],
+        ..Default::default()
+    }
+}
+
+/// A walk of "album-1" for the shared library, stopped by `stop`.
+pub(super) async fn walk_shared(service: &BaseDownloadService, stop: &CancellationToken) -> bool {
+    service
+        .download_album_with_source(
+            "test",
+            "album-1",
+            DownloadSource::YouTube,
+            false,
+            stop,
+            Some(vec!["owner".into()]),
+        )
+        .await
+        .expect("the walk runs")
+}
+
+/// A file with this extension somewhere in the shared music folder, outside the pool.
+pub(super) fn in_music(family: &Family, extension: &str) -> bool {
+    fn any(dir: &Path, extension: &str, pool: &Path) -> bool {
+        std::fs::read_dir(dir).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let path = entry.path();
+                if path.starts_with(pool) {
+                    return false;
+                }
+                if path.is_dir() {
+                    any(&path, extension, pool)
+                } else {
+                    path.extension().is_some_and(|known| known == extension)
+                }
+            })
+        })
+    }
+    any(
+        Path::new(&family.world.music()),
+        extension,
+        Path::new(&family.world.pool.pool_root_path()),
+    )
+}
+
+pub(super) fn for_members(members: &[&str]) -> AcquisitionPlace {
     AcquisitionPlace {
         pool_members: Some(members.iter().map(|m| m.to_string()).collect()),
         flac_only: false,
@@ -353,11 +448,123 @@ async fn family_off_owner_heart_of_a_pooled_song_reaches_the_shared_library() {
     assert!(family.world.pool.store().get(&pooled).is_none());
 }
 
+// ---- A download's record is its own ------------------------------------------------------------
+
+/// A walk for the shared library after a member's download of one of its songs finished moves the
+/// member's copy there (still theirs by its link), or fetches the song again when no record says
+/// where that copy is.
+#[tokio::test]
+async fn a_shared_walk_after_a_members_download_gets_the_song_too() {
+    for recorded in [true, false] {
+        let family = family_of_one_album(false);
+        family.lands("mp3", false);
+        let pooled = family.get("1", for_members(&["alex"])).await.expect("landed");
+        if !recorded {
+            family.world.library.mappings.lock().clear();
+        }
+
+        assert!(
+            walk_shared(&family.service, &CancellationToken::new()).await,
+            "recorded: {recorded}"
+        );
+
+        assert!(in_music(&family, "mp3"), "recorded: {recorded}");
+        if recorded {
+            assert!(!Path::new(&pooled).exists(), "one file: it moved");
+            assert_eq!(family.backend.transfers(), 1);
+        }
+    }
+}
+
+/// A download that panics ends its record, so the next request of the song runs instead of
+/// waiting for it for good.
+#[tokio::test]
+async fn a_panic_inside_a_download_ends_its_record_and_the_next_request_of_the_song_runs() {
+    let family = Arc::new(family(World::new(None)));
+    family.backend.land(|_, _| panic!("the transfer broke"));
+    let panicking = family.clone();
+    let panicked = tokio::spawn(async move { panicking.get("1", AcquisitionPlace::default()).await }).await;
+    assert!(panicked.expect_err("it panicked").is_panic());
+
+    assert_eq!(family.record_of_1(), Some(DownloadStatus::Failed));
+
+    family.lands("mp3", false);
+    let path = family
+        .get("1", AcquisitionPlace::default())
+        .await
+        .expect("the next request runs");
+    assert!(Path::new(&path).is_file());
+    assert_eq!(family.backend.transfers(), 2);
+}
+
+/// A download whose future is dropped mid-transfer (its task aborted) ends its record the same
+/// way.
+#[tokio::test]
+async fn a_dropped_download_ends_its_record_and_the_next_request_of_the_song_runs() {
+    let family = Arc::new(family(World::new(None)));
+    family.lands("mp3", false);
+    let mut held = family.backend.hold_next();
+    let dropping = family.clone();
+    let running = tokio::spawn(async move { dropping.get("1", AcquisitionPlace::default()).await });
+    held.reached().await;
+    running.abort();
+    assert!(running.await.expect_err("dropped").is_cancelled());
+
+    assert_eq!(family.record_of_1(), Some(DownloadStatus::Failed));
+
+    let path = family
+        .get("1", AcquisitionPlace::default())
+        .await
+        .expect("the next request runs");
+    assert!(Path::new(&path).is_file());
+    assert_eq!(family.backend.transfers(), 2);
+}
+
+/// A download that fails before it has a record of its own (a member's, while the pool's disk is
+/// not there) leaves the song's record alone: the download running beside it, and then the one
+/// that finished.
+#[tokio::test]
+async fn one_downloads_error_never_marks_another_downloads_record() {
+    let family = Arc::new(family_of_one_album(true));
+    family.lands("mp3", false);
+    let mut held = family.backend.hold_next();
+    let running = family.clone();
+    let shared = tokio::spawn(async move { running.get("1", AcquisitionPlace::default()).await });
+    held.reached().await;
+    let marker = format!(
+        "{}/{}",
+        family.world.pool.pool_root_path(),
+        crate::services::family::pool::POOL_MARKER
+    );
+    std::fs::remove_file(&marker).expect("the marker went");
+
+    let refused = family
+        .get("1", for_members(&["alex"]))
+        .await
+        .expect_err("refused");
+    assert_eq!(refused.to_string(), crate::services::family::pool::POOL_NOT_READY);
+    assert_eq!(
+        family.record_of_1(),
+        Some(DownloadStatus::InProgress),
+        "the running download's record"
+    );
+
+    held.go();
+    let path = shared.await.expect("no panic").expect("landed");
+    family
+        .get("1", for_members(&["alex"]))
+        .await
+        .expect_err("refused again");
+    let record = family.service.active_download("ext-test-1").expect("kept");
+    assert_eq!(record.status, DownloadStatus::Completed, "the finished one");
+    assert_eq!(record.local_path.as_deref(), Some(path.as_str()));
+}
+
 // ---- A download with a sound check belongs to one person ----------------------------------------
 
 /// The worker draining `queue` over this family's download service, settling members' downloads in
 /// the pool, until the token is canceled.
-fn worker_over_queue(
+pub(super) fn worker_over_queue(
     family: &Family,
     queue: Arc<crate::services::common::TrackAcquisitionQueue>,
 ) -> CancellationToken {
@@ -377,6 +584,7 @@ fn worker_over_queue(
                 None,
             )),
             None,
+            family.world.settings.clone(),
         )
         .with_family(family.world.pool.clone() as Arc<dyn FamilyPlacement>),
     );
@@ -390,7 +598,7 @@ fn member_heart(
     queue: &crate::services::common::TrackAcquisitionQueue,
     user: &str,
 ) -> crate::services::common::Completion {
-    use octo_core::fingerprint::heart_gate::{HeardReading, HeartGate};
+    use octo_core::fingerprint::heart_gate::{ExpectedSeconds, HeardReading, HeartGate};
     queue.enqueue_as(
         Some(AcquisitionOrigin::Heart),
         vec![HeartGate {
@@ -399,8 +607,9 @@ fn member_heart(
             r: None,
             heard: None,
             heard_seconds: None,
+            expected_seconds: ExpectedSeconds::NotComputed,
+            legacy_heard_seconds: None,
             reading: HeardReading::NotHeard,
-            stand_in: None,
         }],
         &crate::services::common::AcquisitionTarget::Member(user.into()),
         false,
@@ -630,6 +839,70 @@ async fn a_member_download_waits_while_the_pool_folder_has_no_marker() {
         .expect_err("refused");
     assert_eq!(refused.to_string(), crate::services::family::pool::POOL_NOT_READY);
     assert!(family.world.pool.store().list().is_empty(), "nothing placed");
+}
+
+// ---- a walk's held track ---------------------------------------------------------------------
+
+/// A walk of a hearted album whose track's download answers that it waits in the hold path files
+/// that track as the person's hold before the walk returns.
+#[tokio::test]
+async fn a_walk_whose_track_is_held_files_its_hold_before_it_returns() {
+    use crate::services::common::album_gates::{AlbumGate, AlbumGateTrack};
+    use octo_core::fingerprint::heart_gate::{AcquisitionOrigin, WaitingFor};
+
+    let gates = Arc::new(AlbumGates::new());
+    let filed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let filing = Arc::clone(&filed);
+    gates.on_held(Arc::new(move |provider, album, user, origin| {
+        filing
+            .lock()
+            .push((provider.to_string(), album.to_string(), user.to_string(), origin));
+    }));
+    let family = family_with(
+        World::new(None),
+        &[("1", song("1"))],
+        DownloadServices {
+            album_gates: Some(Arc::clone(&gates)),
+            ..Default::default()
+        },
+    );
+    family
+        .metadata
+        .albums
+        .lock()
+        .insert(("test".to_string(), "album-1".to_string()), one_song_album());
+    let gate = AlbumGate {
+        user: "owner".into(),
+        origin: AcquisitionOrigin::AlbumHeart,
+        tracks: vec![AlbumGateTrack {
+            catalog_track_id: "1".into(),
+            title: "Song 1".into(),
+            artist: "Artist".into(),
+            ..Default::default()
+        }],
+    };
+    let _hold = gates.register("test", "album-1", gate, Vec::new());
+    *family.backend.answers_held.lock() = Some(AcquisitionHeld {
+        waiting_for: WaitingFor::AcoustId,
+        line: "Waiting for AcoustID".into(),
+        files: Vec::new(),
+        lidarr: Vec::new(),
+        users: Vec::new(),
+    });
+
+    walk_shared(&family.service, &CancellationToken::new()).await;
+
+    assert_eq!(
+        *filed.lock(),
+        [(
+            "test".to_string(),
+            "album-1".to_string(),
+            "owner".to_string(),
+            AcquisitionOrigin::AlbumHeart
+        )],
+        "filed while the walk ran"
+    );
+    assert_eq!(family.backend.transfers(), 1);
 }
 
 // ---- a new disc beside a loose album --------------------------------------------------------

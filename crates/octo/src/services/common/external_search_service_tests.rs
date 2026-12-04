@@ -443,7 +443,8 @@ fn kept_results_expire_after_their_time_and_the_oldest_go_past_the_limit() {
     assert_eq!(RECENT_RESULTS_MAX, 256);
 }
 
-/// No Last.fm key, or a blank query, is no discovery; a blank album query or limit is none.
+/// A blank query is no discovery, nor is no Last.fm key with a catalog that finds nothing; a
+/// blank album query or limit is none.
 #[tokio::test]
 async fn nothing_to_search_with_is_no_results() {
     let metadata = one_song_metadata();
@@ -564,6 +565,90 @@ async fn a_last_fm_wait_of_zero_never_uses_the_catalog_search() {
     assert_eq!(songs[0].title, "Song");
 }
 
+/// Without a Last.fm key the rows are the catalog's own track search, deduped.
+#[tokio::test]
+async fn no_last_fm_key_searches_the_catalog() {
+    let search = ExternalSearchService::new(catalog_metadata(), None, None);
+
+    let titles: Vec<String> = search
+        .get("song")
+        .await
+        .iter()
+        .map(|song| song.title.clone())
+        .collect();
+
+    assert_eq!(titles, ["Deezer Song"]);
+}
+
+/// Last.fm answering in time with nothing: the catalog's track search may still know it.
+#[tokio::test]
+async fn last_fm_finding_nothing_searches_the_catalog() {
+    let (last_fm, server) = last_fm(0).await;
+    let search = ExternalSearchService::new(catalog_metadata(), Some(last_fm), waiting(false));
+
+    let titles: Vec<String> = search
+        .get("song")
+        .await
+        .iter()
+        .map(|song| song.title.clone())
+        .collect();
+
+    assert_eq!(titles, ["Deezer Song"]);
+    assert_eq!(track_searches(&server).await, 1);
+}
+
+/// A Last.fm that refuses the key (invalid, suspended, no Pro) answers 403 with error 10.
+async fn refusing_last_fm() -> (Arc<LastFmService>, MockServer) {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(403).set_body_string(
+            r#"{"error":10,"message":"Invalid API key - You must be granted a valid key by last.fm"}"#,
+        ))
+        .mount(&server)
+        .await;
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        last_fm: LastFmSettings {
+            api_key: "key".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    (
+        Arc::new(LastFmService::with_base_url(
+            settings,
+            &format!("{}/", server.uri()),
+        )),
+        server,
+    )
+}
+
+/// A refused key: the first search learns it and answers from the catalog; the next searches
+/// go straight to the catalog without asking Last.fm.
+#[tokio::test]
+async fn a_refused_key_searches_the_catalog_and_last_fm_is_not_asked_again() {
+    let (last_fm, server) = refusing_last_fm().await;
+    let search = ExternalSearchService::new(catalog_metadata(), Some(Arc::clone(&last_fm)), waiting(false));
+
+    let first: Vec<String> = search
+        .get("song")
+        .await
+        .iter()
+        .map(|song| song.title.clone())
+        .collect();
+    assert_eq!(first, ["Deezer Song"]);
+    assert!(last_fm.key().refused());
+    assert!(!last_fm.key_usable_for("track.search"));
+
+    let next: Vec<String> = search
+        .get("other song")
+        .await
+        .iter()
+        .map(|song| song.title.clone())
+        .collect();
+    assert_eq!(next, ["Deezer Song"]);
+    assert_eq!(track_searches(&server).await, 1);
+}
+
 /// Album ownership is let go once the song build has looked its rows up, while the build
 /// still waits for lengths; with the songs kept from before, at once.
 #[tokio::test]
@@ -588,6 +673,84 @@ async fn row_lookups_are_done_before_the_wait_for_lengths_and_at_once_from_the_k
     tokio::time::timeout(Duration::from_millis(200), again)
         .await
         .expect("at once from the kept build");
+}
+
+// ---- the catalog's rows are ordered by how well they match the query ---------------------
+
+/// What a person types to find one song: its title, then its artist.
+const AFTER_THE_STORM: &str = "after the storm kali uchis";
+
+/// The artists of the rows the catalog answers, once ordered for [`AFTER_THE_STORM`]: the song by
+/// the artist typed first, then the rows that tie keep the catalog's order.
+const AFTER_THE_STORM_ARTISTS: [&str; 4] = ["Kali Uchis", "Mumford & Sons", "Bethel Music", "Aaron Smith"];
+
+/// A catalog whose track search lists the "After the Storm" songs the better-known first, with a
+/// row for each so the build keeps them all.
+fn after_the_storm_catalog() -> Arc<FakeMetadata> {
+    let rows = [
+        ("Mumford & Sons", "After the Storm"),
+        ("Bethel Music", "After the Storm"),
+        (
+            "Kali Uchis",
+            "After The Storm (feat. Tyler, The Creator & Bootsy Collins)",
+        ),
+        ("Aaron Smith", "After the Storm"),
+    ];
+    let metadata = Arc::new(FakeMetadata::default());
+    for (artist, title) in rows {
+        metadata.hits.lock().insert(
+            (artist.into(), title.into()),
+            Song {
+                artist: artist.into(),
+                title: title.into(),
+                ..Default::default()
+            },
+        );
+    }
+    *metadata.catalog_tracks.lock() = Some(
+        rows.iter()
+            .map(|(artist, title)| (artist.to_string(), title.to_string()))
+            .collect(),
+    );
+    metadata
+}
+
+fn artists_of(songs: &[Song]) -> Vec<&str> {
+    songs.iter().map(|song| song.artist.as_str()).collect()
+}
+
+/// Without a Last.fm key the catalog's rows are the answer: the song by the artist typed goes
+/// first, not the better-known songs that only share its title.
+#[tokio::test]
+async fn without_a_last_fm_key_the_catalog_rows_put_the_named_artists_song_first() {
+    let search = ExternalSearchService::new(after_the_storm_catalog(), None, None);
+
+    let songs = search.get(AFTER_THE_STORM).await;
+
+    assert_eq!(artists_of(&songs), AFTER_THE_STORM_ARTISTS);
+}
+
+/// Last.fm answering in time with nothing: the catalog's rows are ordered the same way.
+#[tokio::test]
+async fn when_last_fm_finds_nothing_the_catalog_rows_put_the_named_artists_song_first() {
+    let (last_fm, server) = last_fm(0).await;
+    let search = ExternalSearchService::new(after_the_storm_catalog(), Some(last_fm), waiting(false));
+
+    let songs = search.get(AFTER_THE_STORM).await;
+
+    assert_eq!(artists_of(&songs), AFTER_THE_STORM_ARTISTS);
+    assert_eq!(track_searches(&server).await, 1);
+}
+
+/// Last.fm late: the catalog's rows are the answer for this search, ordered the same way.
+#[tokio::test]
+async fn when_last_fm_is_late_the_catalog_rows_put_the_named_artists_song_first() {
+    let (last_fm, _server) = slow_last_fm(Duration::from_millis(800)).await;
+    let search = ExternalSearchService::new(after_the_storm_catalog(), Some(last_fm), last_fm_wait(150));
+
+    let songs = search.get(AFTER_THE_STORM).await;
+
+    assert_eq!(artists_of(&songs), AFTER_THE_STORM_ARTISTS);
 }
 
 // ---- The YouTube half: interleave, dedup, and no Last.fm key (D2/D3/D4) ---------------------
