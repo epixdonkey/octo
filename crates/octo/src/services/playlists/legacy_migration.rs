@@ -440,6 +440,7 @@ mod tests {
                             .single()
                             .expect("a time"),
                         gone_seen: false,
+                        gone_seen_utc: None,
                         revision: 0,
                     }),
                     replaced: None,

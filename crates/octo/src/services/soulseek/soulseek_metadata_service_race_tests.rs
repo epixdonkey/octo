@@ -130,13 +130,25 @@ async fn an_artist_pages_release_search_races_and_settles_nothing() {
 /// next search asks Deezer and lists Deezer's albums.
 #[tokio::test]
 async fn quiet_deezer_a_raced_album_answer_is_not_kept_for_the_next_search() {
+    use crate::services::you_tube::you_tube_music_client::YouTubeMusicClient;
+
     let rig = Rig::quick().await;
     rig.deezer_answers_once("/search/album", EMPTY_LIST, HUNG).await;
     rig.deezer_answers("/search/album", DEEZER_ALBUMS, Duration::ZERO)
         .await;
     rig.apple_albums().await;
     let (service, _) = service_over(&rig);
-    let search = ExternalSearchService::new(Arc::new(service), None, None);
+    // The fork's YouTube half, pointed at an address that refuses at once: albums never ask
+    // YouTube, and neither does this test.
+    let refused = "http://127.0.0.1:0";
+    let search = ExternalSearchService::new(
+        Arc::new(service),
+        None,
+        None,
+        Arc::new(YouTubeMusicClient::with_shim_url(Some(refused))),
+        Arc::new(YouTubeResolver::with_base_url(Some(refused))),
+        Arc::new(ExternalIdRegistry::in_memory()),
+    );
 
     let first = search.get_albums("interstellar", 10).await;
 
