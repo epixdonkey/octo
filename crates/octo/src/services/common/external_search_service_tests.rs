@@ -568,7 +568,7 @@ async fn a_last_fm_wait_of_zero_never_uses_the_catalog_search() {
 /// Without a Last.fm key the rows are the catalog's own track search, deduped.
 #[tokio::test]
 async fn no_last_fm_key_searches_the_catalog() {
-    let search = ExternalSearchService::new(catalog_metadata(), None, None);
+    let search = no_you_tube_search(catalog_metadata(), None, None);
 
     let titles: Vec<String> = search
         .get("song")
@@ -584,7 +584,7 @@ async fn no_last_fm_key_searches_the_catalog() {
 #[tokio::test]
 async fn last_fm_finding_nothing_searches_the_catalog() {
     let (last_fm, server) = last_fm(0).await;
-    let search = ExternalSearchService::new(catalog_metadata(), Some(last_fm), waiting(false));
+    let search = no_you_tube_search(catalog_metadata(), Some(last_fm), waiting(false));
 
     let titles: Vec<String> = search
         .get("song")
@@ -627,7 +627,7 @@ async fn refusing_last_fm() -> (Arc<LastFmService>, MockServer) {
 #[tokio::test]
 async fn a_refused_key_searches_the_catalog_and_last_fm_is_not_asked_again() {
     let (last_fm, server) = refusing_last_fm().await;
-    let search = ExternalSearchService::new(catalog_metadata(), Some(Arc::clone(&last_fm)), waiting(false));
+    let search = no_you_tube_search(catalog_metadata(), Some(Arc::clone(&last_fm)), waiting(false));
 
     let first: Vec<String> = search
         .get("song")
@@ -723,7 +723,7 @@ fn artists_of(songs: &[Song]) -> Vec<&str> {
 /// first, not the better-known songs that only share its title.
 #[tokio::test]
 async fn without_a_last_fm_key_the_catalog_rows_put_the_named_artists_song_first() {
-    let search = ExternalSearchService::new(after_the_storm_catalog(), None, None);
+    let search = no_you_tube_search(after_the_storm_catalog(), None, None);
 
     let songs = search.get(AFTER_THE_STORM).await;
 
@@ -734,7 +734,7 @@ async fn without_a_last_fm_key_the_catalog_rows_put_the_named_artists_song_first
 #[tokio::test]
 async fn when_last_fm_finds_nothing_the_catalog_rows_put_the_named_artists_song_first() {
     let (last_fm, server) = last_fm(0).await;
-    let search = ExternalSearchService::new(after_the_storm_catalog(), Some(last_fm), waiting(false));
+    let search = no_you_tube_search(after_the_storm_catalog(), Some(last_fm), waiting(false));
 
     let songs = search.get(AFTER_THE_STORM).await;
 
@@ -746,7 +746,7 @@ async fn when_last_fm_finds_nothing_the_catalog_rows_put_the_named_artists_song_
 #[tokio::test]
 async fn when_last_fm_is_late_the_catalog_rows_put_the_named_artists_song_first() {
     let (last_fm, _server) = slow_last_fm(Duration::from_millis(800)).await;
-    let search = ExternalSearchService::new(after_the_storm_catalog(), Some(last_fm), last_fm_wait(150));
+    let search = no_you_tube_search(after_the_storm_catalog(), Some(last_fm), last_fm_wait(150));
 
     let songs = search.get(AFTER_THE_STORM).await;
 

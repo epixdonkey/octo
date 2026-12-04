@@ -1000,9 +1000,11 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
     let saved: Vec<String> = outside.iter().map(|(_, id)| id.clone()).collect();
     // Whether the caller has one of these ids saved, so an unstar of a streaming favorite is
     // answered by Octo instead of relaying an id Navidrome has never seen.
-    let saves_held = saver
-        .as_deref()
-        .is_some_and(|user| outside.iter().any(|(_, id)| state.family_saved.is_saved(user, id)));
+    let saves_held = saver.as_deref().is_some_and(|user| {
+        outside
+            .iter()
+            .any(|(_, id)| state.family_saved.is_saved(user, id))
+    });
     // Whether today's blocks would ask Navidrome and name the caller anyway.
     let today_asks = !in_holds.is_empty()
         || !held.is_empty()

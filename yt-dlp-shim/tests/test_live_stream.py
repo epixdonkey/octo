@@ -21,8 +21,10 @@ def one_then_none(url):
 
 def test_the_headers_body_and_silence_of_a_live_answer(monkeypatch, tmp_path):
     measured = []
-    monkeypatch.setattr(app, "_maybe_measure_loudness",
-                        lambda video_id, url: measured.append(video_id))
+    monkeypatch.setattr(app, "_queue_play_loudness",
+                        lambda video_id: measured.append(video_id))
+    monkeypatch.setattr(app, "_measure_video",
+                        lambda video_id: measured.append(video_id))
     monkeypatch.setattr(app, "_resolve_url", one_then_none("https://manifest.example/live.m3u8"))
     payload = tmp_path / "live.mp3"
     payload.write_bytes(b"ID3" + b"x" * 100)

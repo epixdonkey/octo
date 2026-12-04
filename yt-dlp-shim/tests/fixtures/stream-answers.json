@@ -151,6 +151,7 @@
         "ok": true,
         "active_streams": 0,
         "ytdlp_running": 0,
+        "live_streams": 0,
         "ytdlp_limit": 5,
         "features": ["seconds", "loudness", "urgent", "channels"],
         "shim_version": "3",
