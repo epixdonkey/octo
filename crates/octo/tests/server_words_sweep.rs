@@ -120,6 +120,12 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "services/you_tube/you_tube_resolver.rs",
+        "shim /search/list HTTP {} for '{query}'",
+        1,
+        LOG,
+    ),
+    (
+        "services/you_tube/you_tube_resolver.rs",
         "shim ranked /search HTTP {} for '{query}'",
         1,
         LOG,
@@ -133,6 +139,12 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
         "services/you_tube/you_tube_resolver.rs",
         "shim /facts HTTP {status} for {video_id}",
+        1,
+        LOG,
+    ),
+    (
+        "services/you_tube/you_tube_resolver.rs",
+        "shim /live/stream HTTP {status} for {video_id}",
         1,
         LOG,
     ),
