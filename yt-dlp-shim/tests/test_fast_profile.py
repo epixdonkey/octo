@@ -2,8 +2,8 @@
 
 player_skip=webpage starves yt-dlp of the challenge/consent context YouTube needs before it
 hands out formats, so every resolve hit the "confirm you're not a bot" wall. These tests pin
-that the resolve run never carries it again, that the remaining skip segments stay, and that
-ytsearch* runs keep their plain, fast-args-free shape.
+that the resolve run never carries it again, that the remaining skip segments stay, that the
+watch page's configs stay too, and that ytsearch* runs keep their plain, fast-args-free shape.
 """
 import json
 import os
@@ -71,8 +71,20 @@ def test_the_resolve_run_keeps_the_other_skip_segments(runs):
     assert app_module._resolve_url("killy", bg=False) == URL
     values = _extractor_args(runs)
     assert values
-    for segment in ("player_skip=configs,initial_data", "skip=translated_subs,dash"):
+    for segment in ("player_skip=initial_data", "skip=translated_subs,dash"):
         assert all(segment in v for v in values), (segment, values)
+
+
+def test_the_resolve_run_keeps_the_watch_page_configs(runs):
+    # yt-dlp 2026.12.06 reads a config it only downloads when configs are not skipped
+    # (new_player_ytcfg): with them skipped every resolve died, and nothing from YouTube played.
+    assert app_module._resolve_url("killy", bg=False) == URL
+    values = _extractor_args(runs)
+    assert values
+    for value in values:
+        skipped = [p[len("player_skip="):] for p in value.split(";") if p.startswith("player_skip=")]
+        assert skipped, value
+        assert all("configs" not in s.split(",") for s in skipped), value
 
 
 def test_the_resolve_run_carries_the_extractor_args_in_one_argument(runs):

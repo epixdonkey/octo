@@ -311,14 +311,17 @@ def _run_with_client(args: list[str], label: str, bg: bool, timeout: int = 15) -
     return fallback or out
 
 
-# The fast profile's skip segments, for stream resolves only (D7): the watch page's configs and
-# initial data, translated subtitles and DASH formats are nothing a resolve needs, and skipping
-# them cuts the time to the URL. The watch page itself is deliberately NOT skipped: YouTube
+# The fast profile's skip segments, for stream resolves only (D7): the watch page's initial
+# data, translated subtitles and DASH formats are nothing a resolve needs, and skipping them
+# cuts the time to the URL. The watch page itself is deliberately NOT skipped: YouTube
 # requires it for the challenge/consent context, and player_skip=webpage made every resolve
 # hit the "confirm you're not a bot" wall (SOAK-1b) — on datacenter and home IPs alike.
+# Its configs are kept too: yt-dlp 2026.12.06 reads a config it only downloads when they are
+# not skipped (new_player_ytcfg), so with them skipped every resolve died and nothing from
+# YouTube played.
 # Kept in ONE --extractor-args together with the player client, because a second
 # --extractor-args on the command line would overwrite the client choice.
-_FAST_SKIP_ARGS = "player_skip=configs,initial_data;skip=translated_subs,dash"
+_FAST_SKIP_ARGS = "player_skip=initial_data;skip=translated_subs,dash"
 
 
 def _fast_args() -> list[str]:
