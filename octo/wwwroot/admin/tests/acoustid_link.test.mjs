@@ -1,7 +1,6 @@
-// Runs the AcoustID account's blocks of admin.js against scripted fakes of the page and the admin
+// Runs the AcoustID account's block of admin.js against scripted fakes of the page and the admin
 // API: the account row (its words and buttons in every state, Connect's tab and 3 s reads, Cancel,
-// Disconnect, Clear, Copy code, the press guard), the downloads card's Connect button, and the
-// setup list's AcoustID account row.
+// Disconnect, Clear, Copy code, the press guard).
 //
 //   node --test octo/wwwroot/admin/tests/acoustid_link.test.mjs
 
@@ -12,6 +11,14 @@ import vm from 'node:vm';
 
 const source = readFileSync(new URL('../admin.js', import.meta.url), 'utf8');
 
+// The request helpers of admin.js's Errors block, run on their own, for the blocks sliced below.
+const errorHelpers2c = (() => {
+  const start = source.indexOf('// ── Errors');
+  const end = source.indexOf('// ── end Errors');
+  assert.ok(start > 0 && end > start, 'the Errors block is in admin.js');
+  return vm.runInNewContext(`${source.slice(start, end)}\n({ NO_ANSWER, failure, serverWords, failureWords, peopleText });`, { console: { warn() {} } });
+})();
+
 function slice(from, to) {
   const start = source.indexOf(from);
   const end = source.indexOf(to, start);
@@ -20,9 +27,7 @@ function slice(from, to) {
 }
 
 const keyHelpBlock = slice('const ACOUSTID_KEY_HELP = {', '// The downloads card: what');
-const rowBlock = slice('const ACOUSTID_SAVE_FAILED', "for (const id of ['acoustid-link', 'download-checks-list'])");
-const setupBlock = slice('function acoustIdSetupRow(status, pending)', 'function renderSetupChecklist()');
-const checksBlock = slice('function renderDownloadChecks(lines)', "document.getElementById('status-refresh')");
+const rowBlock = slice('const ACOUSTID_SAVE_FAILED', "for (const id of ['acoustid-link', 'download-checks-list', 'setup-checklist'])");
 
 const escapeHtml = s => String(s ?? '').replace(/[&<>"']/g, c =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -70,6 +75,7 @@ function rowPage({ answers = {}, confirmed = true } = {}) {
     },
     escapeHtml,
     toast: (message, kind) => calls.toasts.push({ message, kind }),
+    ...errorHelpers2c,
     refreshStatus: async () => { calls.refreshed += 1; },
     askConfirm: async (title, message) => { calls.confirms.push({ title, message }); return confirmed; },
     askDialog: async () => true,
@@ -96,8 +102,8 @@ const buttons = html => [...html.matchAll(/data-acoustid="([a-z]+)"/g)].map(matc
 test('each state of the account has its words and its buttons', () => {
   const page = rowPage();
   const cases = [
-    [view('idle'), 'From January 1, 2027, AcoustID needs your free AcoustID account', ['connect']],
-    [view('idle', { deadlinePassed: true }), 'AcoustID needs your free AcoustID account to check downloads by their sound.', ['connect']],
+    [view('idle'), escapeHtml("Octo checks each download's sound on its own. Connect a free AcoustID account before January 1, 2027 to keep naming the exact recording."), ['connect']],
+    [view('idle', { deadlinePassed: true }), escapeHtml("Octo checks each download's sound on its own. Connect a free AcoustID account to name the exact recording."), ['connect']],
     [view('checking'), 'Waiting for AcoustID to confirm.', ['cancel']],
     [view('connected'), 'Connected to your AcoustID account', ['disconnect']],
     [view('notTaking'), 'Connected, but AcoustID is not taking this connection yet.', ['disconnect']],
@@ -110,7 +116,7 @@ test('each state of the account has its words and its buttons', () => {
     [view('unknown'), 'AcoustID no longer accepts this connection.', ['connect', 'clear']],
     [view('otherApp'), 'This connection was made through a different application key than Octo uses now.', ['connect']],
     [view('off'), 'AcoustID is off because its application key says off.', []],
-    [view('noAppKey'), 'This server was built without Octo&#39;s AcoustID application key.', []],
+    [view('noAppKey'), 'This server was built without an AcoustID application for Octo.', []],
     [view('appKeyRefused'), 'AcoustID refused every application key Octo has.', []],
   ];
   for (const [shown, words, actions] of cases) {
@@ -123,6 +129,8 @@ test('each state of the account has its words and its buttons', () => {
     assert.equal(opened, typed, `${shown.state}: every button is type="button" inside the settings form`);
     assert.ok(html.includes('<span class="status-dot '), `${shown.state}: a dot, so the words never move sideways`);
   }
+  page.context.renderAcoustIdLink(view('idle', { deadlinePassed: true }));
+  assert.ok(page.elements['acoustid-link'].innerHTML.includes('status-dot off'), 'a missing account is an offer, not a warning');
   page.context.renderAcoustIdLink(view('checking', { code: 'K4D9TQ' }));
   assert.ok(page.elements['acoustid-link'].innerHTML.includes('<p class="acoustid-code is-used">K4D9TQ</p>'), 'the code stays, quieter');
   assert.ok(!page.elements['acoustid-link'].innerHTML.includes('works until'));
@@ -184,7 +192,7 @@ test('Connect opens the tab inside the click, sends the dashboard\'s address, an
   await page.context.acoustIdAction('connect', element());
   assert.equal(page.calls.opened.length, 1);
   assert.equal(page.calls.posts[0].beforeTab, false, 'the tab opened before the request');
-  assert.deepEqual(page.calls.posts[0].body, { returnUrl: 'http://nas:8095/admin/#soulseek' });
+  assert.deepEqual(page.calls.posts[0].body, { returnUrl: 'http://nas:8095/admin/#checks/acoustid-account' });
   assert.equal(page.tab.location.href, 'https://acoustid.org/link?code=ABC123');
   assert.ok(page.elements['acoustid-link'].innerHTML.includes('ABC123'));
 
@@ -218,7 +226,7 @@ test('Disconnect asks first, then names the entry to remove at acoustid.org', as
   assert.equal(declined.calls.posts.length, 0, 'nothing sent without a yes');
   assert.deepEqual(declined.calls.confirms, [{
     title: 'Disconnect AcoustID?',
-    message: 'From January 1, 2027 Octo cannot check downloads by their sound without it.',
+    message: 'From January 1, 2027 Octo cannot name the exact recording of each download without it.',
   }]);
 
   const page = rowPage({ answers: { '/api/admin/acoustid/link/disconnect': { status: 200, body: view('idle') } } });
@@ -250,55 +258,4 @@ test('a redraw during a press on the row waits for the press to end', () => {
   assert.equal(page.calls.timeouts.length, 1);
   page.calls.timeouts[0]();
   assert.ok(page.elements['acoustid-link'].innerHTML.includes('Connected to your AcoustID account'));
-});
-
-test('the downloads card\'s account line carries Connect, or the page to approve on while a link waits', () => {
-  const list = element();
-  const wrap = element({ hidden: true });
-  const context = {
-    document: { getElementById: id => ({ 'download-checks': wrap, 'download-checks-list': list }[id] ?? null), querySelectorAll: () => [] },
-    escapeHtml,
-    icon: name => `<i class="${name}"></i>`,
-    setTimeout: fn => { context.owed = fn; return 1; },
-  };
-  vm.createContext(context);
-  vm.runInContext(checksBlock, context);
-  context.renderDownloadChecks([{ id: 'acoustIdConnect', text: 'Connect your AcoustID account before January 1, 2027, so Octo keeps checking downloads by their sound', warning: false, connect: true }]);
-  assert.ok(list.innerHTML.includes('<button type="button" class="btn btn-primary btn-sm" data-acoustid="connect">Connect AcoustID</button>'));
-  context.renderDownloadChecks([{ id: 'acoustIdPending', text: 'Waiting for you to approve Octo on acoustid.org', warning: false, url: 'https://acoustid.org/link?code=C' }]);
-  assert.ok(list.innerHTML.includes('href="https://acoustid.org/link?code=C"'));
-  assert.ok(!list.innerHTML.includes('data-acoustid="connect"'));
-
-  const shownBefore = list.innerHTML;
-  vm.runInContext('checksPressing = true', context);
-  context.renderDownloadChecks([]);
-  assert.equal(list.innerHTML, shownBefore, 'never redrawn during a press');
-  context.checksPressEnded();
-  context.owed();
-  assert.equal(wrap.hidden, true);
-});
-
-test('the setup list\'s AcoustID account row reads the account view', () => {
-  const context = { document: { getElementById: () => null, querySelector: () => null }, escapeHtml };
-  vm.createContext(context);
-  vm.runInContext(rowBlock, context);
-  vm.runInContext(setupBlock, context);
-  // Arrays made inside the page's context are compared by their contents.
-  const row = status => Array.from(context.acoustIdSetupRow(status, { state: 'pending', detail: 'Checking…' }));
-  assert.equal(JSON.stringify(row(null).map(r => r.state)), '["pending"]', 'before the first status read');
-  assert.equal(row({ services: {} }).length, 0, 'an older server sends no view: no row');
-  const state = shown => row({ acoustIdLink: shown })[0];
-  assert.equal(state(view('connected')).state, 'ok');
-  assert.equal(state(view('pasted')).state, 'ok');
-  assert.equal(state(view('pending')).state, 'pending');
-  assert.equal(state(view('checking')).state, 'pending');
-  assert.equal(state(view('off')).state, 'optional');
-  for (const bad of ['idle', 'otherApp', 'declined', 'expired', 'revoked', 'unknown', 'pastedRefused', 'notTaking', 'noAppKey', 'appKeyRefused']) {
-    const shown = state(view(bad));
-    assert.equal(shown.state, 'bad', bad);
-    assert.equal(shown.tab, 'soulseek');
-    assert.equal(shown.required, false);
-  }
-  assert.ok(state(view('idle')).detail.startsWith('Connect it before January 1, 2027'));
-  assert.equal(state(view('idle', { needsKey: true })).detail, 'AcoustID is off until you connect your AcoustID account.');
 });

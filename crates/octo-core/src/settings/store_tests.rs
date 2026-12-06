@@ -25,6 +25,70 @@ fn settings_file(content: Option<&str>) -> Fixture {
 }
 
 #[test]
+fn env_value_reads_the_environment_alone() {
+    let file = settings_file(Some(r#"{"Lidarr": {"BaseUrl": "http://file"}}"#));
+    let store = SettingsStore::from_env(
+        env(&[
+            ("Lidarr__BaseUrl", "http://env"),
+            ("Lidarr__ApiKey", " "),
+            ("LibraryActions__AllowedUsers__0", "alice"),
+            ("LibraryActions__AllowedUsers__1", "bob"),
+            ("Probe__Parts__ann__Name", "Ann"),
+        ]),
+        Some(file.path.clone()),
+    );
+    assert_eq!(
+        store.env_value("lidarr:baseurl"),
+        Some(Node::String("http://env".into()))
+    );
+    assert_eq!(store.env_value("Lidarr:ApiKey"), None);
+    assert_eq!(store.env_value("Lidarr:RootFolderPath"), None);
+    assert_eq!(
+        store.env_value("LibraryActions:AllowedUsers"),
+        Some(Node::Array(vec![
+            Node::String("alice".into()),
+            Node::String("bob".into())
+        ]))
+    );
+    assert_eq!(
+        store.env_value("Probe:Parts"),
+        Some(Node::parse(r#"{"ann": {"Name": "Ann"}}"#).unwrap())
+    );
+    // The file's value is still the one in force.
+    assert_eq!(store.raw("Lidarr:BaseUrl").as_deref(), Some("http://file"));
+    let in_tests =
+        SettingsStore::for_tests_in(AppSettings::default(), &env(&[("Lidarr__BaseUrl", "http://env")]));
+    assert_eq!(
+        in_tests.env_value("Lidarr:BaseUrl"),
+        Some(Node::String("http://env".into()))
+    );
+    assert_eq!(
+        SettingsStore::for_tests(AppSettings::default()).env_value("Lidarr:BaseUrl"),
+        None
+    );
+}
+
+#[test]
+fn defaults_are_the_appsettings_without_the_environment_or_the_file() {
+    let file = settings_file(Some(r#"{"Soulseek": {"SearchWaitSeconds": 45}}"#));
+    let store = SettingsStore::from_env(
+        env(&[
+            ("Soulseek__BaseUrl", "http://env:5030"),
+            ("Lidarr__BaseUrl", "http://env"),
+        ]),
+        Some(file.path.clone()),
+    );
+    let (defaults, tree) = store.defaults();
+    assert_eq!(defaults.soulseek.base_url.as_deref(), Some("http://slskd:5030"));
+    assert_eq!(defaults.soulseek.search_wait_seconds, 30);
+    assert_eq!(defaults.subsonic.storage_mode, StorageMode::Stream);
+    assert_eq!(tree.get("Lidarr:BaseUrl"), Some(""));
+    let live = store.current();
+    assert_eq!(live.soulseek.base_url.as_deref(), Some("http://env:5030"));
+    assert_eq!(live.soulseek.search_wait_seconds, 45);
+}
+
+#[test]
 fn the_built_in_appsettings_bind_without_warnings() {
     let tree = base_layers(&[]);
     let (settings, warnings) = AppSettings::bind(&tree);
@@ -699,5 +763,105 @@ fn asking_about_unsaved_layout_caps_tries_the_write_again() {
     assert_eq!(
         std::fs::read_to_string(&caps_file).ok().as_deref().map(str::trim),
         Some("[67, 83]")
+    );
+}
+
+// ---- GENRE_BLOCKLIST --------------------------------------------------------------------------
+
+use crate::settings::GenreSettings;
+
+#[test]
+fn genre_blocklist_binds_from_a_comma_list_through_compose() {
+    let (key, value) = composed("GENRE_BLOCKLIST", Some("Rap, Trap ,"));
+    assert_eq!(key, "Genre__Blocklist");
+    let none = settings_file(None);
+    let store = SettingsStore::from_env(env(&[(key.as_str(), value.as_str())]), Some(none.path.clone()));
+    assert_eq!(store.current().genre.blocklist, ["Rap", "Trap"]);
+    // Unset, compose passes it blank, which sets nothing.
+    let (key, value) = composed("GENRE_BLOCKLIST", None);
+    let store = SettingsStore::from_env(env(&[(key.as_str(), value.as_str())]), Some(none.path.clone()));
+    assert!(store.current().genre.blocklist.is_empty());
+}
+
+#[test]
+fn a_saved_blocklist_even_an_empty_one_wins_and_keeps_the_rest_of_the_section() {
+    let mapping = r#"{"Id":"m1","Pattern":"hip hop","Genre":"Hip-Hop","Match":"Contains","Enabled":true}"#;
+    for (saved, expected) in [(r#"["Pop"]"#, vec!["Pop".to_string()]), ("[]", Vec::new())] {
+        let file = settings_file(Some(&format!(
+            r#"{{"Genre": {{"Enabled": true, "Mappings": [{mapping}], "Blocklist": {saved}}}}}"#
+        )));
+        let store = SettingsStore::from_env(env(&[("GENRE__BLOCKLIST", "Rap")]), Some(file.path.clone()));
+        let (settings, warnings) = AppSettings::bind(&store.tree());
+        assert!(warnings.is_empty(), "{saved}: {warnings:?}");
+        assert_eq!(settings.genre.blocklist, expected, "{saved}");
+        assert!(settings.genre.enabled, "{saved}: the section kept its switch");
+        assert_eq!(
+            settings.genre.mappings.len(),
+            1,
+            "{saved}: the section kept its mapping"
+        );
+    }
+}
+
+#[test]
+fn the_blocklist_reads_a_json_list_and_a_json_null() {
+    let listed: GenreSettings =
+        serde_json::from_value(serde_json::json!({"Blocklist": ["A", "B"]})).expect("a list");
+    assert_eq!(listed.blocklist, ["A", "B"]);
+    let null: GenreSettings = serde_json::from_value(serde_json::json!({"Blocklist": null})).expect("a null");
+    assert!(null.blocklist.is_empty());
+}
+
+#[test]
+fn env_example_shows_the_genre_blocklist() {
+    assert_eq!(env_example("GENRE_BLOCKLIST"), "");
+}
+
+// ---- LYRICS_BESIDE_DOWNLOADS ------------------------------------------------------------------
+
+/// An older install (LYRICS_FETCH on, no LYRICS_BESIDE_DOWNLOADS) keeps its lyrics files; a new
+/// one with only Lyrics for downloads gets them without live lookups. Through the compose file,
+/// so the mapping, its blank default and the absence of an appsettings.json entry all count.
+#[test]
+fn lyrics_for_downloads_through_compose_follows_fetch_until_set() {
+    let none = settings_file(None);
+    let (fetch_key, fetch_on) = composed("LYRICS_FETCH", Some("true"));
+    let (beside_key, beside_unset) = composed("LYRICS_BESIDE_DOWNLOADS", None);
+    assert_eq!(beside_key, "Metadata__LyricsBesideDownloads");
+    assert_eq!(beside_unset, "");
+    let older = SettingsStore::from_env(
+        env(&[
+            (fetch_key.as_str(), fetch_on.as_str()),
+            (beside_key.as_str(), beside_unset.as_str()),
+        ]),
+        Some(none.path.clone()),
+    );
+    let current = older.current();
+    assert_eq!(current.metadata.lyrics_beside_downloads, None);
+    assert!(current.metadata.writes_lyrics_beside_downloads());
+    assert!(current.metadata.looks_up_lyrics());
+
+    let (_, fetch_unset) = composed("LYRICS_FETCH", None);
+    let (_, beside_on) = composed("LYRICS_BESIDE_DOWNLOADS", Some("true"));
+    let split = SettingsStore::from_env(
+        env(&[
+            (fetch_key.as_str(), fetch_unset.as_str()),
+            (beside_key.as_str(), beside_on.as_str()),
+        ]),
+        Some(none.path.clone()),
+    );
+    let current = split.current();
+    assert_eq!(current.metadata.lyrics_beside_downloads, Some(true));
+    assert!(current.metadata.writes_lyrics_beside_downloads());
+    assert!(!current.metadata.looks_up_lyrics());
+}
+
+#[test]
+fn env_example_turns_on_lyrics_for_downloads() {
+    assert!(
+        repo_file(".env.example")
+            .lines()
+            .any(|line| line == "LYRICS_BESIDE_DOWNLOADS=true"),
+        ".env.example shows LYRICS_BESIDE_DOWNLOADS=true"
     );
 }

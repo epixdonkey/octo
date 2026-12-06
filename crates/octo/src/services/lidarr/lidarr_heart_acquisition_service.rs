@@ -23,7 +23,9 @@ use octo_core::lidarr::lidarr_track_fetcher::is_lossless;
 use octo_core::lidarr::{LidarrAlbumCandidate, LidarrError, LidarrImportedTrack, LidarrReleasePick};
 use octo_core::models::domain::{Album, Song};
 use octo_core::notifications::{NotificationEvent, NotificationEventType};
-use octo_core::settings::{DownloadSource, LidarrCompletionMode, LidarrSettings, SettingsStore};
+use octo_core::settings::{
+    DownloadSource, LibraryAction, LidarrCompletionMode, LidarrSettings, SettingsStore,
+};
 use octo_core::soulseek::{RoutingKind, SoulseekRouting};
 use parking_lot::Mutex;
 use tokio::sync::watch;
@@ -57,6 +59,7 @@ use crate::services::fingerprint::music_brainz_client::{
 };
 use crate::services::i_download_service::IDownloadService;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
+use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::library::navidrome_song_path_resolver::get_full_path;
 use crate::services::library::{LibraryActionJournal, LibraryOwnership, OwnedCopy, UpgradeAsk, UpgradeQueue};
 use crate::services::metadata::DeezerMetadataService;
@@ -2560,7 +2563,9 @@ impl Inner {
         for key in failed {
             self.owe_put_back(&key);
         }
-        self.sweep_hold_folders();
+        // The sweep reads the hold folder's marker and lists its folders: off the async threads.
+        let sweeping = self.clone();
+        let _ = tokio::task::spawn_blocking(move || sweeping.sweep_hold_folders()).await;
         for held in self.pending.release_unfollowed() {
             self.place_held(held, FollowEnd::Done).await;
         }
@@ -3454,7 +3459,13 @@ impl Inner {
         let Some(queue) = &self.upgrades else {
             return false;
         };
-        if !LibraryOwnership::upgrade_allowed(&self.settings.current().library_actions, Some(&askers[0])) {
+        let policy = LibraryActionPolicy::for_run(
+            &RunCaller::App {
+                user: Some(askers[0].clone()),
+            },
+            &self.settings.current().library_actions,
+        );
+        if !policy.acts_for_real(LibraryAction::BetterQuality) {
             return false;
         }
         queue.add(
@@ -3469,6 +3480,7 @@ impl Inner {
             }],
             &askers[0],
             "heart",
+            None,
         );
         true
     }

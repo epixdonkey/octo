@@ -1,7 +1,7 @@
 // Runs the dashboard's update card (`renderUpdate` in admin.js) against `/api/admin/update`
 // answers from a Docker install and from a native one (Octo run from a release's Linux files).
 //
-//   node --test octo/wwwroot/admin/tests/
+//   node --test octo/wwwroot/admin/tests/update_native.test.mjs
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -21,6 +21,8 @@ const escape = block('function escapeHtml(s)', '\n}\n') + '\n}\n';
 const globals = block('let updateInfo = null;', '// Release notes are Markdown');
 const helpers = block('function updateRunActive(', '// Opens About');
 const card = block('// A long path breaks once', 'async function loadUpdate(');
+// The Errors block: renderUpdate words a failed check through its serverWords.
+const errors = block('// ── Errors\n', '// ── end Errors\n');
 
 const IDS = [
   'update-line', 'update-now', 'update-helper-old', 'update-helper-old-where', 'update-reinstall-command',
@@ -102,13 +104,14 @@ const NATIVE = {
 function render(info, before) {
   const byId = Object.fromEntries(IDS.map(id => [id, element()]));
   const context = {
+    console: { warn() {} },
     document: { getElementById: id => byId[id] ?? null, querySelector: () => null },
     localStorage: { getItem: () => null },
     relTime: () => 'just now',
     requestAnimationFrame: () => 0,
   };
   vm.createContext(context);
-  vm.runInContext(escape + globals + helpers + card, context);
+  vm.runInContext(errors + escape + globals + helpers + card, context);
   // A page that showed the other variant first, so nothing it set is left behind.
   if (before) vm.runInContext(`updateInfo = ${JSON.stringify(before)}; renderUpdate();`, context);
   vm.runInContext(`updateInfo = ${JSON.stringify(info)}; renderUpdate();`, context);
@@ -117,7 +120,7 @@ function render(info, before) {
 
 test('a Docker install sees the docker compose commands, as before', () => {
   const el = render(answer(), answer({ install: 'native', native: NATIVE }));
-  assert.equal(el['update-line'].textContent, 'Octo 2026.11.20 is out. You run 2026.11.16.');
+  assert.equal(el['update-line'].textContent, 'Octo 2026.11.20 is out.');
   assert.equal(el['update-manual'].hidden, false);
   assert.equal(el['update-manual-where'].textContent, 'To update, run this in your Octo folder:');
   assert.match(text(el['update-command'].innerHTML), /^git fetch --tags && git checkout --detach 2026\.11\.20 && \(docker compose pull/);
@@ -135,7 +138,7 @@ test('a Docker install sees the docker compose commands, as before', () => {
 test('a native install sees the five native steps and their command, never docker compose', () => {
   const el = render(answer({ install: 'native', native: NATIVE }), answer());
   // The version facts are the same as for Docker.
-  assert.equal(el['update-line'].textContent, 'Octo 2026.11.20 is out. You run 2026.11.16.');
+  assert.equal(el['update-line'].textContent, 'Octo 2026.11.20 is out.');
   assert.equal(el['update-manual'].hidden, false);
   assert.equal(
     text(el['update-manual-where'].innerHTML),
@@ -186,4 +189,12 @@ test('a native install on a CPU with no release build says so and shows no comma
   assert.equal(el['update-native-all'].hidden, true);
   assert.equal(el['update-command-row'].hidden, true);
   assert.equal(el['update-native-fine'].hidden, true);
+});
+
+test('with automatic checks off, Check for updates stays on the card and says it looks once', () => {
+  const el = render(answer({ enabled: false, updateAvailable: false, askedByHand: false }));
+  assert.equal(el['update-check'].hidden, false);
+  assert.equal(el['update-check'].disabled, false);
+  assert.equal(el['update-line'].textContent, 'Automatic checks are off. Check for updates looks once.');
+  assert.equal(el['update-now'].hidden, true);
 });

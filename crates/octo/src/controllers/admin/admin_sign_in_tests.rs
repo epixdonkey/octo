@@ -502,9 +502,16 @@ async fn the_music_catalog_says_apple_answers_where_deezer_does_not_serve() {
 /// service that is down.
 #[tokio::test]
 async fn octo_sonic_turned_off_in_env_is_off_not_down() {
-    for (off, ok, configured, detail) in [
-        (true, true, false, "Sounds alike is off in .env"),
-        (false, true, true, "reachable"),
+    for (off, ok, configured, detail, state, fix) in [
+        (
+            true,
+            true,
+            false,
+            "Off in .env.",
+            "off",
+            json!({"tab": "radio/sound-analysis", "label": "Turn on"}),
+        ),
+        (false, true, true, "Connected.", "ok", json!(null)),
     ] {
         let factory = SignInFactory::new().await;
         factory.navidrome.sonic_off.store(off, Ordering::SeqCst);
@@ -514,6 +521,8 @@ async fn octo_sonic_turned_off_in_env_is_off_not_down() {
         assert_eq!(sonic["ok"], ok, "{off}");
         assert_eq!(sonic["configured"], configured, "{off}");
         assert_eq!(sonic["detail"], detail, "{off}");
+        assert_eq!(sonic["state"], state, "{off}");
+        assert_eq!(sonic["fix"], fix, "{off}");
     }
 }
 
@@ -521,7 +530,7 @@ async fn octo_sonic_turned_off_in_env_is_off_not_down() {
 /// profiles, and the status page says so instead of calling it off.
 #[tokio::test]
 async fn octo_sonic_with_sounds_alike_off_shows_it_runs_for_transitions() {
-    let running = "running for transitions; Sounds alike is off";
+    let running = "Running for transitions. Sounds alike is off.";
     let factory = SignInFactory::new().await;
     factory
         .navidrome
@@ -534,6 +543,7 @@ async fn octo_sonic_with_sounds_alike_off_shows_it_runs_for_transitions() {
         (json!(true), json!(true))
     );
     assert_eq!(sonic["detail"], running);
+    assert_eq!(sonic["state"], "warn");
 
     let factory = SignInFactory::new().await;
     let mut settings = (*factory.state.settings.current()).clone();
@@ -542,7 +552,12 @@ async fn octo_sonic_with_sounds_alike_off_shows_it_runs_for_transitions() {
     let token = factory.state.browse_sessions.create("admin");
     let sonic = factory.get_with_token("/api/admin/status", &token).await.json()["services"]["sonic"].clone();
     // An octo-sonic that does not say it makes profiles is plainly off.
-    assert_eq!(sonic["detail"], "Sounds alike is off");
+    assert_eq!(sonic["detail"], "Off.");
+    assert_eq!(sonic["state"], "off");
+    assert_eq!(
+        sonic["fix"],
+        json!({"tab": "radio/sound-analysis", "label": "Turn on"})
+    );
     assert_eq!(sonic["configured"], false);
     factory
         .navidrome
@@ -588,10 +603,10 @@ async fn a_navidrome_admin_signs_in_and_the_cookie_opens_the_dashboard() {
     assert_eq!(session["signInOff"], false);
 }
 
-/// Library health answers a signed-in Navidrome admin, and its fixes still go through the library
-/// actions gates: off here, so nothing is changed.
+/// Library health answers a signed-in Navidrome admin, and its fixes run with Library actions off:
+/// the dashboard's policy holds nothing back, so a fix starts.
 #[tokio::test]
-async fn library_health_answers_a_signed_in_admin_and_its_fixes_keep_the_library_actions_gates() {
+async fn library_health_answers_a_signed_in_admin_and_its_fixes_run_with_library_actions_off() {
     let factory = SignInFactory::new().await;
     let cookie = cookie_of(&factory.sign_in("admin", "pw").await);
 
@@ -623,8 +638,8 @@ async fn library_health_answers_a_signed_in_admin_and_its_fixes_keep_the_library
         &[("Cookie", &cookie)],
     )
     .await;
-    assert_eq!(apply.status, StatusCode::FORBIDDEN);
-    assert_eq!(apply.json()["error"], "Library actions are off.");
+    assert_eq!(apply.status, StatusCode::ACCEPTED, "{}", apply.text());
+    assert!(!apply.text().contains("Library actions"), "{}", apply.text());
 
     let no_header = send(
         &factory.app,
@@ -637,6 +652,26 @@ async fn library_health_answers_a_signed_in_admin_and_its_fixes_keep_the_library
     assert_eq!(no_header.status, StatusCode::FORBIDDEN);
 }
 
+/// No route that runs with the dashboard's Library actions policy takes an app's own Subsonic
+/// sign-in, so an app can never reach a dashboard run.
+#[test]
+fn no_dashboard_run_route_is_an_app_call() {
+    let dashboard_runs = [
+        "/api/admin/health",
+        "/api/admin/trash",
+        "/api/admin/find",
+        "/api/admin/upgrades",
+    ];
+    for (_, path, _) in APP_CALL_ENDPOINTS {
+        for run in dashboard_runs {
+            assert!(
+                !path.starts_with(run),
+                "{path} takes an app's sign-in and runs as the dashboard"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_listener_cannot_sign_in_to_the_dashboard() {
     let factory = SignInFactory::new().await;
@@ -646,7 +681,7 @@ async fn a_listener_cannot_sign_in_to_the_dashboard() {
         reply.json()["error"]
             .as_str()
             .unwrap_or("")
-            .contains("not a Navidrome admin")
+            .contains("can't change Octo")
     );
 }
 

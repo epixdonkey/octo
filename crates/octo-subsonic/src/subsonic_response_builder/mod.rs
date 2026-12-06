@@ -48,7 +48,7 @@ pub use row_writer::{AlbumShape, RowKind};
 pub use library_actions::{
     CHECK_VERSION_ACTION, COVER_ACTION, COVER_SWAP_ACTION, EDIT_ACTIONS, JOIN_ALBUM_ACTION,
     LIBRARY_ACTIONS_EXTENSION, LIBRARY_ACTIONS_EXTENSION_VERSION, LOOKUP_ACTION, LYRICS_ACTION,
-    LibraryActionsFacts, MAX_SPLIT_NOTES, REMOVE_ACTION, RESTORE_ACTION, RETAG_ACTION,
+    LibraryActionsFacts, LibraryActionsView, MAX_SPLIT_NOTES, REMOVE_ACTION, RESTORE_ACTION, RETAG_ACTION,
     SPLIT_NOTE_CROSS_LIBRARY, SplitNote, UNDO_ACTION, UPGRADE_ACTION,
 };
 pub use lyrics::{CueLineOut, CueWord, LYRICS_EXTENSION, LYRICS_EXTENSION_VERSION};
@@ -800,7 +800,7 @@ impl SubsonicResponseBuilder {
         fields.insert("userRating".into(), 0.into());
         fields.insert("genres".into(), genres);
         fields.insert("musicBrainzId".into(), "".into());
-        fields.insert("isCompilation".into(), false.into());
+        fields.insert("isCompilation".into(), album.is_compilation().into());
         fields.insert("sortName".into(), to_lower_invariant(&album.title).into());
         fields.insert("discTitles".into(), Value::Array(Vec::new()));
         fields.insert("originalReleaseDate".into(), Value::Object(Fields::new()));

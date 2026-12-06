@@ -50,6 +50,7 @@ fn gate(holder: &Holder, origin: AcquisitionOrigin) -> HeartGate {
         heard_seconds: None,
         expected_seconds: ExpectedSeconds::NotComputed,
         legacy_heard_seconds: None,
+        keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
         reading: HeardReading::NotHeard,
     }
 }
@@ -443,7 +444,15 @@ async fn a_held_lidarr_files_labels_are_filed_with_it_handed_back_on_resume_and_
         .await
         .expect("a request");
     rig.queue.release(&request);
-    let file = "/downloads/.octo-incoming/held/Track_soulseek_imported/a.flac";
+    // A held file that is there, so the resume can tell it.
+    let downloads = tempfile::tempdir().expect("a downloads folder");
+    let held_file = downloads
+        .path()
+        .join(".octo-incoming/held/Track_soulseek_imported/a.flac");
+    std::fs::create_dir_all(held_file.parent().expect("its folder")).expect("the held folder");
+    std::fs::write(&held_file, b"").expect("the held file");
+    let held_file = held_file.to_string_lossy().into_owned();
+    let file = held_file.as_str();
     let brought = HeldLidarrFile {
         path: file.into(),
         delivered: Some("/downloads/complete/a.flac".into()),
@@ -760,7 +769,14 @@ async fn a_resumed_hold_brings_its_held_files_and_its_row_leaves_the_hold_line_a
         WaitingFor::AcoustId,
         &["brandon"],
     );
-    record.held_files = vec!["/downloads/.octo-incoming/held/Track_soulseek_help/help.flac".into()];
+    // A held file that is there, so the resume can tell it.
+    let downloads = tempfile::tempdir().expect("a downloads folder");
+    let held_file = downloads
+        .path()
+        .join(".octo-incoming/held/Track_soulseek_help/help.flac");
+    std::fs::create_dir_all(held_file.parent().expect("its folder")).expect("the held folder");
+    std::fs::write(&held_file, b"").expect("the held file");
+    record.held_files = vec![held_file.to_string_lossy().into_owned()];
     let record = holds.hold(record);
     rig.coordinator.hold_row_for(&record);
     assert_eq!(
@@ -935,7 +951,7 @@ fn heard_video() -> HeardRecord {
 }
 
 #[tokio::test]
-async fn with_acoust_id_off_a_play_that_heard_nothing_fetches_nothing_from_any_source() {
+async fn keyless_coordinator_a_play_that_heard_nothing_queues_a_download() {
     let rig = play_rig(false, Arc::new(ListedGates::default()));
     rig.coordinator.queue_play_heard(
         "soulseek",
@@ -945,28 +961,7 @@ async fn with_acoust_id_off_a_play_that_heard_nothing_fetches_nothing_from_any_s
         Some("brandon"),
         None,
     );
-    rig.coordinator
-        .queue_play_ahead("soulseek", "next", Some("brandon"), Some("c"), Some("brandon"));
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(rig.queue.waiting_plays(), 0, "no download");
-    assert!(rig.lidarr.origins.lock().is_empty(), "no Lidarr album");
-
-    // A play that heard its audio still runs both, judged against what it heard.
-    let heard = heard_video();
-    rig.coordinator.queue_play_heard(
-        "soulseek",
-        "played",
-        Some("brandon"),
-        Some("c"),
-        Some("brandon"),
-        Some(heard.clone()),
-    );
     until(|| rig.queue.waiting_plays() == 1 && rig.lidarr.origins.lock().len() == 1).await;
-    // The play's album through Lidarr is judged by the play's own gate too.
-    assert_eq!(
-        rig.lidarr.origins.lock().as_slice(),
-        [(AcquisitionOrigin::Play, 1)]
-    );
     let request = tokio::time::timeout(
         Duration::from_secs(10),
         rig.queue.dequeue(&CancellationToken::new()),
@@ -975,9 +970,7 @@ async fn with_acoust_id_off_a_play_that_heard_nothing_fetches_nothing_from_any_s
     .expect("queued")
     .expect("the play's download");
     assert_eq!(request.origin, Some(AcquisitionOrigin::Play));
-    let gates = request.gates();
-    assert_eq!(gates.len(), 1);
-    assert_eq!(gates[0].heard, Some(heard));
+    assert!(request.gates()[0].heard.is_none());
 }
 
 #[tokio::test]
@@ -2654,6 +2647,38 @@ fn album_rig(gates: Arc<dyn HeartGates>, holds: Arc<SoulseekHoldStore>) -> (Rig,
     )
 }
 
+/// [`album_rig`] with AcoustID off.
+fn keyless_album_rig(gates: Arc<dyn HeartGates>, holds: Arc<SoulseekHoldStore>) -> (Rig, Arc<AlbumGates>) {
+    let album_gates = Arc::new(AlbumGates::new());
+    let queue = Arc::new(TrackAcquisitionQueue::new());
+    let tracker = Arc::new(AcquisitionTracker::new(None, Clock::system()));
+    let lidarr = Arc::new(FakeLidarr::default());
+    let coordinator = HeartAcquisitionCoordinator::new(
+        youtube_only(),
+        queue.clone(),
+        Arc::new(FakeDownloads::default()),
+        lidarr.clone(),
+        HeartCoordinatorExtras {
+            tracker: Some(tracker.clone()),
+            holds: Some(holds.clone()),
+            gates: Some(gates),
+            album_gates: Some(album_gates.clone()),
+            acoust_id_on: Some(Arc::new(|| false)),
+            ..Default::default()
+        },
+    );
+    (
+        Rig {
+            coordinator,
+            queue,
+            holds,
+            tracker,
+            lidarr,
+        },
+        album_gates,
+    )
+}
+
 /// "Help!" as the album "album-1" lists it.
 fn help_on_the_album() -> AlbumGateTrack {
     AlbumGateTrack {
@@ -2869,7 +2894,7 @@ async fn a_holders_play_runs_again_the_holds_a_new_hearing_can_settle() {
     for (waiting, acoust_id_on, runs) in [
         (ClipReading::UNPRINTED_WAITS_FOR, true, true),
         (WaitingFor::AcoustIdOff, true, true),
-        (WaitingFor::AcoustIdOff, false, false),
+        (WaitingFor::AcoustIdOff, false, true),
     ] {
         let gates = Arc::new(ListedGates::default());
         gates.hold("brandon", waiting);
@@ -3121,6 +3146,150 @@ async fn deezer_answering_again_runs_its_holds_one_at_a_time_oldest_first() {
         }
         stop.cancel();
     }
+}
+
+/// Deezer answering again runs its holds one after another, each once the one before is past its
+/// gates, not once its download ends: no download lands here.
+#[tokio::test]
+async fn deezer_answering_again_runs_its_holds_at_their_gates() {
+    let (_open, opened) = tokio::sync::watch::channel(true);
+    let gates = Arc::new(DeezerGates {
+        open: opened,
+        built: Mutex::new(Vec::new()),
+        busy: Vec::new(),
+    });
+    let holds = memory_holds();
+    let since = Utc::now();
+    for (minute, (id, user)) in [("a", "anna"), ("b", "ben"), ("c", "cleo")]
+        .into_iter()
+        .enumerate()
+    {
+        let mut record = held(id, AcquisitionOrigin::Heart, WaitingFor::Deezer, &[user]);
+        record.held_since_utc = since + chrono::TimeDelta::minutes(minute as i64);
+        holds.hold(record);
+    }
+    let rig = deezer_rig(gates.clone(), holds, None);
+
+    rig.coordinator.resume_waiting(WaitingFor::Deezer);
+
+    until(|| *gates.built.lock() == ["anna", "ben", "cleo"]).await;
+}
+
+/// A Deezer answer that comes while a hold's run runs never hands that hold the turn; once its run
+/// ends, the hold, one of its people still waiting for Deezer, runs again.
+#[tokio::test]
+async fn a_deezer_answer_that_came_while_a_hold_ran_runs_it_once_its_run_ends() {
+    let answering = Arc::new(Mutex::new(None));
+    let gates = Arc::new(ListedGates::default());
+    gates.hold("ben", WaitingFor::Deezer);
+    let holds = memory_holds();
+    let key = holds
+        .hold(held(
+            "help",
+            AcquisitionOrigin::Heart,
+            WaitingFor::Deezer,
+            &["anna", "ben"],
+        ))
+        .key();
+    let rig = deezer_rig(gates.clone(), holds, Some(answering.clone()));
+
+    rig.coordinator.resume_held(&key);
+    until(|| gates.built.lock().len() == 2).await;
+    *answering.lock() = Some(1);
+    rig.coordinator.resume_waiting(WaitingFor::Deezer);
+    assert!(
+        !rig.coordinator.again.lock().contains(&key),
+        "a hold whose run runs is never handed the turn"
+    );
+    assert!(rig.coordinator.deezer_turn.lock().is_none());
+
+    let (_landed, stop) = land_everything(&rig.queue);
+    until(|| {
+        gates
+            .built
+            .lock()
+            .iter()
+            .filter(|(user, _)| user == "ben")
+            .count()
+            >= 2
+    })
+    .await;
+    stop.cancel();
+}
+
+/// A held album track whose check is past its gates hands the turn at Deezer on before its held
+/// file lands: no landing happens here.
+#[tokio::test]
+async fn a_held_album_track_hands_the_deezer_turn_on_at_its_gates() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let holds = memory_holds();
+    let since = Utc::now();
+    for (minute, (id, user)) in [("help", "anna"), ("yesterday", "ben")].into_iter().enumerate() {
+        let file = dir.path().join(format!("{id}.flac"));
+        std::fs::write(&file, b"x").expect("written");
+        let mut record = held(id, AcquisitionOrigin::AlbumHeart, WaitingFor::Deezer, &[user]);
+        record.album_track = Some(crate::services::common::soulseek_hold_store::HeldAlbumTrack {
+            album_key: "soulseek:album-1".into(),
+            ..Default::default()
+        });
+        record.held_files = vec![file.to_string_lossy().into_owned()];
+        record.held_since_utc = since + chrono::TimeDelta::minutes(minute as i64);
+        holds.hold(record);
+    }
+    let gates = Arc::new(ListedGates::default());
+    let rig = deezer_rig(gates.clone(), holds, None);
+
+    rig.coordinator.resume_waiting(WaitingFor::Deezer);
+
+    until(|| {
+        let built = gates.built.lock();
+        built.iter().any(|(user, _)| user == "anna") && built.iter().any(|(user, _)| user == "ben")
+    })
+    .await;
+}
+
+/// An album hold whose walk is past its gates hands the turn at Deezer on before its walk ends:
+/// no walk answers until both albums' walks have begun.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_album_hold_hands_the_deezer_turn_on_before_its_songs_land() {
+    let holds = memory_holds();
+    let since = Utc::now();
+    for (minute, (id, user)) in [("album-1", "anna"), ("album-2", "ben")].into_iter().enumerate() {
+        let mut record = held(id, AcquisitionOrigin::AlbumHeart, WaitingFor::Deezer, &[user]);
+        record.kind = HeldKind::Album;
+        record.held_since_utc = since + chrono::TimeDelta::minutes(minute as i64);
+        holds.hold(record);
+    }
+    // A walk answers once the test lets go: until then the first one waits, and any other waits
+    // behind it. The wait hands its thread's other tasks on, so a run it started still runs.
+    let (go, held) = std::sync::mpsc::channel::<()>();
+    let downloads = Arc::new(FakeDownloads::albums(move |_, _| {
+        let _ = tokio::task::block_in_place(|| held.recv());
+        Ok(false)
+    }));
+    let coordinator = HeartAcquisitionCoordinator::new(
+        youtube_only(),
+        Arc::new(TrackAcquisitionQueue::new()),
+        downloads.clone(),
+        Arc::new(FakeLidarr::default()),
+        HeartCoordinatorExtras {
+            tracker: Some(Arc::new(AcquisitionTracker::new(None, Clock::system()))),
+            holds: Some(holds),
+            gates: Some(Arc::new(ListedGates::default())),
+            ..Default::default()
+        },
+    );
+
+    coordinator.resume_waiting(WaitingFor::Deezer);
+
+    until(|| {
+        let calls = downloads.album_calls.lock();
+        ["album-1", "album-2"]
+            .iter()
+            .all(|album| calls.iter().any(|call| call.1 == *album))
+    })
+    .await;
+    drop(go);
 }
 
 /// Everyone still held, oldest hold first.
@@ -3610,9 +3779,19 @@ async fn a_keep_that_landed_before_a_restart_ends_its_hold_as_kept() {
             .push(("The Beatles".into(), "Help!".into(), None, kept_for("brandon")));
         let (rig, dir, _) = owned_rig_with(Arc::new(ListedGates::default()), Some(Arc::new(library)));
         let mut record = held("help", AcquisitionOrigin::Heart, WaitingFor::AcoustIdOff, &people);
-        record.held_files = vec![dir.path().join("gone.flac").to_string_lossy().into_owned()];
+        // A held file stamped by the store while it is there, then gone: it reads gone, not untold.
+        let gone = dir
+            .path()
+            .join(".octo-incoming/held/Track_soulseek_help/0123456789abcdef0123456789abcdef-gone.flac");
+        std::fs::create_dir_all(gone.parent().expect("its folder")).expect("the held folder");
+        std::fs::write(&gone, b"").expect("the held file");
+        let gone = gone.to_string_lossy().into_owned();
+        record.held_files = vec![gone.clone()];
         record.keep_requested = people.iter().map(|user| user.to_string()).collect();
         let record = rig.holds.hold(record);
+        rig.holds.stamps_done().await;
+        rig.holds.stamp_now();
+        std::fs::remove_file(&gone).expect("the held file goes");
         rig.coordinator.hold_row_for(&record);
         rig.coordinator.finish_keeps(vec![record.key()]).await;
         assert!(rig.holds.snapshot().is_empty(), "the hold ended");
@@ -4629,4 +4808,250 @@ async fn an_album_chain_that_ends_never_fails_a_song_lidarrs_follow_holds() {
         rig.tracker.state_of("soulseek", "t1"),
         Some(AcquisitionState::Failed)
     );
+}
+
+#[tokio::test]
+async fn keyless_coordinator_acoust_id_off_rechecks_a_not_yet_proven_hold() {
+    let gates = Arc::new(ListedGates::default());
+    let holds = memory_holds();
+    holds.hold(held(
+        "help",
+        AcquisitionOrigin::Heart,
+        WaitingFor::NotYetProven,
+        &["anna"],
+    ));
+    let rig = rig(gates.clone(), None, holds);
+    let (_taken, stop) = land_everything(&rig.queue);
+
+    rig.coordinator.recheck_after_acoust_id_off();
+
+    until(|| rig.coordinator.resuming.lock().is_empty() && !gates.built.lock().is_empty()).await;
+    let built: Vec<String> = gates.built.lock().iter().map(|(user, _)| user.clone()).collect();
+    assert_eq!(built, ["anna"]);
+    stop.cancel();
+}
+
+/// A gates fake whose `build` records the order it is asked in and how many builds run at once, and
+/// waits for a permit before it answers.
+struct Gauged {
+    inner: ListedGates,
+    permits: tokio::sync::Semaphore,
+    in_flight: std::sync::atomic::AtomicUsize,
+    most: std::sync::atomic::AtomicUsize,
+    order: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl HeartGates for Gauged {
+    async fn build(
+        &self,
+        provider: &str,
+        external_id: &str,
+        holder: &Holder,
+        origin: AcquisitionOrigin,
+    ) -> GateStart {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = self.in_flight.fetch_add(1, SeqCst) + 1;
+        self.most.fetch_max(now, SeqCst);
+        self.order.lock().push(external_id.to_string());
+        self.permits.acquire().await.expect("open").forget();
+        self.in_flight.fetch_sub(1, SeqCst);
+        self.inner.build(provider, external_id, holder, origin).await
+    }
+}
+
+#[tokio::test]
+async fn keyless_coordinator_acoust_id_off_rechecks_fifty_holds_one_at_a_time_oldest_first() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let gates = Arc::new(Gauged {
+        inner: ListedGates::default(),
+        permits: tokio::sync::Semaphore::new(0),
+        in_flight: Default::default(),
+        most: Default::default(),
+        order: Mutex::new(Vec::new()),
+    });
+    let holds = memory_holds();
+    let reasons = [
+        WaitingFor::AcoustId,
+        WaitingFor::AcoustIdOff,
+        WaitingFor::NotYetProven,
+    ];
+    let now = Utc::now();
+    let mut expected = Vec::new();
+    for at in 0..50usize {
+        let id = format!("song{at:02}");
+        let mut record = held(&id, AcquisitionOrigin::Heart, reasons[at % 3], &["anna"]);
+        // The larger the number, the older the hold.
+        record.held_since_utc = now - chrono::Duration::minutes(at as i64);
+        holds.hold(record);
+        expected.push(id);
+    }
+    expected.reverse();
+    let rig = rig(gates.clone(), None, holds);
+    let (_taken, stop) = land_everything(&rig.queue);
+
+    rig.coordinator.recheck_after_acoust_id_off();
+    for done in 1..=50usize {
+        until(|| gates.order.lock().len() == done).await;
+        assert_eq!(gates.in_flight.load(SeqCst), 1, "one build at a time");
+        gates.permits.add_permits(1);
+    }
+    until(|| rig.coordinator.resuming.lock().is_empty()).await;
+
+    assert_eq!(gates.most.load(SeqCst), 1);
+    assert_eq!(*gates.order.lock(), expected, "oldest first");
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn keyless_coordinator_a_play_wakes_an_acoust_id_off_hold() {
+    let gates = Arc::new(ListedGates::default());
+    let rig = play_rig(false, gates.clone());
+    let (_taken, stop) = land_everything(&rig.queue);
+    rig.holds.hold(held(
+        "help",
+        AcquisitionOrigin::Heart,
+        WaitingFor::AcoustIdOff,
+        &["anna"],
+    ));
+    rig.coordinator.heard_again("help", "anna", &heard_video());
+    until(|| {
+        gates
+            .built
+            .lock()
+            .iter()
+            .any(|(user, origin)| user == "anna" && *origin == AcquisitionOrigin::Heart)
+    })
+    .await;
+    until(|| rig.coordinator.resuming.lock().is_empty()).await;
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn keyless_coordinator_a_play_whose_gate_holds_queues_no_download() {
+    let gates = Arc::new(ListedGates::default());
+    gates.hold("brandon", WaitingFor::NotYetProven);
+    let rig = play_rig(false, gates.clone());
+    rig.coordinator.queue_play_heard(
+        "soulseek",
+        "played",
+        Some("brandon"),
+        Some("c"),
+        Some("brandon"),
+        None,
+    );
+    until(|| rig.coordinator.resuming.lock().is_empty() && !gates.built.lock().is_empty()).await;
+    assert_eq!(rig.queue.waiting_plays(), 0, "no download is queued");
+    assert!(rig.lidarr.origins.lock().is_empty());
+}
+
+#[tokio::test]
+async fn keyless_coordinator_an_album_heart_builds_each_track_through_the_builder() {
+    let gates = Arc::new(ListedGates::default());
+    // The builder holds the track (a NoClip track whose R names no recording).
+    gates.hold("brandon", WaitingFor::NotYetProven);
+    let (rig, album_gates) = keyless_album_rig(gates.clone(), memory_holds());
+    let _album = album_gates.register(
+        "soulseek",
+        "album-1",
+        AlbumGate {
+            user: "brandon".into(),
+            origin: AcquisitionOrigin::AlbumHeart,
+            tracks: vec![help_on_the_album()],
+        },
+        Vec::<String>::new(),
+    );
+
+    let outcome = rig
+        .coordinator
+        .acquire_track_outcome(
+            "soulseek",
+            "help",
+            Some("brandon"),
+            None,
+            &AcquisitionTarget::Shared,
+            AcquisitionOrigin::AlbumHeart,
+        )
+        .await
+        .expect("ran");
+
+    assert_eq!(outcome, TrackOutcome::Held(WaitingFor::NotYetProven));
+    assert!(
+        gates
+            .built
+            .lock()
+            .iter()
+            .any(|(user, origin)| user == "brandon" && *origin == AcquisitionOrigin::AlbumHeart),
+        "the track went through build, not the literal gate"
+    );
+}
+
+#[tokio::test]
+async fn keyless_coordinator_a_request_parked_on_deezer_files_a_hold_and_is_judged_again_on_the_answer() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("a.flac");
+    std::fs::write(&file, b"audio").expect("write held file");
+    let file = file.to_string_lossy().into_owned();
+    let gates = Arc::new(ListedGates::default());
+    let holds = memory_holds();
+    let rig = rig(gates.clone(), None, holds.clone());
+    let (taken, stop) = land_everything(&rig.queue);
+    let parked = AcquisitionHeld {
+        waiting_for: WaitingFor::Deezer,
+        line: String::new(),
+        files: vec![file.clone()],
+        lidarr: Vec::new(),
+        users: vec!["anna".into()],
+    };
+
+    rig.coordinator.file_hold(
+        "soulseek",
+        "help",
+        Some("anna"),
+        AcquisitionOrigin::Request,
+        WaitingFor::Deezer,
+        vec![holder("anna")],
+        "Waiting for the music catalog",
+        Some(&parked),
+        None,
+        &mut Vec::new(),
+    );
+
+    let records = holds.snapshot();
+    assert_eq!(records.len(), 1, "the park filed a record");
+    assert_eq!(records[0].held_files, std::slice::from_ref(&file));
+
+    rig.coordinator.resume_waiting(WaitingFor::Deezer);
+    until(|| rig.coordinator.resuming.lock().is_empty() && !taken.lock().is_empty()).await;
+    assert_eq!(
+        taken.lock()[0].place().held_files,
+        [file],
+        "judged again when Deezer answered"
+    );
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn keyless_coordinator_a_play_park_files_nothing_even_with_files() {
+    let rig = rig(Arc::new(ListedGates::default()), None, memory_holds());
+    let parked = AcquisitionHeld {
+        waiting_for: WaitingFor::Deezer,
+        line: String::new(),
+        files: vec!["/held/a.flac".into()],
+        lidarr: Vec::new(),
+        users: Vec::new(),
+    };
+    rig.coordinator.file_hold(
+        "soulseek",
+        "help",
+        Some("anna"),
+        AcquisitionOrigin::Play,
+        WaitingFor::Deezer,
+        vec![holder("anna")],
+        "",
+        Some(&parked),
+        None,
+        &mut Vec::new(),
+    );
+    assert!(rig.holds.snapshot().is_empty());
 }

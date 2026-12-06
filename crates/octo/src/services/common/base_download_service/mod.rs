@@ -113,7 +113,7 @@ use crate::services::common::recent_placements::PlacedScope;
 use crate::services::common::shown_names;
 use crate::services::common::{
     AcquisitionHeld, AcquisitionPlace, AcquisitionState, AcquisitionTracker, AlbumGates, DownloadArrivals,
-    DownloadConcurrency, DownloadPicks, GateLedger, SharedWanted, SoundDeny, acquisition_key,
+    DownloadConcurrency, DownloadPicks, GateLedger, LosslessMember, SharedWanted, SoundDeny, acquisition_key,
 };
 use crate::services::cover_art::DownloadCoverResolver;
 use crate::services::family::FamilyPlacement;
@@ -123,6 +123,7 @@ use crate::services::i_download_service::{
 };
 use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::last_fm::LastFmService;
+use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::library::library_write_gate::LibraryWriteGate;
 use crate::services::library::{
     LibraryActionJournal, LibraryOwnership, OwnedCopy, OwnedDecision, ReplacementHandoff,
@@ -249,6 +250,8 @@ pub struct TrackDownload {
     pub expected_seconds: octo_core::fingerprint::heart_gate::ExpectedSeconds,
     /// The catalog a joiner's gate's expectation is worked out with.
     pub lengths: Option<Arc<dyn LengthCatalog>>,
+    /// Which lossless sources the download asks; None asks both in the placement's order.
+    pub lossless_member: Option<LosslessMember>,
 }
 
 impl TrackDownload {
@@ -299,9 +302,21 @@ fn merge_gates(gates: &mut Vec<HeartGate>, live: Vec<HeartGate>) {
             Some(known) => {
                 let kept = known.expected_seconds;
                 let same_r = known.r == gate.r;
+                let kept_clip = known.keyless_clip.clone();
                 *known = gate;
                 if same_r && kept.is_computed() && !known.expected_seconds.is_computed() {
                     known.expected_seconds = kept;
+                }
+                // The same R's clip, once read, is not asked for again by a joiner's gate that
+                // arrives without it.
+                if same_r
+                    && !matches!(kept_clip, octo_core::fingerprint::keyless::KeylessClip::NotAsked)
+                    && matches!(
+                        known.keyless_clip,
+                        octo_core::fingerprint::keyless::KeylessClip::NotAsked
+                    )
+                {
+                    known.keyless_clip = kept_clip;
                 }
             }
             None => gates.push(gate),
@@ -395,6 +410,10 @@ pub trait DownloadBackend: Send + Sync + 'static {
     /// judged by its own gate, so it counts the copy as its own only when that gate passes it. The
     /// default judges nothing.
     async fn judge_ahead_joiners(&self, _download: &TrackDownload, _path: &str, _identity: HeardSource) {}
+
+    /// Gives each of `gates` (of the song `external_id`) its catalog clip while no AcoustID key is
+    /// usable, before a file is judged by them. The default gives nothing.
+    async fn settle_clips(&self, _external_id: &str, _gates: &mut [HeartGate]) {}
 
     /// Whether `gate` proves the library copy at `path` is the version its person heard (an
     /// album track's own recording, for a hearted album's walk). The default proves nothing.
@@ -504,6 +523,8 @@ pub struct DownloadServices {
     pub picks: Option<Arc<DownloadPicks>>,
     /// The music folder's one-writer gate: a placement waits while a library job holds it.
     pub write_gate: Option<LibraryWriteGate>,
+    /// The music folder's kept writable answer, dropped when a placement fails to land.
+    pub folder_check: Option<Arc<crate::services::admin::library_folder_check::LibraryFolderCheck>>,
     /// Octo's follows of its Lidarr searches: a file placed under Lidarr's root folders for a
     /// followed artist waits in the hold path until the follow ends.
     pub lidarr_pending: Option<Arc<crate::services::lidarr::LidarrPendingAlbums>>,
@@ -666,6 +687,8 @@ struct RunningWalk {
     /// Stops the walk before its next track.
     stop: CancellationToken,
     answer: watch::Receiver<Option<bool>>,
+    /// The lossless sources the walk asks.
+    member: Option<LosslessMember>,
 }
 
 /// An album's place in [`BaseDownloadService::album_walks`], given up when its walk ends, however
@@ -1291,6 +1314,7 @@ impl BaseDownloadService {
             .map(|routing| routing.snapshot());
         let lengths = self.length_catalog();
         settle_gates(gates, routing.as_ref(), lengths.as_deref(), false).await;
+        self.backend.settle_clips(external_id, gates).await;
     }
 
     /// Internal method for downloading a song with control over album download triggering.
@@ -1771,6 +1795,7 @@ impl BaseDownloadService {
             keep_anyway: options.place.keep_anyway,
             keep_for: options.place.keep_for.clone(),
             held_for_others: options.place.held_for_others,
+            lossless_member: options.place.lossless_member,
             artist_free: false,
             import_rule: options.place.import_rule,
             names_rerun: false,
@@ -1837,7 +1862,7 @@ impl BaseDownloadService {
             let decision = LibraryOwnership::decide(
                 Some(&owned),
                 self.source_can_be_lossless(options.source_override),
-                self.upgrade_allowed(options.requested_by.as_deref()),
+                self.better_quality_for(options.requested_by.as_deref()),
             );
             if decision == OwnedDecision::KeepAndUpgrade && !options.prefetch {
                 self.queue_upgrade_for(&owned, &song, options.requested_by.as_deref().unwrap_or_default());
@@ -2448,7 +2473,15 @@ impl BaseDownloadService {
                 Some(&key_of(external_provider, external_id)),
             )
             .await;
-            if pooled.is_none() {
+            // A keyless replacement's file the clip could not prove is the Admission's to refuse or
+            // keep; it raises no Review question (a keyed install never stores `KeylessUnproven`).
+            let admission_decides = (options.replacement.is_some()
+                || options.place.origin
+                    == Some(octo_core::fingerprint::heart_gate::AcquisitionOrigin::Replacement))
+                && song.verification.as_deref().is_some_and(|verdict| {
+                    verdict.reason == octo_core::fingerprint::InconclusiveReason::KeylessUnproven
+                });
+            if pooled.is_none() && !admission_decides {
                 self.ask_for_review(&song, &local_path, options.requested_by.as_deref());
             }
             let shown = pooled.clone().unwrap_or_else(|| local_path.clone());
@@ -2804,6 +2837,7 @@ impl BaseDownloadService {
                 suppress_summary,
                 cancellation_token,
                 requested_by,
+                None,
             )
             .await
         }
@@ -2816,6 +2850,7 @@ impl BaseDownloadService {
     /// request waits for that walk to end and then walks the album itself: its own source may find
     /// what the running one could not, its own people decide what it may upgrade, and a walk that
     /// was stopped leaves tracks out.
+    #[allow(clippy::too_many_arguments)] // the walk's arguments and the lossless member
     async fn walk_album(
         &self,
         album_external_id: &str,
@@ -2824,6 +2859,7 @@ impl BaseDownloadService {
         suppress_summary: bool,
         cancellation_token: &CancellationToken,
         requested_by: Option<Vec<String>>,
+        lossless_member: Option<LosslessMember>,
     ) -> anyhow::Result<bool> {
         let answer = loop {
             let running = {
@@ -2831,6 +2867,7 @@ impl BaseDownloadService {
                 match walks.get(album_external_id) {
                     Some(running) => Err((
                         running.source == source_override
+                            && running.member == lossless_member
                             && running.requested_by == requested_by
                             && (running.exclude.is_empty() || running.exclude == exclude_track_external_id),
                         running.stop.clone(),
@@ -2844,6 +2881,7 @@ impl BaseDownloadService {
                                 source: source_override,
                                 requested_by: requested_by.clone(),
                                 exclude: exclude_track_external_id.to_string(),
+                                member: lossless_member,
                                 stop: cancellation_token.clone(),
                                 answer: running,
                             },
@@ -2885,12 +2923,14 @@ impl BaseDownloadService {
                 suppress_summary,
                 cancellation_token,
                 requested_by,
+                lossless_member,
             )
             .await;
         answer.send_replace(Some(walked.as_ref().is_ok_and(|all| *all)));
         walked
     }
 
+    #[allow(clippy::too_many_arguments)] // the walk's arguments and the lossless member
     async fn walk_album_once(
         &self,
         album_external_id: &str,
@@ -2899,6 +2939,7 @@ impl BaseDownloadService {
         suppress_summary: bool,
         cancellation_token: &CancellationToken,
         requested_by: Option<Vec<String>>,
+        lossless_member: Option<LosslessMember>,
     ) -> anyhow::Result<bool> {
         let provider = self.provider_name().to_string();
         info!(
@@ -3026,7 +3067,7 @@ impl BaseDownloadService {
                 }
             }
             let can_be_lossless = self.source_can_be_lossless(source_override);
-            let may_upgrade = self.upgrade_allowed(requested_by.as_deref());
+            let may_upgrade = self.better_quality_for(requested_by.as_deref());
             for track in tracks_to_download.iter() {
                 let Some(copy) = owned.get(external_id_of(track)) else {
                     continue;
@@ -3071,6 +3112,7 @@ impl BaseDownloadService {
             context: &album_context,
             counters: &counters,
             source_override,
+            lossless_member,
             suppress_summary,
             requested_by: &requested_by,
             cancellation_token,
@@ -3083,16 +3125,23 @@ impl BaseDownloadService {
         // The rest are searched song by song, side by side when downloads may run in parallel;
         // the transfer gate keeps the total to the setting. With nothing prepared and one at a
         // time, this is the walk as it always was.
-        let prepared = self
-            .backend
-            .prepare_album(
-                self,
-                &album,
-                &tracks_to_download,
-                source_override,
-                cancellation_token,
-            )
-            .await;
+        // A walk that asks Mornye alone takes nothing from a Soulseek folder.
+        let prepared = if matches!(
+            lossless_member,
+            Some(LosslessMember::Mornye | LosslessMember::MornyeNotAsian)
+        ) {
+            Vec::new()
+        } else {
+            self.backend
+                .prepare_album(
+                    self,
+                    &album,
+                    &tracks_to_download,
+                    source_override,
+                    cancellation_token,
+                )
+                .await
+        };
         let prepared_set: HashSet<&str> = prepared.iter().map(String::as_str).collect();
         let (from_folder, by_search): (Vec<&Song>, Vec<&Song>) = tracks_to_download
             .iter()
@@ -3260,6 +3309,7 @@ impl BaseDownloadService {
                         place: AcquisitionPlace {
                             origin: gates.first().map(|gate| gate.origin),
                             gates: gates.clone(),
+                            lossless_member: walk.lossless_member,
                             ..Default::default()
                         },
                         // A stopped walk waits no longer for the lock or another download.
@@ -3379,22 +3429,22 @@ impl BaseDownloadService {
         }
     }
 
-    /// Whether Better quality may run for the person who asked: every gate of the action.
-    fn upgrade_allowed(&self, requested_by: Option<&[String]>) -> bool {
+    /// Whether Better quality may run for the first person who asked, by their `App` policy,
+    /// with an upgrade queue here to take the job.
+    fn better_quality_for(&self, requested_by: Option<&[String]>) -> bool {
         let Some(asker) = requested_by.and_then(|askers| askers.first()) else {
             return false;
         };
         if self.services.upgrade_queue.is_none() {
             return false;
         }
-        let actions = self.settings.current().library_actions.clone();
-        actions.enabled
-            && !actions.dry_run
-            && actions.is_allowed(Some(asker))
-            && actions
-                .effective_actions()
-                .iter()
-                .any(|a| a.action == LibraryAction::BetterQuality && a.enabled)
+        LibraryActionPolicy::for_run(
+            &RunCaller::App {
+                user: Some(asker.clone()),
+            },
+            &self.settings.current().library_actions,
+        )
+        .acts_for_real(LibraryAction::BetterQuality)
     }
 
     fn queue_upgrade_for(&self, owned: &OwnedCopy, song: &Song, requested_by: &[String]) {
@@ -3411,6 +3461,7 @@ impl BaseDownloadService {
                 }],
                 requested_by.first().map(String::as_str).unwrap_or(""),
                 "heart",
+                None,
             );
         }
     }
@@ -3511,9 +3562,13 @@ impl BaseDownloadService {
             return;
         };
         let actions = self.settings.current().library_actions.clone();
-        if !(actions.enabled && actions.review_enabled) {
+        let policy = LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, &actions);
+        if !(policy.on() && actions.review_enabled) {
             return;
         }
+        let Some(roster) = policy.roster() else {
+            return;
+        };
         let Some(notices) = &self.services.review_queue else {
             return;
         };
@@ -3521,18 +3576,13 @@ impl BaseDownloadService {
         let mut owners: Vec<String> = requested_by
             .unwrap_or_default()
             .iter()
-            .filter(|user| actions.is_allowed(Some(user)))
+            .filter(|user| roster.lists(Some(user.as_str())))
             .cloned()
             .collect();
         // Marked on each question, so a page that hides who asked hides only the people who did.
         let asker = !owners.is_empty();
         if owners.is_empty() {
-            owners = actions
-                .allowed_users
-                .iter()
-                .filter(|user| !dotnet::is_blank(user))
-                .cloned()
-                .collect();
+            owners = roster.people();
         }
         for owner in owners {
             if notices.add_review(&owner, local_path, song, verdict, asker) {
@@ -3601,6 +3651,7 @@ struct Walk<'a> {
     context: &'a Arc<AlbumTagContext<Loudness>>,
     counters: &'a WalkCounters,
     source_override: Option<DownloadSource>,
+    lossless_member: Option<LosslessMember>,
     suppress_summary: bool,
     requested_by: &'a Option<Vec<String>>,
     cancellation_token: &'a CancellationToken,
@@ -3815,6 +3866,31 @@ impl IDownloadService for BaseDownloadService {
             suppress_summary,
             cancellation_token,
             requested_by,
+        )
+        .await
+    }
+
+    async fn download_album_with_member(
+        &self,
+        external_provider: &str,
+        album_external_id: &str,
+        source: DownloadSource,
+        suppress_summary: bool,
+        cancellation_token: &CancellationToken,
+        requested_by: Option<Vec<String>>,
+        lossless_member: Option<LosslessMember>,
+    ) -> anyhow::Result<bool> {
+        if external_provider != self.provider_name() {
+            return Ok(false);
+        }
+        self.walk_album(
+            album_external_id,
+            "",
+            Some(source),
+            suppress_summary,
+            cancellation_token,
+            requested_by,
+            lossless_member,
         )
         .await
     }

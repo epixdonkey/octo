@@ -2,9 +2,9 @@
 //! recorded shapes and refusals of the other settings, browse, Last.fm and status routes.
 //!
 //! Two of these guard against a drift that has bitten four times: GET settings pre-fills the
-//! forms and GET raw-config is what the Raw editor writes back WHOLESALE, so a setting missing
-//! from either is a setting the next save silently blanks or deletes. Checking every settings
-//! property (here: every field the settings structs serialize) makes the next one fail here.
+//! forms and GET raw-config is the Raw config view, so a setting missing from either is a
+//! setting the page cannot show or a save silently blanks. Checking every settings property
+//! (here: every field the settings structs serialize) makes the next one fail here.
 
 use axum::http::{Method, StatusCode};
 use octo_core::settings::{AppSettings, SubsonicSettings};
@@ -16,6 +16,9 @@ use super::plumbing::SECRET_PLACEHOLDER;
 use super::test_app::{Reply, admin_write, app, get, send};
 use crate::app::AppState;
 use crate::http::pipeline::App;
+
+#[path = "connection_checks_tests.rs"]
+mod connection_checks_tests;
 
 /// The test app's settings: Navidrome on a closed port, a synthetic admin password.
 fn factory_settings() -> AppSettings {
@@ -94,8 +97,9 @@ fn missing_from(document: &Value) -> Vec<String> {
             continue;
         }
         for name in names {
-            // The family notices are listed with the Family section.
-            if name.starts_with("NotifyFamily") && document.get("Family").is_none() {
+            // Mornye's row is stored apart from the heart download sources and reaches the page
+            // as a row of that list, never as a setting of its own.
+            if section == "Spotiflac" && name == "HeartStep" {
                 continue;
             }
             if document.get(&section).and_then(|s| s.get(&name)).is_none() {
@@ -914,6 +918,19 @@ async fn navidrome_login() -> MockServer {
     server
 }
 
+/// The named fields of a JSON answer, as one object; a missing field reads as null.
+fn picked(reply: &Reply, keys: &[&str]) -> Value {
+    let answer = reply.json();
+    Value::Object(
+        keys.iter()
+            .map(|key| (key.to_string(), answer[*key].clone()))
+            .collect(),
+    )
+}
+
+/// The session fields every answer carries, whatever the install.
+const SESSION_KEYS: [&str; 5] = ["signedIn", "user", "recovery", "signInOff", "install"];
+
 fn cookie_of(reply: &Reply) -> String {
     let set_cookie = reply.header("set-cookie").expect("a cookie");
     set_cookie
@@ -938,11 +955,11 @@ async fn browse_auth_signs_an_admin_in_with_a_cookie_and_refuses_everyone_else()
         ),
         (
             r#"{"username":"admin","password":"nope"}"#,
-            "Navidrome rejected those credentials.",
+            "That username or password is wrong. Use the one you sign in to Navidrome with.",
         ),
         (
             r#"{"username":"listener","password":"pw"}"#,
-            "That account is not a Navidrome admin.",
+            "That account can't change Octo. Sign in with a Navidrome admin account. The first account made in Navidrome is one.",
         ),
     ] {
         let reply = admin_write(&app, Method::POST, "/api/admin/browse/auth", Some(body)).await;
@@ -981,8 +998,8 @@ async fn browse_auth_signs_an_admin_in_with_a_cookie_and_refuses_everyone_else()
     )
     .await;
     assert_eq!(
-        reply.text(),
-        r#"{"signedIn":true,"user":"admin","recovery":false,"signInOff":true}"#
+        picked(&reply, &SESSION_KEYS),
+        serde_json::json!({"signedIn": true, "user": "admin", "recovery": false, "signInOff": true, "install": "other"})
     );
     assert_eq!(cookie_of(&reply), token);
     let reply = send(
@@ -994,8 +1011,8 @@ async fn browse_auth_signs_an_admin_in_with_a_cookie_and_refuses_everyone_else()
     )
     .await;
     assert_eq!(
-        reply.text(),
-        r#"{"signedIn":false,"user":null,"recovery":false,"signInOff":true}"#
+        picked(&reply, &SESSION_KEYS),
+        serde_json::json!({"signedIn": false, "user": null, "recovery": false, "signInOff": true, "install": "other"})
     );
     assert!(reply.header("set-cookie").is_none());
 
@@ -1047,8 +1064,8 @@ async fn browse_auth_signs_an_admin_in_with_a_cookie_and_refuses_everyone_else()
     )
     .await;
     assert_eq!(
-        reply.text(),
-        r#"{"signedIn":false,"user":null,"recovery":false,"signInOff":true}"#
+        picked(&reply, &SESSION_KEYS),
+        serde_json::json!({"signedIn": false, "user": null, "recovery": false, "signInOff": true, "install": "other"})
     );
 }
 
@@ -1067,7 +1084,7 @@ async fn browse_auth_without_a_navidrome_url_is_503_and_an_unreachable_one_502()
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         reply.text(),
-        r#"{"error":"Navidrome URL is not configured yet. Use the recovery code instead."}"#
+        r#"{"error":"Octo doesn't know your Navidrome address yet. Sign in with the recovery code from Octo's log, then add the address on Music server."}"#
     );
 
     let (_, app) = factory();
@@ -1081,7 +1098,7 @@ async fn browse_auth_without_a_navidrome_url_is_503_and_an_unreachable_one_502()
     assert_eq!(reply.status, StatusCode::BAD_GATEWAY);
     assert_eq!(
         reply.text(),
-        r#"{"error":"Could not reach Navidrome to verify credentials. If it is down, use the recovery code."}"#
+        r#"{"error":"Octo can't reach Navidrome to check your sign-in. If Navidrome is down or has moved, use the recovery code."}"#
     );
 }
 
@@ -1105,7 +1122,7 @@ async fn settings_post_refusals_read_as_recorded() {
         ),
         (
             r#"{"LibraryActions":{"Enabled":true,"AllowedUsers":[]}}"#,
-            r#"{"error":"Library actions need at least one allowed user. An empty list means nobody."}"#,
+            r#"{"error":"Add at least one Navidrome username to the allowed list. An empty list means no music app can ask."}"#,
         ),
         (
             r#"{"Genre":{"Mappings":[{"Pattern":"rock"},{"Pattern":"ROCK"}]}}"#,
@@ -1212,7 +1229,7 @@ async fn settings_post_merges_the_patch_and_echoes_it_with_secrets_masked() {
             .contains("new-one")
     );
 
-    // A corrupt file is refused with a 409, and the raw-config PUT is the way out.
+    // A corrupt file is refused with a 409, and the settings-file PUT is the way out.
     std::fs::write(state.settings_writer.file_path(), "{ broken").unwrap();
     let reply = admin_write(
         &app,
@@ -1223,7 +1240,7 @@ async fn settings_post_merges_the_patch_and_echoes_it_with_secrets_masked() {
     .await;
     assert_eq!(reply.status, StatusCode::CONFLICT);
     assert!(reply.json()["error"].as_str().unwrap().starts_with(
-        "settings.json is not valid JSON, so Octo will not write over it. Fix it in Raw config, or on disk at "
+        "settings.json is not valid JSON, so Octo will not write over it. Fix it in the Settings file page, or on disk at "
     ));
     assert_eq!(
         get(&app, "/api/admin/settings").await.json()["_meta"]["ConfigFileValid"],
@@ -1236,34 +1253,74 @@ async fn settings_post_merges_the_patch_and_echoes_it_with_secrets_masked() {
         Some(r#"{"Server":{"PublicUrl":""}}"#),
     )
     .await;
-    assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(reply.text(), r#"{"ok":true,"bytes":41}"#);
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    assert_eq!(
+        reply.json()["error"],
+        "Octo was updated since this page opened. Reload the page, then save again."
+    );
+    let reply = send(
+        &app,
+        Method::PUT,
+        "/api/admin/settings-file",
+        &[("X-Octo-Admin", "1"), ("If-Match", "*")],
+        Some(r#"{"Server":{"PublicUrl":""}}"#),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let body = reply.json();
+    assert_eq!(body["ok"], true);
+    assert!(
+        body["version"]
+            .as_str()
+            .is_some_and(|version| version.len() == 16)
+    );
+    assert_eq!(body["bytes"], 41);
+    let keys: Vec<&String> = body.as_object().expect("an object").keys().collect();
+    assert_eq!(keys, ["ok", "version", "bytes"]);
 }
 
 #[tokio::test]
-async fn raw_config_put_refusals_read_as_recorded() {
+async fn settings_file_put_refusals_read_as_recorded() {
     let (_, app) = factory();
     for (body, expected) in [
-        ("", r#"{"error":"empty body"}"#),
-        ("[]", r#"{"error":"invalid JSON: top level must be an object"}"#),
+        (
+            "",
+            r#"{"error":"The text is empty. Write {} for a settings file with no settings."}"#,
+        ),
+        (
+            "[]",
+            r#"{"error":"settings.json must be one JSON object, starting with { and ending with }."}"#,
+        ),
         (
             r#"{"Subsonic":{"AdminPassword":"(saved, not shown)x"}}"#,
             r#"{"error":"Retype the whole admin password; it was added to the hidden placeholder."}"#,
         ),
     ] {
-        let reply = admin_write(&app, Method::PUT, "/api/admin/raw-config", Some(body)).await;
+        let reply = send(
+            &app,
+            Method::PUT,
+            "/api/admin/settings-file",
+            &[("X-Octo-Admin", "1"), ("If-Match", "*")],
+            Some(body),
+        )
+        .await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(reply.text(), expected, "{body}");
     }
 }
 
 #[tokio::test]
-async fn config_sources_masks_secrets_and_lists_lists_as_empty() {
+async fn config_sources_masks_secrets_and_shows_lists() {
     let (state, app) = factory();
     state
         .settings
         .set_raw("Soulseek:Password", Some("a-password-longer-than-sixteen"));
     state.settings.set_raw("Lidarr:ApiKey", Some("abc"));
+    // Values come from the settings in force; a test store's typed settings and raw keys are
+    // set apart.
+    let mut typed = (*state.settings.current()).clone();
+    typed.soulseek.base_url = Some("http://127.0.0.1:1".into());
+    state.settings.set(typed);
     let body = get(&app, "/api/admin/config-sources").await.json();
     let rows = body["keys"].as_array().expect("rows");
     let row = |key: &str| rows.iter().find(|r| r["Key"] == key).cloned().expect(key);
@@ -1273,7 +1330,7 @@ async fn config_sources_masks_secrets_and_lists_lists_as_empty() {
     assert_eq!(row("Lidarr:ApiKey")["Value"], "\u{2022}".repeat(8));
     assert_eq!(row("Soulseek:BaseUrl")["Value"], "http://127.0.0.1:1");
     assert_eq!(row("Soulseek:BaseUrl")["IsSecret"], false);
-    assert_eq!(row("Genre:Mappings")["Value"], "");
+    assert_eq!(row("Genre:Mappings")["Value"], "[]");
     assert_eq!(row("ListenBrainz:Token")["IsSecret"], true);
     assert_eq!(row("Lidarr:WebhookSecret")["IsSecret"], true);
     // Every settings key, GeneratedPlaylists:Charts and :ChartCountry included, Liked Songs'
@@ -1293,8 +1350,9 @@ async fn config_sources_masks_secrets_and_lists_lists_as_empty() {
     // Notifications:NotifyMornyeCheck, listed last, and the file layout's three templates beside
     // Subsonic:FolderStructure: Subsonic:FolderTemplate, :FolderTemplateSingles and
     // :FolderTemplateCompilations, Subsonic:DownloadOnPlayAfterSeconds beside
-    // Subsonic:DownloadOnPlay, and Subsonic:YouTubeDownloadFormat beside Subsonic:DownloadSource.
-    assert_eq!(rows.len(), 213);
+    // Subsonic:DownloadOnPlay, and Subsonic:YouTubeDownloadFormat beside Subsonic:DownloadSource,
+    // then Metadata:LyricsBesideDownloads beside Metadata:FetchLyrics.
+    assert_eq!(rows.len(), 214);
     assert!(!rows.iter().any(|r| {
         r["Key"]
             .as_str()
@@ -1311,18 +1369,23 @@ async fn config_sources_masks_secrets_and_lists_lists_as_empty() {
         at("Subsonic:DownloadSource").map(|i| i + 1)
     );
     assert_eq!(row("Subsonic:YouTubeDownloadFormat")["IsSecret"], false);
-    assert_eq!(rows[200]["Key"], "GeneratedPlaylists:Years");
-    assert_eq!(rows[203]["Key"], "GeneratedPlaylists:ArtistCount");
-    assert_eq!(rows[204]["Key"], "LibraryActions:ReviewSweepAutoReplace");
-    assert_eq!(rows[205]["Key"], "LibraryActions:ReviewSweepAutoReplacePerDay");
-    assert_eq!(rows[206]["Key"], "LibraryActions:KeepRatedCopies");
-    assert_eq!(rows[207]["Key"], "Subsonic:DownloadAlbumOnSongStar");
-    assert_eq!(rows[208]["Key"], "Metadata:AnimatedArt");
-    assert_eq!(rows[209]["Key"], "Subsonic:CoverBadge");
-    assert_eq!(rows[210]["Key"], "LibraryActions:YoutubeCheckPerHour");
+    assert_eq!(
+        at("Metadata:LyricsBesideDownloads"),
+        at("Metadata:FetchLyrics").map(|i| i + 1)
+    );
+    assert_eq!(row("Metadata:LyricsBesideDownloads")["IsSecret"], false);
+    assert_eq!(rows[201]["Key"], "GeneratedPlaylists:Years");
+    assert_eq!(rows[204]["Key"], "GeneratedPlaylists:ArtistCount");
+    assert_eq!(rows[205]["Key"], "LibraryActions:ReviewSweepAutoReplace");
+    assert_eq!(rows[206]["Key"], "LibraryActions:ReviewSweepAutoReplacePerDay");
+    assert_eq!(rows[207]["Key"], "LibraryActions:KeepRatedCopies");
+    assert_eq!(rows[208]["Key"], "Subsonic:DownloadAlbumOnSongStar");
+    assert_eq!(rows[209]["Key"], "Metadata:AnimatedArt");
+    assert_eq!(rows[210]["Key"], "Subsonic:CoverBadge");
+    assert_eq!(rows[211]["Key"], "LibraryActions:YoutubeCheckPerHour");
     assert_eq!(row("LibraryActions:YoutubeCheckPerHour")["IsSecret"], false);
-    assert_eq!(rows[211]["Key"], "LibraryActions:ReviewSweepAutoReplacePreview");
-    assert_eq!(rows[212]["Key"], "Notifications:NotifyMornyeCheck");
+    assert_eq!(rows[212]["Key"], "LibraryActions:ReviewSweepAutoReplacePreview");
+    assert_eq!(rows[213]["Key"], "Notifications:NotifyMornyeCheck");
     assert_eq!(row("Notifications:NotifyMornyeCheck")["IsSecret"], false);
     assert_eq!(row("Subsonic:FolderTemplate")["IsSecret"], false);
     assert_eq!(row("Subsonic:FolderTemplateSingles")["IsSecret"], false);
@@ -1401,7 +1464,7 @@ async fn last_fm_and_listen_brainz_reads_have_the_recorded_shapes() {
     let radio = get(&app, "/api/admin/lastfm/radio").await;
     assert_eq!(
         radio.text(),
-        r#"{"enabled":false,"hasApiKey":false,"personalizedEnabled":false,"discoveryEnabled":false,"playlistsEnabled":false,"streamsEnabled":false,"streamBitrateKbps":192,"icyMetadataEnabled":true,"minimumPlays":10,"selectedUser":null,"users":[],"learning":null,"stations":[]}"#
+        r#"{"enabled":false,"hasApiKey":false,"keyUsable":false,"personalizedEnabled":false,"discoveryEnabled":false,"playlistsEnabled":false,"streamsEnabled":false,"streamBitrateKbps":192,"icyMetadataEnabled":true,"minimumPlays":10,"selectedUser":null,"users":[],"learning":null,"stations":[],"notes":{"tag":"Without a Last.fm key, a tag station plays the listener's own songs with that tag.","artistGenre":"Without a Last.fm key or a ListenBrainz token, genre stations don't appear and artist stations draw on YouTube Music only.","discovery":"Without a Last.fm key, Discovery Radio doesn't appear."}}"#
     );
     let radio = get(&app, "/api/admin/lastfm/radio?user=admin").await.json();
     assert_eq!(radio["selectedUser"], "admin");
@@ -1489,7 +1552,7 @@ async fn the_side_effect_posts_answer_as_recorded() {
     let reply = admin_write(&app, Method::POST, "/api/admin/test-notification", None).await;
     assert_eq!(
         reply.text(),
-        r#"{"results":[{"sink":"ntfy","configured":false,"ok":false,"detail":"not configured"},{"sink":"discord","configured":false,"ok":false,"detail":"not configured"}]}"#
+        r#"{"results":[{"sink":"ntfy","configured":false,"ok":false,"detail":"not configured","words":"ntfy: not set up."},{"sink":"discord","configured":false,"ok":false,"detail":"not configured","words":"Discord: not set up."}],"words":"Add an ntfy topic or a Discord webhook first."}"#
     );
     assert_eq!(
         get(&app, "/api/admin/downloads").await.text(),
@@ -1504,7 +1567,7 @@ async fn the_side_effect_posts_answer_as_recorded() {
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
     assert_eq!(
         reply.text(),
-        r#"{"ok":false,"error":"Lidarr URL and API key are required."}"#
+        r#"{"ok":false,"error":"Add Lidarr's address and API key first.","kind":"missing"}"#
     );
 
     // The answer comes before the shutdown; the test's runtime ends long before it fires.
@@ -1514,17 +1577,24 @@ async fn the_side_effect_posts_answer_as_recorded() {
 }
 
 #[tokio::test]
-async fn status_says_a_switched_off_soulseek_is_off_and_optional() {
+async fn status_says_a_switched_off_soulseek_is_off() {
     let mut settings = factory_settings();
     settings.soulseek.enabled = false;
     let app = app(AppState::for_tests(settings));
 
     let body = get(&app, "/api/admin/status").await.json();
 
-    assert_eq!(body["services"]["slskd"]["detail"], "Off. Optional.");
-    assert_eq!(body["services"]["slskd"]["ok"], true);
-    assert_eq!(body["services"]["slskd"]["configured"], false);
-    assert_eq!(body["services"]["slskd"]["warning"], false);
+    let slskd = &body["services"]["slskd"];
+    assert_eq!(slskd["detail"], "Off.");
+    assert_eq!(slskd["ok"], true);
+    assert_eq!(slskd["configured"], false);
+    assert_eq!(slskd["warning"], false);
+    assert_eq!(slskd["state"], "off");
+    assert_eq!(
+        slskd["fix"],
+        serde_json::json!({"tab": "soulseek/use-soulseek", "label": "Turn on"})
+    );
+    assert_eq!(slskd["pendingRestart"], false);
 }
 
 /// A key Last.fm refuses reads as a warning, not a failure, and the status asks Last.fm nothing
@@ -1567,14 +1637,20 @@ async fn status_reports_each_service() {
     assert_eq!(body["services"]["navidrome"]["ok"], false);
     assert_eq!(
         body["services"]["navidrome"]["detail"],
-        format!("Could not connect to {address}: the connection was refused.")
+        format!("Octo can't reach Navidrome at http://{address}. Check the address on Music server.")
     );
-    assert_eq!(body["services"]["lidarr"]["detail"], "Not set up. Optional.");
+    assert_eq!(body["services"]["navidrome"]["state"], "bad");
+    assert_eq!(body["services"]["lidarr"]["detail"], "Not set up.");
     assert_eq!(body["services"]["lidarr"]["configured"], false);
+    assert_eq!(body["services"]["lidarr"]["state"], "off");
+    assert_eq!(body["services"]["lidarr"]["fix"]["label"], "Set up");
     assert_eq!(
         body["services"]["ytDlpShim"]["detail"],
-        format!("Could not connect to {address}: the connection was refused.")
+        format!(
+            "Octo can't reach the YouTube downloader at http://{address}. Check the YouTube helper address in Streams & hearts."
+        )
     );
+    assert_eq!(body["services"]["ytDlpShim"]["state"], "bad");
     assert_eq!(body["services"]["lastfm"]["configured"], false);
     let time = body["time"].as_str().expect("a time");
     assert!(time.ends_with("+00:00") && time.len() == 33, "{time}");
@@ -1600,4 +1676,78 @@ async fn effective_document_keeps_listening() {
         assert_eq!(document["Listening"]["KeepDays"], 365, "{path}");
         assert_eq!(missing_from(&document), Vec::<String>::new(), "{path}");
     }
+}
+
+/// Lyrics for downloads shows what it does, in both documents: an older install with lyrics on
+/// (the switch unset) shows it on, so the Lyrics form, saved untouched, keeps it on.
+#[tokio::test]
+async fn lyrics_for_downloads_shows_its_effective_value() {
+    for (fetch, beside, shown) in [
+        (true, None, true),
+        (false, None, false),
+        (true, Some(false), false),
+        (false, Some(true), true),
+    ] {
+        let mut settings = factory_settings();
+        settings.metadata.fetch_lyrics = fetch;
+        settings.metadata.lyrics_beside_downloads = beside;
+        let app = app(AppState::for_tests(settings));
+        for path in ["/api/admin/settings", "/api/admin/raw-config"] {
+            let document = get(&app, path).await.json();
+            assert_eq!(
+                document["Metadata"]["LyricsBesideDownloads"],
+                Value::Bool(shown),
+                "{path} fetch={fetch} beside={beside:?}"
+            );
+            assert_eq!(document["Metadata"]["FetchLyrics"], Value::Bool(fetch), "{path}");
+        }
+    }
+}
+
+/// Turning off Lyrics as songs play while keeping Lyrics for downloads on on an older install
+/// (where LyricsBesideDownloads was unset) persists LyricsBesideDownloads: true so it does not
+/// fall back to FetchLyrics and turn off silently.
+#[tokio::test]
+async fn turning_off_live_lyrics_keeps_unset_download_lyrics_on() {
+    use octo_core::settings::{SettingsFileWriter, SettingsStore};
+    use std::sync::Arc;
+
+    let directory = tempfile::TempDir::new().expect("a temp folder");
+    let path = directory.path().join("settings.json");
+    let store = Arc::new(SettingsStore::from_env(
+        vec![
+            ("Admin__SignIn".into(), "off".into()),
+            ("Metadata__FetchLyrics".into(), "true".into()),
+        ],
+        Some(path.clone()),
+    ));
+    assert!(store.current().metadata.fetch_lyrics);
+    assert_eq!(store.current().metadata.lyrics_beside_downloads, None);
+
+    let mut state = AppState::for_tests(AppSettings::default());
+    {
+        let inner = Arc::get_mut(&mut state.inner).expect("nothing else holds the test state yet");
+        inner.settings = Arc::clone(&store);
+        inner.settings_writer = Arc::new(SettingsFileWriter::new(&path));
+    }
+    let app = app(state);
+
+    let reply = admin_write(
+        &app,
+        Method::POST,
+        "/api/admin/settings",
+        Some(r#"{"Metadata":{"FetchLyrics":false,"LyricsBesideDownloads":true}}"#),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("saved")).expect("json");
+    assert_eq!(saved["Metadata"]["FetchLyrics"], Value::Bool(false));
+    assert_eq!(saved["Metadata"]["LyricsBesideDownloads"], Value::Bool(true));
+
+    store.reload_now().expect("reloaded");
+    let reloaded = store.current();
+    assert!(!reloaded.metadata.fetch_lyrics);
+    assert_eq!(reloaded.metadata.lyrics_beside_downloads, Some(true));
+    assert!(reloaded.metadata.writes_lyrics_beside_downloads());
 }

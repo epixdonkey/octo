@@ -18,6 +18,7 @@ pub mod ambient;
 pub mod animated_art;
 pub mod browse;
 pub mod charts;
+pub mod connection_checks;
 pub mod cover_upgrade;
 pub mod downloads;
 pub mod explicit_backfill;
@@ -30,14 +31,17 @@ pub mod lastfm;
 pub mod layout;
 pub mod library_actions;
 pub mod listening;
+pub mod logs;
 pub mod lyrics_admin;
 pub mod plumbing;
 pub mod prefetch;
 pub mod radio_admin;
 pub mod raw_config;
 pub mod request_binding;
+pub mod run_caller;
 pub mod secrets;
 pub mod settings;
+pub mod settings_file;
 pub mod song_versions;
 pub mod soulseek_sharing;
 pub mod spotiflac;
@@ -101,7 +105,10 @@ pub fn admin_controller_routes() -> RouteSet {
         .route("/api/admin/browse/auth", post(browse::browse_auth))
         .route("/api/admin/auth/recovery", post(browse::recovery_sign_in))
         .route("/api/admin/browse", get(browse::browse))
-        .route("/api/admin/test-notification", post(system::test_notification))
+        .route(
+            "/api/admin/test-notification",
+            post(connection_checks::test_notification),
+        )
         .route("/api/admin/browse/session", get(browse::browse_session))
         .route("/api/admin/browse/signout", post(browse::browse_sign_out))
         .route("/api/admin/downloads", get(system::downloads))
@@ -117,9 +124,19 @@ pub fn admin_controller_routes() -> RouteSet {
             "/api/admin/raw-config",
             get(raw_config::get_raw_config).put(raw_config::put_raw_config),
         )
+        .route(
+            "/api/admin/settings-file",
+            get(settings_file::get_settings_file).put(settings_file::put_settings_file),
+        )
+        .route(
+            "/api/admin/settings-file/unpin",
+            post(settings_file::unpin_settings_file),
+        )
         .route("/api/admin/config-sources", get(raw_config::get_config_sources))
         // Status and process control.
         .route("/api/admin/status", get(system::get_status))
+        .route("/api/admin/logs", get(logs::get_logs))
+        .route("/api/admin/logs/for-issue", get(logs::get_for_issue))
         .route("/api/admin/charts", get(charts::get_charts))
         .route(
             "/api/admin/charts/listeners",
@@ -127,6 +144,11 @@ pub fn admin_controller_routes() -> RouteSet {
         )
         .route("/api/admin/lidarr/options", get(system::get_lidarr_options))
         .route("/api/admin/lidarr/test", post(system::test_lidarr_connection))
+        .route(
+            "/api/admin/navidrome/test",
+            post(connection_checks::test_navidrome),
+        )
+        .route("/api/admin/soulseek/test", post(connection_checks::test_soulseek))
         .route("/api/admin/spotiflac/test", post(spotiflac::test_spotiflac))
         .route("/api/admin/spotiflac/status", get(spotiflac::spotiflac_status))
         .route("/api/admin/spotiflac/assist", get(spotiflac::assist_state))
@@ -216,8 +238,20 @@ mod lastfm_admin_tests;
 mod admin_sign_in_tests;
 
 #[cfg(test)]
+#[path = "app_address_tests.rs"]
+mod app_address_tests;
+
+#[cfg(test)]
 #[path = "admin_secret_tests.rs"]
 mod admin_secret_tests;
+
+#[cfg(test)]
+#[path = "recovery_session_tests.rs"]
+mod recovery_session_tests;
+
+#[cfg(test)]
+#[path = "mornye_row_tests.rs"]
+mod mornye_row_tests;
 
 #[cfg(test)]
 #[path = "admin_downloads_tests.rs"]
@@ -234,3 +268,14 @@ mod download_checks_tests;
 #[cfg(test)]
 #[path = "held_downloads_tests.rs"]
 mod held_downloads_tests;
+
+#[cfg(test)]
+#[path = "settings_file_tests.rs"]
+mod settings_file_tests;
+
+#[cfg(test)]
+#[path = "status_setup_tests.rs"]
+mod status_setup_tests;
+
+#[cfg(test)]
+pub(crate) mod contract_fixtures;

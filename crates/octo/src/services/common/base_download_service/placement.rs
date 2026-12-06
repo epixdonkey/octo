@@ -414,15 +414,19 @@ impl BaseDownloadService {
             warn!("Could not make the hold folder {}: {e}", folder.display());
             return None;
         }
-        let mut held_path = folder.join(get_file_name(&target)).to_string_lossy().into_owned();
-        if file_exists(&held_path) {
-            held_path = PathHelper::resolve_unique_path(&held_path);
-        }
+        // A fresh id in front, so no other folder can hold the same path by chance.
+        let held_path = folder
+            .join(crate::services::common::folder_token::unique_name(get_file_name(
+                &target,
+            )))
+            .to_string_lossy()
+            .into_owned();
         if let Err(e) = move_off_thread(&self.staging_folder(), current_path, &held_path).await {
             warn!("Could not hold {current_path} back from the library: {e}");
             return None;
         }
         Self::try_remove_empty_parents(get_directory_name(current_path).as_deref(), &download_path);
+        let token = pending.stamp(&held_path).await;
         pending.hold_placement(HeldPlacement {
             song: song_key,
             held_path: held_path.clone(),
@@ -439,6 +443,7 @@ impl BaseDownloadService {
             // Filed again from these when the follow ends, against the folders there then.
             values: Some(Self::layout_values(song, requested, self.name_from_match())),
             root: layout_root,
+            token,
         });
         if proven {
             info!("{held_path} is proven: Octo stops following Lidarr for its artist and places it");
@@ -797,6 +802,10 @@ impl BaseDownloadService {
             Ok(placement) => placement,
             Err(e) => {
                 warn!("Could not place {current_path} in the configured layout: {e}");
+                // The folder may have stopped taking files: the next status read asks it again.
+                if let Some(check) = &self.services.folder_check {
+                    check.forget();
+                }
                 let mut failed = Placement::new(current_path, false);
                 failed.failed = Some(e.to_string());
                 failed
@@ -1467,7 +1476,7 @@ impl BaseDownloadService {
 
         // Lyrics are fetched in the background: this runs under the download lock, and a lyrics
         // service that is slow or shedding load must not hold up the next download (#52).
-        if current.metadata.fetch_lyrics
+        if current.metadata.writes_lyrics_beside_downloads()
             && let Some(lyrics) = &self.services.lyrics
         {
             // The log's row hears how the look went, after the song is in.

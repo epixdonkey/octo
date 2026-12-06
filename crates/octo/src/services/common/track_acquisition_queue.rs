@@ -48,6 +48,14 @@ pub struct AcquisitionHeld {
     pub users: Vec<String>,
 }
 
+impl AcquisitionHeld {
+    /// Whether it holds because its held files cannot be told now (their folder unreachable: a share not mounted
+    /// yet, a dead mount): it waits for the folder, never for an answer, and nothing it holds is deleted meanwhile.
+    pub fn waits_for_folder(&self) -> bool {
+        self.line == crate::services::common::soulseek_hold_store::FOLDER_LINE
+    }
+}
+
 /// What one heart's or play's gate said of the file its acquisition kept or held.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateOutcome {
@@ -382,6 +390,22 @@ impl AcquisitionTarget {
     }
 }
 
+/// Which of the lossless sources a Soulseek download asks. A download with none asks Soulseek
+/// and Mornye in the order Mornye's placement gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LosslessMember {
+    /// Soulseek alone.
+    Soulseek,
+    /// Mornye alone.
+    Mornye,
+    /// Mornye, then Soulseek, for a song whose artist, title or album is written in an Asian
+    /// script; Soulseek alone for any other song.
+    SoulseekAsianFirst,
+    /// Mornye alone for a song in no Asian script; nothing for a song in one, which the Soulseek
+    /// step asked Mornye for already.
+    MornyeNotAsian,
+}
+
 /// Where one acquisition's file goes and what it must be, as the worker hands it to the
 /// download service.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -423,6 +447,8 @@ pub struct AcquisitionPlace {
     /// Other people of the hold judge the same held files on requests of their own: a held file
     /// this download's gates refuse stays for them.
     pub held_for_others: bool,
+    /// Which lossless sources a Soulseek download asks; None asks both in the placement's order.
+    pub lossless_member: Option<LosslessMember>,
 }
 
 /// What a resumed hold brings to its download: the files it held, which the download checks
@@ -509,6 +535,9 @@ pub struct AcquisitionRequest {
     landed: Mutex<Vec<String>>,
     /// Other people of its hold judge the same held files on requests of their own.
     held_for_others: AtomicBool,
+    /// Which lossless sources a Soulseek download of it asks; None asks both in the placement's
+    /// order.
+    pub lossless_member: Option<LosslessMember>,
 
     pub completion: Completion,
 }
@@ -562,6 +591,7 @@ impl AcquisitionRequest {
             keep_for: Mutex::new(Vec::new()),
             landed: Mutex::new(Vec::new()),
             held_for_others: AtomicBool::new(false),
+            lossless_member: None,
             completion: Completion::default(),
         }
     }
@@ -682,6 +712,12 @@ impl AcquisitionRequest {
         self
     }
 
+    /// The same request, asking only `lossless_member` of the lossless sources.
+    pub fn with_lossless_member(mut self, lossless_member: Option<LosslessMember>) -> Self {
+        self.lossless_member = lossless_member;
+        self
+    }
+
     /// The same request, run for `origin`.
     pub fn with_origin(mut self, origin: AcquisitionOrigin) -> Self {
         self.origin = Some(origin);
@@ -761,6 +797,7 @@ impl AcquisitionRequest {
             keep_for: self.keep_for.lock().clone(),
             landed: self.landed(),
             held_for_others: self.held_for_others.load(Ordering::SeqCst),
+            lossless_member: self.lossless_member,
         }
     }
 
@@ -1347,6 +1384,55 @@ impl TrackAcquisitionQueue {
         replacement: Option<Arc<ReplacementHandoff>>,
         expected_seconds: Option<u32>,
     ) -> Completion {
+        self.enqueue_with_member(
+            deny,
+            import_rule,
+            origin,
+            gates,
+            held,
+            target,
+            flac_only,
+            provider,
+            external_id,
+            is_star,
+            trigger_album_download,
+            force_permanent,
+            source_override,
+            notify_on_failure,
+            requested_by,
+            upgrade_search,
+            replacement,
+            expected_seconds,
+            None,
+        )
+    }
+
+    /// [`Self::enqueue_denying`] for one step of a heart's walk, which asks only `lossless_member`
+    /// of the lossless sources. A request of the song already in flight is joined as it is, as a
+    /// request of another source always was.
+    #[allow(clippy::too_many_arguments)] // enqueue_denying's arguments and the lossless member
+    pub fn enqueue_with_member(
+        &self,
+        deny: Option<SoundDeny>,
+        import_rule: bool,
+        origin: Option<AcquisitionOrigin>,
+        gates: Vec<HeartGate>,
+        held: HeldFiles,
+        target: &AcquisitionTarget,
+        flac_only: bool,
+        provider: &str,
+        external_id: &str,
+        is_star: bool,
+        trigger_album_download: bool,
+        force_permanent: bool,
+        source_override: Option<DownloadSource>,
+        notify_on_failure: bool,
+        requested_by: Option<&str>,
+        upgrade_search: bool,
+        replacement: Option<Arc<ReplacementHandoff>>,
+        expected_seconds: Option<u32>,
+        lossless_member: Option<LosslessMember>,
+    ) -> Completion {
         let mut request = AcquisitionRequest::new(
             provider,
             external_id,
@@ -1357,7 +1443,8 @@ impl TrackAcquisitionQueue {
             notify_on_failure,
             replacement,
         )
-        .with_flac_only(flac_only);
+        .with_flac_only(flac_only)
+        .with_lossless_member(lossless_member);
         if let Some(origin) = origin {
             request = request.with_origin(origin);
         }
@@ -1516,6 +1603,7 @@ impl TrackAcquisitionQueue {
             requested_by,
             on_queued,
             Vec::new(),
+            None,
         )
     }
 
@@ -1531,6 +1619,7 @@ impl TrackAcquisitionQueue {
         requested_by: Option<&str>,
         on_queued: Option<&dyn Fn()>,
         gates: Vec<HeartGate>,
+        lossless_member: Option<LosslessMember>,
     ) -> Option<Arc<AcquisitionRequest>> {
         let request = Arc::new(
             AcquisitionRequest::new(
@@ -1543,7 +1632,8 @@ impl TrackAcquisitionQueue {
                 false,
                 None,
             )
-            .with_origin(AcquisitionOrigin::Play),
+            .with_origin(AcquisitionOrigin::Play)
+            .with_lossless_member(lossless_member),
         );
         request.add_requester(requested_by);
         request.add_target(target);

@@ -12,10 +12,14 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use crate::app::AppState;
+use crate::controllers::crash_reports::panics::ingest_pending;
 use crate::http::pipeline::{self, App};
 use crate::http::static_files::{StaticAssets, StaticRoots};
 use crate::logging::{self, HOSTING_LIFETIME};
 use crate::middleware::admin_port_split::{LocalPort, effective_admin_port};
+use crate::services::admin::deploy_facts::DeployFacts;
+use crate::services::crash_reports::server_panic::{IngestMode, install_panic_hook, pending_dir_in};
+use crate::services::updates::native_install::install_kind;
 use crate::workers::SHUTDOWN_TIMEOUT;
 
 /// The address the container image listens on (`ASPNETCORE_URLS=http://+:8080`).
@@ -121,7 +125,11 @@ pub fn no_https_line(cause: &str) -> String {
 
 /// Runs Octo until it is told to stop.
 pub async fn run() -> anyhow::Result<()> {
-    logging::init();
+    let log_file = logging::init();
+    install_panic_hook(
+        pending_dir_in(&SettingsStore::default_settings_path()),
+        log_file.clone(),
+    );
     if let Some(line) = https_unavailable() {
         error!(target: "Program", "{line}");
         std::process::exit(SYSTEM_SETUP_EXIT);
@@ -135,6 +143,8 @@ pub async fn run() -> anyhow::Result<()> {
     // RestartTracker is snapshotted here, before the dashboard or first-run automation can
     // change anything.
     let state = AppState::build(store);
+    state.set_log_file(log_file);
+    let _ = ingest_pending(&state, IngestMode::Startup).await;
 
     let roots = StaticRoots::from_env();
     let assets = tokio::task::spawn_blocking(move || {
@@ -161,6 +171,16 @@ pub async fn run() -> anyhow::Result<()> {
             "Admin:Port {configured_admin_port} is already one of Octo's own ports, so the dashboard keeps sharing it."
         );
     }
+    // How this Octo is deployed, read once for the dashboard: its install kind, the port the
+    // music apps use, and the ports bound below.
+    let addr = bind_address(urls.as_deref());
+    let deploy = DeployFacts::from_lookup(
+        |name| std::env::var(name).ok(),
+        install_kind(),
+        addr.port(),
+        admin_port,
+    );
+    let _ = state.deploy.set(deploy);
     announce_sign_in(&state, admin_port);
     let app = pipeline::build(state.clone(), &assets, admin_port);
     // The Brotli and gzip variants, after the listener is up; plain bodies until then.
@@ -173,7 +193,6 @@ pub async fn run() -> anyhow::Result<()> {
     // The startup validation, awaited before the server starts listening.
     state.startup_validation.start().await;
 
-    let addr = bind_address(urls.as_deref());
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("binding {addr}"))?;
@@ -281,7 +300,7 @@ fn announce_sign_in(state: &AppState, admin_port: u16) {
             .raw("Subsonic:Url")
             .is_none_or(|url| octo_core::common::dotnet::is_blank(&url));
         match code {
-            Some(code) if no_navidrome => warn!(
+            Some(code) if no_navidrome => info!(
                 target: "Program",
                 "No Navidrome is set yet, so sign in to the dashboard with the recovery code {code} (also in {}).",
                 recovery.file_path().display()
@@ -377,6 +396,31 @@ mod tests {
     #[test]
     fn with_root_certificates_https_is_available() {
         assert_eq!(https_unavailable(), None);
+    }
+
+    /// T-R6e. Fails without the change because the line is a warning.
+    #[tokio::test]
+    async fn the_recovery_code_line_at_startup_is_information() {
+        use crate::app::TestServices;
+        use crate::services::test_support::LogCapture;
+        use tracing::Level;
+
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let state = AppState::for_tests_with(
+            octo_core::settings::AppSettings::default(),
+            TestServices {
+                sign_in: Some("required".to_string()),
+                config_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+        );
+        let code = state.admin_recovery_code.current().expect("a recovery code");
+        let (logs, _guard) = LogCapture::start();
+        announce_sign_in(&state, 0);
+        let info = logs.at(Level::INFO);
+        assert!(info.iter().any(|line| line.contains(&code)), "{info:?}");
+        let warnings = logs.at(Level::WARN);
+        assert!(!warnings.iter().any(|line| line.contains(&code)), "{warnings:?}");
     }
 
     #[test]

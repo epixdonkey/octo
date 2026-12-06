@@ -823,6 +823,81 @@ async fn a_look_at_a_flac_library_song(t: &AcquisitionApp) -> (String, String) {
     (search, found.copies[0].id.clone())
 }
 
+/// On default settings (Library actions off) an app's look at a library song keeps every gate:
+/// the look fails with the reason and a pick queues nothing. The dashboard's twin is in
+/// `admin_downloads_tests.rs`.
+#[tokio::test]
+async fn on_default_settings_an_apps_look_at_a_library_song_is_still_refused() {
+    use futures::FutureExt;
+
+    use crate::services::common::PickedCopy;
+    use crate::services::common::song_finder::{FindTarget, FoundCopy};
+
+    let t = AcquisitionApp::new(|settings| {
+        settings.soulseek.username = Some("u".into());
+        settings.soulseek.password = Some("p".into());
+    })
+    .await;
+    let finder = t.state.song_finder.clone();
+    finder.seams(|seams| {
+        seams.resolve = std::sync::Arc::new(|_, _| {
+            async {
+                Some(FindTarget {
+                    library_id: Some("nd-1".into()),
+                    owned_format: Some("flac".into()),
+                    owned_quality: Some("FLAC 16-bit 44.1 kHz".into()),
+                    owned_path: Some("/music/Massive Attack/Mezzanine/03 Teardrop.flac".into()),
+                    ..FindTarget::new("Massive Attack", "Teardrop", Some("Mezzanine"), Some(331), "nd-1")
+                })
+            }
+            .boxed()
+        });
+        seams.sources_for = std::sync::Arc::new(|_| vec![("Soulseek".to_string(), None)]);
+        seams.search_soulseek = std::sync::Arc::new(|_, _| {
+            async {
+                Ok((
+                    vec![FoundCopy::new(
+                        octo_core::models::download::AcquisitionCandidate {
+                            source: "Soulseek".into(),
+                            peer: Some("peer1".into()),
+                            file: Some("03 Teardrop.flac".into()),
+                            format: Some("flac".into()),
+                            ..Default::default()
+                        },
+                        PickedCopy {
+                            source: "Soulseek".into(),
+                            peer: Some("peer1".into()),
+                            file: Some(r"Music\Mezzanine\03 Teardrop.flac".into()),
+                            format: Some("flac".into()),
+                            ..Default::default()
+                        },
+                    )],
+                    Vec::new(),
+                    None,
+                ))
+            }
+            .boxed()
+        });
+    });
+    let started = get(
+        &t.app,
+        &format!("/rest/findSongs.view?{}&id=nd-1", acq_auth("alice")),
+    )
+    .await
+    .envelope();
+    let search = started["foundSongs"]["id"].as_str().expect("an id").to_string();
+    let found = finder
+        .wait(&search, std::time::Duration::from_secs(10))
+        .await
+        .expect("the look");
+    assert_eq!(found.state, "failed");
+    assert_eq!(found.error.as_deref(), Some("Library actions are off."));
+
+    let picked = pick_as_alice(&t, &search, "c1", "&anyway=true").await;
+    assert_ne!(picked["state"], "queued", "{picked}");
+    assert!(t.state.upgrade_queue.snapshot().is_empty());
+}
+
 fn may_replace(settings: &mut AppSettings) {
     settings.library_actions = LibraryActionSettings {
         enabled: true,
@@ -1502,7 +1577,7 @@ async fn remove_in_a_dry_run_is_rehearsed_and_moves_nothing() {
         action["detail"]
             .as_str()
             .expect("a detail")
-            .starts_with("Dry run: would remove "),
+            .starts_with("Rehearsal: would remove "),
         "{doc}"
     );
     assert!(t.song_file().exists());
@@ -1604,7 +1679,7 @@ async fn wrong_cover_from_the_app_in_a_dry_run_is_rehearsed_and_writes_nothing()
         action["detail"]
             .as_str()
             .expect("a detail")
-            .starts_with("Dry run: would look for another cover for "),
+            .starts_with("Rehearsal: would look for another cover for "),
         "{doc}"
     );
     assert_eq!(std::fs::read(t.song_file()).expect("readable"), before);
@@ -1856,7 +1931,7 @@ async fn upgrade_is_queued_at_once_and_listed_for_the_caller_first() {
 
 #[tokio::test]
 async fn upgrade_that_could_not_change_anything_is_skipped_with_the_reason() {
-    for (user, dry_run, reason) in [("bob", false, "allowed list"), ("alice", true, "dry run")] {
+    for (user, dry_run, reason) in [("bob", false, "allowed list"), ("alice", true, "Rehearsal is on")] {
         let t = LibraryApp::new(|s| better_quality_on(s, dry_run, true)).await;
         let doc = t.get_json(&upgrade_url(user)).await;
         let action = action(&doc);
@@ -1947,6 +2022,7 @@ async fn get_upgrades_tells_the_person_a_hidden_askers_allowlist_skip_as_their_o
         }],
         "alice",
         "heart",
+        None,
     );
     // The texts are written out (they are `LibraryActionExecutor::ASKER_NOT_ALLOWED` and
     // `YOU_NOT_ALLOWED`), so the test reads what the apps are served.
