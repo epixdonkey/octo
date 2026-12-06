@@ -216,11 +216,15 @@ jobs:
           context: ${{ matrix.image.context }}
           platforms: linux/${{ matrix.platform.arch }}
           labels: ${{ steps.meta.outputs.labels }}
+          # The fork's octo crate is a little larger than upstream's, and on an amd64 runner its
+          # release build was killed for memory beside the crates it is built with (run
+          # 47666501089): there it compiles one crate at a time.
           build-args: |
             ${{ matrix.image.build_args }}
             ${{ steps.ytdlp.outputs.arg }}
             ${{ steps.acoustid.outputs.arg }}
             ${{ matrix.image.name == 'octo' && 'OCTO_REQUIRE_ACOUSTID_KEY=1' || '' }}
+            ${{ matrix.image.name == 'octo' && matrix.platform.arch == 'amd64' && 'CARGO_BUILD_JOBS=1' || '' }}
           secrets: |
             ${{ matrix.image.name == 'octo' && format('acoustid_key={0}', secrets.OCTO_ACOUSTID_APPLICATION_KEY) || '' }}
           provenance: mode=min
